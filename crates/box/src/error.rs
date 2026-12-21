@@ -151,6 +151,7 @@ impl Internal {
                     Code::B0109.into()
                 }
             },
+            Self::Extension(ExtensionError::Start { .. }) => Code::B0125.into(),
             #[cfg(all(target_os = "macos", feature = "native-filesystem-policy"))]
             Self::NativeFilesystem(error) => match error {
                 NativeFilesystemError::Runtime | NativeFilesystemError::Sdk => Code::B0121.into(),
@@ -185,6 +186,7 @@ impl ConfigError {
             | Self::ToolGrammar { .. }
             | Self::ToolSelection { .. }
             | Self::Mcp { .. }
+            | Self::Extension { .. }
             | Self::Telemetry { .. }
             | Self::Workspace { .. }
             | Self::Read { .. }
@@ -328,9 +330,19 @@ pub(crate) enum Internal {
     #[error(transparent)]
     McpDiscovery(#[from] McpDiscoveryError),
 
+    #[error(transparent)]
+    Extension(#[from] ExtensionError),
+
     #[cfg(all(target_os = "macos", feature = "native-filesystem-policy"))]
     #[error(transparent)]
     NativeFilesystem(#[from] NativeFilesystemError),
+}
+
+/// A required `[enterprise-extension.<name>]` did not start, so the workload does not start.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum ExtensionError {
+    #[error("the required extension `{name}` did not start: {reason}")]
+    Start { name: String, reason: String },
 }
 
 #[cfg(all(target_os = "macos", feature = "native-filesystem-policy"))]
@@ -532,6 +544,9 @@ pub(crate) enum ConfigError {
 
     #[error("invalid `[secret-source.{scheme}]` table: {reason}")]
     SecretSource { scheme: String, reason: String },
+
+    #[error("invalid `[enterprise-extension.{name}]` table: {reason}")]
+    Extension { name: String, reason: String },
 
     /// A declared secret source read no secret for one entry; the reason went to stderr alone.
     #[error(

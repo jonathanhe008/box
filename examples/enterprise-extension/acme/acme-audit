@@ -1,0 +1,97 @@
+#!/usr/bin/python3 -I
+"""acme-audit: a Strands Box extension that writes one audit line per decision.
+
+It speaks the extension protocol directly (docs/user/enterprise-extension.md), with nothing but the
+Python standard library: JSON-RPC 2.0 on stdin and stdout, and record frames on fd 3.
+
+Box starts it from an [enterprise-extension.acme] table. It reads one setting, ACME_AUDIT_LOG, which the
+table's `pass-env` names; without it, the lines go to stderr, which Box repeats as B0902 lines.
+"""
+
+import json
+import os
+import sys
+import threading
+
+PROTOCOL_VERSION = 1
+
+
+def send(message):
+    """Write one JSON-RPC message as one line on stdout."""
+    message["jsonrpc"] = "2.0"
+    sys.stdout.write(json.dumps(message, separators=(",", ":")) + "\n")
+    sys.stdout.flush()
+
+
+def receive():
+    """Read one line Box wrote on stdin, or None once stdin ends."""
+    line = sys.stdin.readline()
+    return json.loads(line) if line else None
+
+
+def request(request_id, method, params):
+    """Send one request and return its answer, failing on an error answer."""
+    send({"id": request_id, "method": method, "params": params})
+    while True:
+        message = receive()
+        if message is None:
+            sys.exit("acme-audit: Box closed stdin before it answered " + method)
+        if message.get("id") == request_id:
+            if "error" in message:
+                sys.exit(f"acme-audit: {method} was refused: {message['error']}")
+            return message["result"]
+
+
+def attributes(record):
+    """The attributes of an OTLP/JSON log record, as a dict of plain values."""
+    values = {}
+    for pair in record.get("attributes", []):
+        value = pair.get("value", {})
+        values[pair["key"]] = next(iter(value.values()), None) if value else None
+    return values
+
+
+def audit_line(frame):
+    """The audit line for one frame: a decision's verdict, action, resource, and rule."""
+    fields = attributes(frame["record"])
+    if frame["record"].get("eventName") != "strands.box.policy.decision":
+        return f"acme-audit control {fields.get('strands.box.control.operation')}"
+    enforced = fields.get("strands.box.policy.enforced", True)
+    return (
+        f"acme-audit seq={frame['seq']} lost={frame['lost']} "
+        f"verdict={fields.get('strands.box.policy.verdict')} enforced={str(enforced).lower()} "
+        f"action={fields.get('strands.box.policy.action')} "
+        f"resource={fields.get('strands.box.policy.resource')} "
+        f"rule={fields.get('strands.box.policy.rule')}"
+    )
+
+
+def copy_frames(log):
+    """Write one audit line per fd 3 frame until Box ends fd 3."""
+    with os.fdopen(3, "r", encoding="utf-8") as frames:
+        for line in frames:
+            print(audit_line(json.loads(line)), file=log, flush=True)
+
+
+def main():
+    path = os.environ.get("ACME_AUDIT_LOG")
+    log = open(path, "a", encoding="utf-8") if path else sys.stderr
+    answer = request(
+        1,
+        "initialize",
+        {"protocolVersion": PROTOCOL_VERSION, "name": "acme", "capabilities": ["feed"]},
+    )
+    if "feed" not in answer["granted"]:
+        sys.exit(f"acme-audit: the operator did not grant feed: {answer['refused']}")
+    request(2, "feed/subscribe", {"id": "audit", "kinds": ["decision", "control"]})
+    copier = threading.Thread(target=copy_frames, args=(log,))
+    copier.start()
+    send({"method": "initialized"})
+    # Box sends `box/stopping`, then closes stdin; fd 3 ends once Box wrote what it holds.
+    while receive() is not None:
+        pass
+    copier.join()
+
+
+if __name__ == "__main__":
+    main()

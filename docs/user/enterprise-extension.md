@@ -1,0 +1,219 @@
+# Enterprise extension
+
+An enterprise extension is the one host program that an `[enterprise-extension.<name>]` table
+in `box.toml` declares: the organization's authority for that box's agent. A box has one. Box starts
+it before the workload, outside every sandbox, and it runs until the box stops. It receives a copy
+of each decision and control record it subscribes to, as Box stores the record. A copy never delays
+a decision, and an extension can change none. This page is the reference for the protocol an
+extension speaks, version `1`. [`examples/enterprise-extension/acme`](../../examples/enterprise-extension/acme/) is a
+small extension that speaks it directly.
+
+## Declare an extension
+
+```toml
+[enterprise-extension.audit]
+protocol = "box.extension.v1"
+command  = ["/usr/local/libexec/acme-box-audit"]
+pass-env = ["ACME_AUDIT_URL"]
+grant    = ["feed"]
+```
+
+The table's keys are `protocol`, `command`, `pass-env`, `pass-secret-env`, `reads`, `deny`, `grant`,
+and `required`. [`[enterprise-extension.<name>]`](config.md#enterprise-extensionname) in the configuration reference lists
+them, with the checks Box makes on the program file before the box starts.
+
+The program runs as you, with `/` as its working directory, and with `HOME`, the `PATH`
+`/usr/bin:/bin`, and the variables its pass lists name as its whole environment. It runs in its
+own process group, so a terminal signal such as Ctrl-C reaches the box, which then stops it, and
+a stop ends every process in that group before the box releases its lock. Box
+repeats each line it writes on stderr as a `B0902` line, at most 4096 bytes of it, so its lines are
+held with Box's own while a workload draws on the terminal. Box refuses a second table, so one
+extension runs.
+
+An extension that needs AWS credentials gets them through the default credential chain of its own
+process: from the variables `pass-secret-env` names, or from the instance or microVM metadata
+service, which the extension reaches and the workload does not unless a policy permits it.
+
+## Channels
+
+An extension has two channels to Box:
+
+| Channel | Direction | Carries |
+|---|---|---|
+| stdin and stdout | both | JSON-RPC 2.0 messages, one per line. Box writes on the extension's stdin, and the extension writes on its stdout. |
+| fd 3 | Box to extension | Frames: one JSON object per line. The extension only reads it. |
+
+Each control line is at most 1 MiB. A line with a carriage return before its end is refused, as a
+stdio MCP server's line is; a line that ends with a carriage return and a line feed is read. Box
+sends no request in version `1`, only answers and notifications.
+
+fd 3 never holds back a decision. Each subscription has its own queue, 4096 frames by default, and
+the queues of one extension hold at most 8 MiB together. A frame that does not fit is dropped, and
+the next frame of its subscription counts it.
+When the extension stops reading, its queues fill and Box drops frames. The workload continues.
+
+## Start
+
+1. Box starts the extension after the policy opens and before the workload starts.
+2. The extension sends the request `initialize`:
+
+   ```json
+   {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"capabilities":["feed","policy"]}}
+   ```
+
+   Box answers with what it grants, what it refuses and why, and the box:
+
+   ```json
+   {"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"granted":["feed"],"refused":[{"capability":"policy","reason":"not supported by this box"}],"box":{"id":"box-3f9c0a1b2c3d4e5f","name":"audit-demo","run":"5b8e0c3d9a7f41e2b6c4d8a0f1e3b5c7","version":"0.1.0"}}}
+   ```
+
+   `box.run` is the `strands.box.run.id` that every stored and exported record of this run
+   carries in its resource. A frame's record has no resource, so it joins other records by it.
+
+3. The extension does its start-time work, such as `feed/subscribe`.
+4. The extension sends the notification `initialized`:
+
+   ```json
+   {"jsonrpc":"2.0","method":"initialized"}
+   ```
+
+5. Once the extension sent `initialized`, the workload starts.
+
+Box refuses an `initialize` whose `protocolVersion` is not `1`. A capability is refused with one of
+two reasons:
+
+| Reason | When |
+|---|---|
+| `not supported by this box` | This build has no module for the capability. This build supports `feed` alone, so any other name gets this reason. |
+| `not granted by the operator` | The table's `grant` list leaves the capability out. |
+
+<a id="startup-and-the-deadline"></a>
+
+### Startup and the deadline
+
+An extension has 30 seconds from its start to `initialized`. Each of these is a failed start:
+
+- the program does not start, or exits before `initialized`;
+- the 30 seconds pass;
+- the extension breaks the protocol before `initialized`: a line that is not one JSON-RPC 2.0
+  message, a `protocolVersion` other than `1`, or `initialized` before `initialize`.
+
+Box answers a protocol fault on stdin, closes stdin, and kills the program when it has not exited
+one second later. When a required extension fails to start, which is the default, the workload
+does not start:
+
+```text
+strands-box: error[B0125]: the required extension `audit` did not start: it did not send `initialized` within 30s
+```
+
+When the table sets `required = false`, the box starts without the extension:
+
+```text
+strands-box: warning[B0901]: [enterprise-extension.audit] did not start, and the box continues without it: it exited (exit status: 3)
+```
+
+A started extension gets one line:
+
+```text
+strands-box: note[B0217]: [enterprise-extension.audit] started; granted: feed; refused: policy (not supported by this box)
+```
+
+## Methods
+
+A request names a method of a capability. A method of a capability that `initialize` did not grant
+is refused with `-33001`, and a method that no capability has is refused with `-32601`. A request
+before `initialize` is refused with `-32600`. A notification Box does not know is ignored.
+
+### `feed/subscribe`
+
+Capability `feed`. Opens one subscription, whose frames arrive on fd 3. The answer is `{}`.
+
+```json
+{"jsonrpc":"2.0","id":2,"method":"feed/subscribe","params":{"id":"denials","kinds":["decision"],"filter":{"verdict":"deny"}}}
+```
+
+| Parameter | Type | Meaning |
+|---|---|---|
+| `id` | string of 1 to 64 bytes, or integer | The subscription. Each frame repeats it as `sub`. An extension can't open two subscriptions with one `id`. |
+| `kinds` | string array | `decision`, `control`, or both. |
+| `filter` | object | Which decisions the subscription receives. Absent means every decision. A control record passes every filter. |
+| `queue` | integer | How many frames the subscription's queue holds, from 1 to 65536. `4096` by default. |
+
+| `filter` key | Admits a decision when |
+|---|---|
+| `verdict` | `allow`: it is a permit. `deny`: it is a denial. |
+| `enforced` | Its `strands.box.policy.enforced` equals the value. A denial that [log-only mode](policy.md#log-only-mode) let through has `enforced` `false`. |
+| `action_prefix` | Its `strands.box.policy.action` starts with the text, such as `fs:` or `net:`. |
+
+An extension holds at most 16 subscriptions. An unknown parameter or `filter` key is refused with
+`-32602`.
+
+A subscription receives every decision and control record the box makes, whatever its
+`[telemetry]` targets accept. MCP tool-call and unmatched-route records are not in the feed.
+
+## Frames
+
+Each frame is one line on fd 3:
+
+```json
+{"sub":"all","seq":1,"lost":0,"record":{"timeUnixNano":"1797635379620928100","observedTimeUnixNano":"1797635379621020761","severityNumber":13,"severityText":"deny","body":null,"attributes":[{"key":"strands.box.policy.principal","value":{"stringValue":"agent:self"}},{"key":"strands.box.policy.action","value":{"stringValue":"shell:exec"}},{"key":"strands.box.policy.resource","value":{"stringValue":"cat"}},{"key":"strands.box.policy.verdict","value":{"stringValue":"deny"}},{"key":"strands.box.policy.cause","value":{"stringValue":"no_match"}},{"key":"strands.box.policy.reason","value":{"stringValue":"no permit matched"}},{"key":"strands.box.policy.rule","value":{"stringValue":"<default-deny>"}},{"key":"strands.box.policy.category","value":{"stringValue":"shell"}}],"droppedAttributesCount":0,"flags":3,"traceId":"8369bb7ed805b3267f6e1d189feab684","spanId":"fa739b681213a00b","eventName":"strands.box.policy.decision"}}
+```
+
+| Field | Meaning |
+|---|---|
+| `sub` | The subscription's `id`. |
+| `seq` | The frame's number in its subscription, from 1. A dropped frame keeps its number, so a gap shows where frames were lost. |
+| `lost` | How many frames of the subscription were dropped before this one. |
+| `record` | The record as one OTLP/JSON `LogRecord`, the form a `file` target stores. [What a record carries](telemetry.md) lists its attributes. |
+
+A decision record has `eventName` `strands.box.policy.decision`. A control record has the
+`strands.box.control.*` attributes. A subscription opened during the start receives
+`extension_started`, `workload_started`, and `box_stopped`, among others.
+
+## Stop
+
+At the end of the run, after `box_stopped`, Box sends the notification `box/stopping`, closes the
+extension's stdin, writes what fd 3 still holds for up to 2 seconds, and closes fd 3. It then waits
+up to 5 seconds for the program to exit, and kills it. Read fd 3 until it ends to receive the last
+frames, and exit when stdin ends. The box stays owned by its run until the extension stopped, so
+a next run of the box never overlaps it.
+
+On Linux, the kernel ends the program when `strands-box run` dies without a stop. macOS has no such
+call, so there the program must exit when its stdin ends.
+
+<a id="when-an-extension-stops"></a>
+
+### When an extension stops
+
+When an extension exits or breaks the protocol while the box runs, the workload continues. Box
+stops sending it frames and prints one line:
+
+```text
+strands-box: warning[B0901]: [enterprise-extension.audit] stopped while the box ran, and the box continues without it: it exited (exit status: 1)
+```
+
+After `initialized`, a line that is not a JSON-RPC 2.0 message is answered with an error and does
+not stop the extension. A line longer than 1 MiB stops it.
+
+## Records
+
+Box writes two [control-plane records](telemetry.md) for the extension:
+
+| Operation | Outcome | Carries |
+|---|---|---|
+| `extension_started` | `ok` | The name as the subject, the SHA-256 of the program file as the digest, and `granted: <capabilities>` as the detail. |
+| `extension_stopped` | `ok` | The name, and the detail `the box stopped`. |
+| `extension_stopped` | `refused` | The name, and the reason the extension did not start or stopped while the box ran. |
+
+A detail or a reason that ends with `<n> feed frames were lost` counts the frames that the
+extension's queues dropped.
+
+## Errors
+
+| Code | Meaning |
+|---|---|
+| `-32700` | The line is not JSON, or not UTF-8. |
+| `-32600` | The message is not a JSON-RPC 2.0 request, holds a carriage return before its end, or comes out of order. |
+| `-32601` | No capability of this box has the method. |
+| `-32602` | The parameters are refused. The message names the fault. |
+| `-33001` | The method belongs to a capability that `initialize` did not grant. |

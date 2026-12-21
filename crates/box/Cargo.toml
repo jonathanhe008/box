@@ -150,6 +150,13 @@ name = "box-mcp-call-probe"
 path = "tests/support/mcp_call_probe.rs"
 required-features = ["test-support"]
 
+# An `[enterprise-extension.<name>]` host program that speaks the extension protocol and copies each fd 3 frame
+# to a file, for the `box_extensions` suite.
+[[bin]]
+name = "box-extension-probe"
+path = "tests/support/extension_probe.rs"
+required-features = ["test-support"]
+
 [[test]]
 name = "box_library"
 harness = false
@@ -199,6 +206,11 @@ required-features = ["test-support"]
 [[test]]
 name = "credential_method_scope"
 path = "tests/credential_method_scope.rs"
+required-features = ["test-support"]
+
+[[test]]
+name = "box_extensions"
+path = "tests/box_extensions.rs"
 required-features = ["test-support"]
 
 # The user's systemd places a box with resource limits in a scope of its own when its launcher is

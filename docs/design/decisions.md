@@ -2883,6 +2883,13 @@ because the box's trusted process may never run a program that a config file nam
 to one box. To use one store, the operator points several boxes at the same destination and
 identifies their records by `strands.box.name`.
 
+The one program a config file names is the
+[enterprise extension](../user/enterprise-extension.md). It receives copies of records and is a
+destination, not a collector: the box's collector still owns storage and export. Box launches it
+with the checks it already applies to a `[secret-source]` program, and its process group ends with
+the box. **Cost.** The box's trusted process starts a program `box.toml` names, and that program
+runs for the whole run.
+
 <a id="opentelemetry-owns-the-schema-and-the-box-owns-its-queues"></a>
 ### OpenTelemetry owns the schema, and the box owns its queues and its transport
 

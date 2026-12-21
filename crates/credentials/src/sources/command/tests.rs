@@ -222,9 +222,9 @@ fn the_composed_environment_marks_each_credential_and_adds_no_home() {
         .into_iter()
         .map(|variable| {
             (
-                variable.name.to_str().expect("UTF-8").to_string(),
-                variable.value.to_str().expect("UTF-8").to_string(),
-                variable.secret,
+                variable.name().to_str().expect("UTF-8").to_string(),
+                variable.value().to_str().expect("UTF-8").to_string(),
+                variable.is_secret(),
             )
         })
         .collect();
@@ -254,9 +254,9 @@ fn home_passes_with_no_entry_and_is_a_credential_only_when_pass_secret_env_match
             .iter()
             .map(|variable| {
                 (
-                    variable.name.clone(),
-                    variable.value.clone(),
-                    variable.secret,
+                    variable.name().to_os_string(),
+                    variable.value().to_os_string(),
+                    variable.is_secret(),
                 )
             })
             .collect::<Vec<_>>()
@@ -296,7 +296,7 @@ fn a_variable_with_a_name_that_is_not_utf8_does_not_pass() {
     )];
     let names: Vec<OsString> = compose(&declaration, operator)
         .iter()
-        .map(|variable| variable.name.clone())
+        .map(|variable| variable.name().to_os_string())
         .collect();
     assert_eq!(names, [OsString::from("PATH")]);
 }

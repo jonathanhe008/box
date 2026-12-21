@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::model::{SECRET_REFERENCE_TOKEN, SecretSourceOutput};
+use crate::model::{LaunchVariable, SECRET_REFERENCE_TOKEN, SecretSourceOutput};
 use crate::sources::{SecretSource, uri_reference};
 use crate::{CredentialError, Locator, Result, Secret, SecretSourceCommand, redact_credential_ref};
 
@@ -37,9 +37,6 @@ const STDERR_CAPTURE: usize = 8 * 1024;
 
 /// The most bytes of a program's stderr a failure carries.
 const STDERR_EXCERPT: usize = 512;
-
-/// The `PATH` every program receives.
-const FIXED_PATH: &str = "/usr/bin:/bin";
 
 /// The directory every program starts in.
 const WORKING_DIRECTORY: &str = "/";
@@ -67,14 +64,6 @@ struct Bounds {
     stdout: usize,
 }
 
-/// One variable of a program's environment.
-struct ChildVariable {
-    name: OsString,
-    value: OsString,
-    /// Whether `pass-secret-env` named it, so its value is hidden in a failure.
-    secret: bool,
-}
-
 /// Which bytes of a pipe a reader keeps when the program writes more than the limit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Keep {
@@ -82,17 +71,6 @@ enum Keep {
     First,
     /// The last bytes, and the reader reads the pipe to its end.
     Last,
-}
-
-impl Drop for ChildVariable {
-    fn drop(&mut self) {
-        wipe(std::mem::take(&mut self.value));
-    }
-}
-
-/// Wipe one value of the operator's environment that the source copied.
-fn wipe(value: OsString) {
-    drop(Zeroizing::new(value.into_encoded_bytes()));
 }
 
 /// What one pipe of a program held.
@@ -311,33 +289,8 @@ fn split_reference<'a>(
 fn compose(
     declaration: &SecretSourceCommand,
     operator: Vec<(OsString, OsString)>,
-) -> Vec<ChildVariable> {
-    let mut composed = vec![ChildVariable {
-        name: "PATH".into(),
-        value: FIXED_PATH.into(),
-        secret: false,
-    }];
-    for (name, value) in operator {
-        // No pass list names `HOME` or `PATH` away from the values the source gives them. A prefix
-        // entry of `pass-secret-env` that matches `HOME` still hides its value in a failure.
-        let passed = match name.to_str() {
-            Some("HOME") => Some(declaration.passes_as_secret("HOME")),
-            Some("PATH") | None => None,
-            Some(text) if declaration.passes(text) => Some(declaration.passes_as_secret(text)),
-            Some(_) => None,
-        };
-        // A variable that does not pass can be a credential of another source.
-        let Some(secret) = passed else {
-            wipe(value);
-            continue;
-        };
-        composed.push(ChildVariable {
-            name,
-            value,
-            secret,
-        });
-    }
-    composed
+) -> Vec<LaunchVariable> {
+    declaration.pass_lists().compose(operator)
 }
 
 /// Read `pipe` on its own thread into one buffer that never grows, and send what it held.
@@ -406,17 +359,13 @@ fn stop(child: &mut Child) {
 fn run(
     program: &Path,
     arguments: &[String],
-    environment: &[ChildVariable],
+    environment: &[LaunchVariable],
     bounds: Bounds,
 ) -> std::result::Result<Zeroizing<Vec<u8>>, Failure> {
     let mut child = Command::new(program)
         .args(arguments)
         .env_clear()
-        .envs(
-            environment
-                .iter()
-                .map(|variable| (&variable.name, &variable.value)),
-        )
+        .envs(environment.iter().map(LaunchVariable::pair))
         .current_dir(WORKING_DIRECTORY)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -495,11 +444,11 @@ fn run(
 }
 
 /// The values a failure must not show: the reference name, and each passed credential.
-fn hidden_values<'a>(name: &'a str, environment: &'a [ChildVariable]) -> Vec<&'a [u8]> {
+fn hidden_values<'a>(name: &'a str, environment: &'a [LaunchVariable]) -> Vec<&'a [u8]> {
     environment
         .iter()
-        .filter(|variable| variable.secret)
-        .map(|variable| variable.value.as_encoded_bytes())
+        .filter(|variable| variable.is_secret())
+        .map(|variable| variable.value().as_encoded_bytes())
         .chain([name.as_bytes()])
         .filter(|value| !value.is_empty())
         .collect()

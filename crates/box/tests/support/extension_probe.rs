@@ -1,0 +1,113 @@
+//! An extension that speaks the extension protocol for `box_extensions`: `initialize`, one
+//! `feed/subscribe`, then `initialized`, and each fd 3 frame copied to a file.
+//!
+//! | Variable | Says |
+//! |---|---|
+//! | `BOX_EXTENSION_PROBE_FRAMES` | the file each fd 3 line is appended to |
+//! | `BOX_EXTENSION_PROBE_LOG` | the file each line Box writes on stdin is appended to |
+//! | `BOX_EXTENSION_PROBE_MODE` | `normal`, `crash` (exit 3 at once), `no-initialized` (never sends it), `stall-fd3` (reads fd 3 only once stdin ends), or `linger` (outlives stdin and fd 3 until killed) |
+//! | `BOX_EXTENSION_PROBE_CAPABILITIES` | the JSON list `initialize` requests; default `["feed"]` |
+//! | `BOX_EXTENSION_PROBE_QUEUE` | the `queue` of the subscription, when set |
+//! | `BOX_EXTENSION_PROBE_ENV` | the file the probe writes the names of its environment to, when set |
+//! | `BOX_EXTENSION_PROBE_PID` | the file the probe writes its process id to once it runs, when set |
+
+use std::fs::{File, OpenOptions};
+use std::io::{BufRead as _, BufReader, Write as _};
+use std::os::fd::FromRawFd as _;
+
+fn appending(variable: &str) -> File {
+    let path = std::env::var_os(variable).unwrap_or_else(|| panic!("{variable} is set"));
+    OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .unwrap_or_else(|error| panic!("{variable}: {error}"))
+}
+
+fn send(line: &str) {
+    let mut stdout = std::io::stdout().lock();
+    writeln!(stdout, "{line}").expect("write to the box");
+    stdout.flush().expect("flush to the box");
+}
+
+/// Read one line from the box and keep it in the log; `None` when stdin ended.
+fn receive(stdin: &mut impl std::io::BufRead, log: &mut File) -> Option<String> {
+    let mut line = String::new();
+    if stdin.read_line(&mut line).ok()? == 0 {
+        return None;
+    }
+    log.write_all(line.as_bytes()).expect("log the line");
+    Some(line)
+}
+
+/// Copy fd 3 to the frames file, one flushed line at a time, until the box ends it.
+fn copy_frames(mut frames: File) {
+    // SAFETY: the box hands every extension fd 3, and nothing else in this probe owns it.
+    let data = unsafe { File::from_raw_fd(3) };
+    for line in BufReader::new(data).lines() {
+        let Ok(line) = line else { break };
+        writeln!(frames, "{line}").expect("keep the frame");
+        frames.flush().expect("flush the frame");
+    }
+}
+
+fn main() {
+    if let Some(path) = std::env::var_os("BOX_EXTENSION_PROBE_ENV") {
+        let mut names: Vec<String> = std::env::vars_os()
+            .map(|(name, _)| name.to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        std::fs::write(path, names.join("\n")).expect("write the environment names");
+    }
+    let mode = std::env::var("BOX_EXTENSION_PROBE_MODE").unwrap_or_else(|_| "normal".to_string());
+    if mode == "crash" {
+        std::process::exit(3);
+    }
+    let capabilities = std::env::var("BOX_EXTENSION_PROBE_CAPABILITIES")
+        .unwrap_or_else(|_| "[\"feed\"]".to_string());
+    let queue = std::env::var("BOX_EXTENSION_PROBE_QUEUE")
+        .map(|queue| format!(",\"queue\":{queue}"))
+        .unwrap_or_default();
+    let mut log = appending("BOX_EXTENSION_PROBE_LOG");
+    let frames = appending("BOX_EXTENSION_PROBE_FRAMES");
+    let mut stdin = std::io::stdin().lock();
+
+    send(&format!(
+        "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{{\"protocolVersion\":1,\
+         \"name\":\"probe\",\"capabilities\":{capabilities}}}}}"
+    ));
+    if receive(&mut stdin, &mut log).is_none() {
+        return;
+    }
+    send(&format!(
+        "{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"feed/subscribe\",\"params\":{{\"id\":\"probe\",\
+         \"kinds\":[\"decision\",\"control\"]{queue}}}}}"
+    ));
+    if receive(&mut stdin, &mut log).is_none() {
+        return;
+    }
+    if mode == "no-initialized" {
+        while receive(&mut stdin, &mut log).is_some() {}
+        return;
+    }
+    send("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\"}");
+    if let Some(path) = std::env::var_os("BOX_EXTENSION_PROBE_PID") {
+        std::fs::write(path, std::process::id().to_string()).expect("write the process id");
+    }
+
+    if mode == "linger" {
+        // Ignores the end of stdin and fd 3, so only a kill ends it.
+        while receive(&mut stdin, &mut log).is_some() {}
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+        }
+    }
+    if mode == "stall-fd3" {
+        while receive(&mut stdin, &mut log).is_some() {}
+        copy_frames(frames);
+        return;
+    }
+    let copying = std::thread::spawn(move || copy_frames(frames));
+    while receive(&mut stdin, &mut log).is_some() {}
+    copying.join().expect("the frame copier");
+}

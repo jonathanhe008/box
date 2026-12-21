@@ -21,7 +21,6 @@ use crate::record::config::secret_source::{
 use crate::record::config::{AuthoritySource, ProcessTables, Record};
 use crate::record::layout::{canonical, operator_home_directory};
 use crate::run::commands::ConfiguredCommands;
-use crate::run::contain::boundary::judge_lists;
 use crate::run::telemetry::{ControlOperation, ControlRecord};
 
 /// Why a read that failed is a refusal in its record, with no word of the program in it.
@@ -229,11 +228,8 @@ impl SecretSources {
         if !self.commands.has_sources() {
             return Ok(());
         }
-        for table in &tables.tables {
-            let reach = judge_lists(&table.spec, &table.name, tables, protected_sources)?;
-            self.commands.validate_reach(&table.name, &reach)?;
-        }
-        Ok(())
+        self.commands
+            .refuse_writes_to_programs(tables, protected_sources)
     }
 
     /// Whether a source of this run reads the secret that `reference` names.

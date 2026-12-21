@@ -22,7 +22,7 @@ use crate::error::{BoxError, ConfigError};
 // The `[[egress]]` vocabulary owns these: a telemetry target's secret is a credential,
 // and it follows the same header convention.
 use super::egress::Placement;
-use super::secret_source::{DeclaredSources, vault_credential_refusal};
+use super::secret_source::DeclaredSources;
 use super::{BASIC_AUTH_PLACEMENT, BEARER_PREFIX, DEFAULT_HEADER, ENV_SCHEME, HEADER_PLACEMENT};
 
 /// Refuse a file destination the workload could truncate.
@@ -416,9 +416,9 @@ fn telemetry_secret_uri(reference: &str, sources: &DeclaredSources) -> Result<St
         ));
     };
     if let Some(name) = uri.strip_prefix(ENV_SCHEME)
-        && let Some(scheme) = sources.credential_owner(name)
+        && let Some(refusal) = sources.credential_refusal(name)
     {
-        return Err(vault_credential_refusal(name, scheme));
+        return Err(refusal);
     }
     Ok(uri)
 }
@@ -1131,6 +1131,26 @@ mod tests {
             Path::new("/var/lib/boxes/codex"),
         )
         .expect("a sibling directory is outside the box, whatever its name begins with");
+    }
+
+    /// **A telemetry target can't read an extension's credential**, by either spelling of the
+    /// environment scheme, nor by a prefix entry's match.
+    #[test]
+    fn a_telemetry_reference_to_an_extension_credential_is_refused() {
+        let extensions = super::super::extension::tests::entries(&format!(
+            "[enterprise-extension.audit]\n{}pass-secret-env = [\"AUDIT_*\"]\n",
+            super::super::extension::tests::LAUNCH
+        ));
+        let sources = DeclaredSources::none().with_extensions(&extensions);
+        for reference in ["env://AUDIT_TOKEN", "secret://AUDIT_TOKEN"] {
+            let refusal = telemetry_secret_uri(reference, &sources).expect_err("refused");
+            assert!(
+                refusal
+                    .contains("the variable AUDIT_TOKEN is a credential of the extension `audit`"),
+                "{reference}: {refusal}"
+            );
+        }
+        telemetry_secret_uri("env://OTHER_KEY", &sources).expect("another variable is readable");
     }
 
     /// **A secret reference is a reference.** `secret://NAME` means `env://NAME`, and a bare value is

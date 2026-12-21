@@ -117,6 +117,7 @@ codes! {
     B0122 => strands_box error, "unusable box directories", "The box directory cannot be created, read, or used safely, or `HOME` is not set, so the box did not start.";
     B0123 => strands_box error, "resource limits this host cannot enforce", "`[limits]` sets `processes`, `memory`, or `cpu`, and this host cannot give the box a cgroup with that cap, so the box did not start.";
     B0124 => strands_box error, "a limit the box would take its workload out of", "`[limits]` sets a cap, and a cgroup between the box and `user@<uid>.service`, or one the box left when the user's systemd moved it, sets a limit that the box can't keep for its workload: the box's own cap there is larger, or the box sets none and `user@<uid>.service` doesn't delegate that controller. The box did not start.";
+    B0125 => strands_box error, "required extensions that did not start", "A required extension did not start or did not finish its handshake in time, so the box did not start its workload.";
     // Box: startup disclosures.
     B0201 => strands_box note, "filesystem grant disclosures", "A process reaches these paths directly, with no policy decision.";
     B0202 => strands_box note, "exposed credential stores", "A process's filesystem grant reaches a credential store.";
@@ -134,6 +135,7 @@ codes! {
     B0214 => strands_box warning, "untyped credsd routes", "A credsd route names no secret.type, so it signs with AWS credentials.";
     B0215 => strands_box note, "Mach service disclosures", "A process may register or look up these macOS Mach services, with no policy decision over their messages, and a name it registers is unavailable to host programs.";
     B0216 => strands_box note, "resource limit disclosures", "The box's workload runs under the process, memory, and CPU caps that `[limits]` sets.";
+    B0217 => strands_box note, "extension disclosures", "An extension runs a host program outside every sandbox, or is left out because its program is not installed.";
     // Box: lifecycle.
     B0301 => strands_box note, "box state changes", "The box was created, opened, or refreshed.";
     B0302 => strands_box note, "workload starts", "The box starts its workload.";
@@ -158,6 +160,9 @@ codes! {
     B0802 => strands_box warning, "refused native filesystem requests", "Native filesystem policy refused a request it cannot decide.";
     B0803 => strands_box warning, "failed native filesystem requests", "A native filesystem request was denied because deciding it failed.";
     B0804 => strands_box note, "native filesystem enforcement starts", "Native filesystem enforcement is ready.";
+    // Box: extensions.
+    B0901 => strands_box warning, "stopped extensions", "An extension stopped, broke the protocol, or was not required and did not start, and the box continues without it.";
+    B0902 => strands_box note, "extension messages", "An extension wrote this line on its stderr.";
     // Box: during and after the run.
     B1001 => strands_box warning, "shutdown failures", "Part of the box's shutdown failed.";
     B1002 => strands_box warning, "discarded messages", "Box held its messages while the workload drew on the terminal, and discarded those past its limit.";

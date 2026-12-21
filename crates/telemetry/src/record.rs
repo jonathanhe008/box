@@ -899,6 +899,10 @@ pub enum ControlOperation {
     BoxStopped,
     /// The box read one secret of a configuration entry through a declared secret source.
     SecretFetched,
+    /// An `[enterprise-extension.<name>]` host program finished its start handshake.
+    ExtensionStarted,
+    /// An extension stopped, or did not finish its start.
+    ExtensionStopped,
 }
 
 impl ControlOperation {
@@ -914,6 +918,8 @@ impl ControlOperation {
             Self::WorkloadStarted => "workload_started",
             Self::BoxStopped => "box_stopped",
             Self::SecretFetched => "secret_fetched",
+            Self::ExtensionStarted => "extension_started",
+            Self::ExtensionStopped => "extension_stopped",
         }
     }
 }
@@ -1048,6 +1054,10 @@ impl ControlRecord {
     #[must_use]
     pub(crate) fn signal(&self) -> Signal {
         Signal::ControlPlane
+    }
+
+    pub(crate) fn operation(&self) -> ControlOperation {
+        self.operation
     }
 
     /// The attributes a consumer reads, in the order the box states them.
@@ -1384,6 +1394,8 @@ mod tests {
                 ControlOperation::WorkloadStarted,
                 ControlOperation::BoxStopped,
                 ControlOperation::SecretFetched,
+                ControlOperation::ExtensionStarted,
+                ControlOperation::ExtensionStopped,
             ]
             .map(ControlOperation::as_str),
             [
@@ -1395,6 +1407,8 @@ mod tests {
                 "workload_started",
                 "box_stopped",
                 "secret_fetched",
+                "extension_started",
+                "extension_stopped",
             ]
         );
     }

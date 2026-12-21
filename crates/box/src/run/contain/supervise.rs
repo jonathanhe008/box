@@ -155,6 +155,38 @@ impl ProcessGroup {
         Self::spawn_with_terminal(command, false).await
     }
 
+    /// Spawn `command` as the leader of a new process group, for a host program the box runs
+    /// beside the workload and ends with every process it started.
+    pub(crate) fn spawn_host_program(mut command: Command) -> std::io::Result<Self> {
+        command.kill_on_drop(true);
+        isolate(&mut command);
+        let mut child = command.spawn()?;
+        let Some(leader) = child.id() else {
+            let _ = child.start_kill();
+            return Err(std::io::Error::other("it has no process id"));
+        };
+        Ok(Self {
+            child,
+            leader,
+            terminated: false,
+        })
+    }
+
+    /// The leader's piped stdin, stdout, and stderr, each taken once.
+    pub(crate) fn take_pipes(
+        &mut self,
+    ) -> (
+        Option<tokio::process::ChildStdin>,
+        Option<tokio::process::ChildStdout>,
+        Option<tokio::process::ChildStderr>,
+    ) {
+        (
+            self.child.stdin.take(),
+            self.child.stdout.take(),
+            self.child.stderr.take(),
+        )
+    }
+
     async fn spawn_with_terminal(
         mut command: Command,
         own_terminal: bool,

@@ -16,7 +16,7 @@ mod receive;
 mod record;
 mod tool;
 
-pub use collector::Collector;
+pub use collector::{Collector, ObservedRecord, RecordObserver};
 pub use config::{Payload, Target, TargetKind, TargetSecret, TelemetryConfig};
 pub use correlation::Correlation;
 pub use error::{Result, TelemetryError};
