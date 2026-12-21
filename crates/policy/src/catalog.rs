@@ -754,6 +754,10 @@ impl ToolCatalogs {
     }
 
     #[cfg(feature = "egress-adapter")]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "one remote refinement's identity, source, and hold"
+    )]
     pub(crate) fn refine_remote_tool_call(
         &self,
         governed: &crate::GovernedBox,
@@ -762,6 +766,7 @@ impl ToolCatalogs {
         source: egress_gateway::McpSource<'_>,
         tool: &str,
         arguments: &Value,
+        hold: bool,
     ) -> Result<(crate::Decision, Option<crate::PendingToolResponse>), CatalogRefusal> {
         let Ok(_staging) = self.staging.lock() else {
             return Ok((crate::Decision::internal_fault(), None));
@@ -783,9 +788,15 @@ impl ToolCatalogs {
             Self::touch_remote_source_locked(&mut inner, &CatalogKey::remote(server, source));
             fragment
         };
-        Ok(self
-            .policy
-            .refine_tool_call_with_schema(governed, principal, server, tool, arguments, &fragment))
+        Ok(self.policy.refine_tool_call_with_schema(
+            governed,
+            principal,
+            server,
+            tool,
+            arguments,
+            Some(&fragment),
+            hold,
+        ))
     }
 
     /// Stage one complete list's schema, and accept its tools once the schema commits.

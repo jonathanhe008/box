@@ -1720,10 +1720,11 @@ workload.
 | `required` | boolean | Whether a failed start refuses the box. `true` by default. |
 
 The name is a lowercase letter, then at most 31 lowercase letters, digits, `_`, or `-`. A `grant`
-entry is one of `feed`, `policy`, `ingress`, and `egress`. To keep an extension from reading the inbound
+entry is one of `feed`, `policy`, `approval`, `ingress`, and `egress`. To keep an extension from reading the inbound
 requests of an [HTTP-mode](#http-mode) ingress, their headers included, leave `ingress` out of its
 `grant`. To keep it from reading copies of the workload's outbound requests and their responses,
-leave `egress` out.
+leave `egress` out. To keep it from deciding the calls an
+[`@approve` rule](policy.md#a-rule-that-waits-for-an-approver) holds, leave `approval` out.
 
 The program starts from `/` with an environment Box composes: the operator's `HOME`, the `PATH`
 `/usr/bin:/bin`, and each variable a pass list names. It inherits nothing else from

@@ -54,7 +54,9 @@ pub use catalog::{
     MAXIMUM_LIST_PAGES, McpServerKind, ServerDiscovery, ToolCatalogs,
 };
 pub use check::{Finding, Location, PolicyCheck, RuleRef};
-pub use decision::{Decision, DenyReason, PolicyAttribution, RuleId};
+pub use decision::{
+    Approvable, ApprovalOutcome, ApprovalState, Decision, DenyReason, PolicyAttribution, RuleId,
+};
 pub use dogwood::event_schema_source;
 pub use error::{PolicyDiagnostic, PolicyError, PolicyStagingError};
 pub use grammar::{BindingRefusal, GrammarBindings, ToolGrammar, ToolGrammarError, ToolGrammars};

@@ -706,11 +706,16 @@ impl PolicyEngine {
         tool: &str,
         arguments: &serde_json::Value,
     ) -> (Decision, Option<crate::PendingToolResponse>) {
-        self.refine_tool_call_in_schema(governed, principal, server, tool, arguments, None)
+        self.refine_tool_call_in_schema(governed, principal, server, tool, arguments, None, false)
     }
 
-    /// Refines a tool call under its source's schema in one authority transaction.
+    /// Refines a tool call under its source's schema in one authority transaction; a call that
+    /// waits for an approver comes back undecided for [`Self::resolve_held`] when `hold` is set.
     #[cfg(feature = "egress-adapter")]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "one refinement's identity, schema, and hold"
+    )]
     pub(crate) fn refine_tool_call_with_schema(
         &self,
         governed: &GovernedBox,
@@ -718,18 +723,18 @@ impl PolicyEngine {
         server: &str,
         tool: &str,
         arguments: &serde_json::Value,
-        fragment: &std::sync::Arc<str>,
+        fragment: Option<&std::sync::Arc<str>>,
+        hold: bool,
     ) -> (Decision, Option<crate::PendingToolResponse>) {
         self.refine_tool_call_in_schema(
-            governed,
-            principal,
-            server,
-            tool,
-            arguments,
-            Some(fragment),
+            governed, principal, server, tool, arguments, fragment, hold,
         )
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "one refinement's identity, schema, and hold"
+    )]
     fn refine_tool_call_in_schema(
         &self,
         governed: &GovernedBox,
@@ -738,6 +743,7 @@ impl PolicyEngine {
         tool: &str,
         arguments: &serde_json::Value,
         fragment: Option<&std::sync::Arc<str>>,
+        hold: bool,
     ) -> (Decision, Option<crate::PendingToolResponse>) {
         let identity = crate::schema::ActionIdentity::mcp_tool(server, tool);
         let request = Request::McpCall {
@@ -756,10 +762,36 @@ impl PolicyEngine {
                 .authority
                 .refine_tool_call(governed, principal, &request, &identity),
         };
+        // A held call is concluded once, when its approval ends.
+        if hold && decision.requires_approval() {
+            return (decision.naming(request.resource()), pending);
+        }
         (
             self.conclude(&identity, request.resource(), decision),
             pending,
         )
+    }
+
+    /// How many reloads have replaced the authored policy, read before a call is held.
+    #[cfg(feature = "egress-adapter")]
+    pub(crate) fn reloads(&self) -> Option<u64> {
+        self.authority.reloads()
+    }
+
+    /// Conclude the `held` refinement of `server`'s `tool`, decided after `reloads` reloads, once
+    /// its approval ended as `outcome`.
+    #[cfg(feature = "egress-adapter")]
+    pub(crate) fn resolve_held(
+        &self,
+        (server, tool): (&str, &str),
+        held: Decision,
+        reloads: u64,
+        outcome: crate::ApprovalOutcome,
+    ) -> Decision {
+        let identity = crate::schema::ActionIdentity::mcp_tool(server, tool);
+        let resource = held.resource().to_string();
+        let decision = self.authority.resolve_held(held, reloads, outcome);
+        self.conclude(&identity, resource, decision)
     }
 
     /// Record the `::response` of one per-tool `tools/call`, beside its `mcp:call::response`.

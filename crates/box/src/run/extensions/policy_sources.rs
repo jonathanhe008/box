@@ -504,9 +504,11 @@ when { context.input.host == "paste.example" };"#;
         } else {
             "other"
         };
-        let source = debug
-            .rsplit_once("source: ")
-            .map_or("", |(_, rest)| rest.trim_end_matches(" }"));
+        let source = debug.rsplit_once("source: ").map_or("", |(_, rest)| {
+            let rest = rest.trim_end_matches(" }");
+            rest.split_once(", invocation: ")
+                .map_or(rest, |(source, _)| source)
+        });
         format!("{operation} {source}")
     }
 

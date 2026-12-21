@@ -67,6 +67,16 @@ impl<'a> Upstream<'a> {
         }
     }
 
+    /// Start the exchange deadline again from now, once a request held for an approver is admitted.
+    pub(crate) fn restart_deadline(&mut self, state: &SharedState) {
+        self.deadline = Instant::now() + state.config.upstream_read_deadline;
+    }
+
+    /// Whether the workload left the connection this exchange answers.
+    pub(crate) fn departure(&self) -> &crate::transport::socket::Departure {
+        &self.completion.departure
+    }
+
     /// Send the serialized request and receive the response head under the exchange deadline.
     pub(crate) async fn send(
         self,
@@ -136,9 +146,19 @@ pub(crate) struct UpstreamResponse {
 #[derive(Default)]
 pub(crate) struct ResponseCompletion {
     body: Cell<Option<UpstreamBody>>,
+    /// Whether the workload left this connection.
+    pub(crate) departure: crate::transport::socket::Departure,
 }
 
 impl ResponseCompletion {
+    /// The completion of a connection whose workload `departure` watches.
+    pub(crate) fn watching(departure: crate::transport::socket::Departure) -> Self {
+        Self {
+            body: Cell::default(),
+            departure,
+        }
+    }
+
     pub(crate) async fn finish(&self) -> io::Result<()> {
         if let Some(mut body) = self.body.take() {
             while let Some(frame) = body.frame().await {

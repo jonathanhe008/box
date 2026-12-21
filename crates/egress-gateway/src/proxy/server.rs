@@ -34,18 +34,23 @@ pub(crate) fn serve_connection<C: Socket>(
     state: &SharedState,
     connect_only: bool,
 ) -> Result<()> {
+    // A held request watches whether the workload left, on a handle to the same socket.
+    let departure = client
+        .shutdown_handle()
+        .map(socket::Departure::of)
+        .unwrap_or_default();
     socket::block_on(async {
         let client = client
             .into_async()
             .map_err(|e| ProxyError::Io(format!("client socket: {e}")))?;
         let tunnel = Cell::new(None);
-        let completion = ResponseCompletion::default();
+        let completion = ResponseCompletion::watching(departure.clone());
         serve(client, &completion, |request, head| {
             first_request(request, head, state, connect_only, &tunnel, &completion)
         })
         .await?;
         match tunnel.take() {
-            Some(tunnel) => intercept_tls(tunnel, state).await,
+            Some(tunnel) => intercept_tls(tunnel, state, departure).await,
             None => Ok(()),
         }
     })?
@@ -224,7 +229,11 @@ fn admit(
 }
 
 /// Terminate the workload's TLS in the tunnel, and serve its request.
-async fn intercept_tls(tunnel: Tunnel, state: &SharedState) -> Result<()> {
+async fn intercept_tls(
+    tunnel: Tunnel,
+    state: &SharedState,
+    departure: socket::Departure,
+) -> Result<()> {
     let server_config = tls::server_config_for_host(&state.ca, &tunnel.connect.host)?;
     let raw = tunnel
         .upgrade
@@ -241,7 +250,7 @@ async fn intercept_tls(tunnel: Tunnel, state: &SharedState) -> Result<()> {
         correlation,
         ..
     } = tunnel;
-    let completion = ResponseCompletion::default();
+    let completion = ResponseCompletion::watching(departure);
     let (completion, pending) = (&completion, &Cell::new(None));
     serve(client, completion, |mut request, head| async move {
         let handshake = websocket::classify(&request)

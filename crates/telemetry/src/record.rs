@@ -154,6 +154,16 @@ pub enum DecisionCause {
     InternalFault,
     /// An enforcement gate decided, so no authored policy determined the result.
     Enforcement,
+    /// An approver denied a call an `@approve` rule held.
+    ApprovalRejected,
+    /// No approver answered a held call before its approval expired.
+    ApprovalExpired,
+    /// No approver could answer a call an `@approve` rule held.
+    ApprovalUnavailable,
+    /// The workload left before an approver answered a call an `@approve` rule held.
+    ApprovalAbandoned,
+    /// The policy was replaced while a call an `@approve` rule held waited.
+    ApprovalSuperseded,
 }
 
 impl DecisionCause {
@@ -167,6 +177,11 @@ impl DecisionCause {
             Self::PolicyPending => "policy_pending",
             Self::InternalFault => "internal_fault",
             Self::Enforcement => "enforcement",
+            Self::ApprovalRejected => "approval_rejected",
+            Self::ApprovalExpired => "approval_expired",
+            Self::ApprovalUnavailable => "approval_unavailable",
+            Self::ApprovalAbandoned => "approval_abandoned",
+            Self::ApprovalSuperseded => "approval_superseded",
         }
     }
 
@@ -186,6 +201,11 @@ impl DecisionCause {
                 | Self::PolicyPending
                 | Self::InternalFault
                 | Self::Enforcement
+                | Self::ApprovalRejected
+                | Self::ApprovalExpired
+                | Self::ApprovalUnavailable
+                | Self::ApprovalAbandoned
+                | Self::ApprovalSuperseded
         )
     }
 }
@@ -526,6 +546,11 @@ pub struct DecisionRecord {
     first_flip: bool,
     /// Each rule that would have denied the action in log-only mode, across all its legs and gates.
     would_deny: Vec<String>,
+    /// Whether every rule in `would_deny` carries `@approve`, so enforcing would have held the
+    /// call for an approver rather than refused it.
+    would_approve: bool,
+    /// The approval that ended this decision: its id, its state, and its approver.
+    approval: Option<(String, &'static str, Option<String>)>,
     /// The one inbound request open when the decision was made, when exactly one was.
     invocation: Option<String>,
     unix_nanos: u128,
@@ -626,6 +651,7 @@ impl DecisionRecord {
     #[must_use]
     pub fn with_would_deny(mut self, rules: impl IntoIterator<Item = String>) -> Self {
         self.would_deny = rules.into_iter().collect();
+        self.would_approve &= !self.would_deny.is_empty();
         self
     }
 
@@ -633,6 +659,40 @@ impl DecisionRecord {
     #[must_use]
     pub fn would_deny(&self) -> &[String] {
         &self.would_deny
+    }
+
+    /// State that every rule in `would_deny` carries `@approve`, so enforcing would have held the
+    /// call for an approver rather than refused it.
+    ///
+    /// Only a record that names a would-deny can say so, so one that names none is left as it is.
+    #[must_use]
+    pub fn would_have_asked(mut self) -> Self {
+        self.would_approve = !self.would_deny.is_empty();
+        self
+    }
+
+    /// Whether enforcing would have held the call for an approver, as
+    /// `strands.box.policy.would_approve` states it.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn would_approve(&self) -> bool {
+        self.would_approve
+    }
+
+    /// State the approval `id` that ended this decision, its `state`, and who answered it.
+    #[must_use]
+    pub fn approved_as(mut self, id: &str, state: &'static str, approver: Option<&str>) -> Self {
+        self.approval = Some((bounded(id), state, approver.map(bounded)));
+        self
+    }
+
+    /// The approval that ended this decision: its id, its state, and its approver.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn approval(&self) -> Option<(&str, &'static str, Option<&str>)> {
+        self.approval
+            .as_ref()
+            .map(|(id, state, approver)| (id.as_str(), *state, approver.as_deref()))
     }
 
     /// State the one inbound request open when the decision was made, by the id Box authored.
@@ -750,6 +810,16 @@ impl DecisionRecord {
         if !self.would_deny.is_empty() {
             pairs.push((WOULD_DENY_IDS, text_list(self.would_deny.iter().cloned())));
         }
+        if self.would_approve {
+            pairs.push((WOULD_APPROVE, AnyValue::Boolean(true)));
+        }
+        if let Some((id, state, approver)) = &self.approval {
+            pairs.push((APPROVAL_ID, id.clone().into()));
+            pairs.push((APPROVAL_STATE, (*state).into()));
+            if let Some(approver) = approver {
+                pairs.push((APPROVAL_APPROVER, approver.clone().into()));
+            }
+        }
         if let Some(invocation) = &self.invocation {
             pairs.push((INVOCATION_ID, invocation.clone().into()));
         }
@@ -792,12 +862,18 @@ impl DecisionRecord {
 
     /// The one policy that decided, or `None` when no authored policy did.
     ///
-    /// Only `Permitted` and `Forbidden` mean an authored rule reached the verdict. `NoMatch`,
-    /// `PolicyPending`, `InternalFault`, and `Enforcement` each mean it did not, and a fault keeps
-    /// its attribution, so the cause is what separates them.
+    /// Only `Permitted`, `Forbidden`, and an approval's ending mean an authored rule reached the
+    /// verdict. `NoMatch`, `PolicyPending`, `InternalFault`, and `Enforcement` each mean it did
+    /// not, and a fault keeps its attribution, so the cause is what separates them.
     fn governing(&self) -> Option<&DeterminingPolicy> {
         match self.cause {
-            DecisionCause::Permitted | DecisionCause::Forbidden => self.determining.first(),
+            DecisionCause::Permitted
+            | DecisionCause::Forbidden
+            | DecisionCause::ApprovalRejected
+            | DecisionCause::ApprovalExpired
+            | DecisionCause::ApprovalUnavailable
+            | DecisionCause::ApprovalAbandoned
+            | DecisionCause::ApprovalSuperseded => self.determining.first(),
             _ => None,
         }
     }
@@ -844,6 +920,8 @@ impl DecisionRecord {
             enforced: true,
             first_flip: false,
             would_deny: Vec::new(),
+            would_approve: false,
+            approval: None,
             invocation: None,
             unix_nanos: SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -856,6 +934,12 @@ impl DecisionRecord {
 const DETERMINING_IDS: &str = "strands.box.policy.determining.ids";
 /// Each rule that would have denied an action log-only mode let through.
 const WOULD_DENY_IDS: &str = "strands.box.policy.would_deny.ids";
+/// That every would-deny rule carries `@approve`, so enforcing would have held the call.
+const WOULD_APPROVE: &str = "strands.box.policy.would_approve";
+/// The approval that ended a held call: its id, its state, and who answered.
+const APPROVAL_ID: &str = "strands.box.approval.id";
+const APPROVAL_STATE: &str = "strands.box.approval.state";
+const APPROVAL_APPROVER: &str = "strands.box.approval.approver";
 /// The box-authored id of the one inbound request open when the decision was made.
 const INVOCATION_ID: &str = "strands.box.invocation.id";
 
@@ -952,6 +1036,10 @@ pub enum ControlOperation {
     IngressUnread,
     /// An ingress connection that was bytes alone closed.
     IngressUnreadClosed,
+    /// A call an `@approve` rule held was sent to the approvers.
+    ApprovalRequested,
+    /// The approval of a held call ended: approved, rejected, expired, or unavailable.
+    ApprovalResolved,
 }
 
 impl ControlOperation {
@@ -971,6 +1059,8 @@ impl ControlOperation {
             Self::ExtensionStopped => "extension_stopped",
             Self::IngressUnread => "ingress_unread",
             Self::IngressUnreadClosed => "ingress_unread_closed",
+            Self::ApprovalRequested => "approval_requested",
+            Self::ApprovalResolved => "approval_resolved",
         }
     }
 }
@@ -1062,6 +1152,8 @@ pub struct ControlRecord {
     digest: Option<String>,
     /// The forbid source a policy change set or removed, and its version.
     source: Option<(String, Option<String>)>,
+    /// The one inbound request open when the operation began, on an approval record.
+    invocation: Option<String>,
 }
 
 impl ControlRecord {
@@ -1111,6 +1203,21 @@ impl ControlRecord {
         self
     }
 
+    /// State the one inbound request open when this record's operation began, by the id Box
+    /// authored, which reaches `strands.box.invocation.id`.
+    #[must_use]
+    pub fn in_invocation(mut self, invocation: &str) -> Self {
+        self.invocation = Some(bounded(invocation));
+        self
+    }
+
+    /// The invocation this record's operation began in, as `strands.box.invocation.id` states it.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn invocation(&self) -> Option<&str> {
+        self.invocation.as_deref()
+    }
+
     /// The signal this record arrives on. Every control-plane record shares one.
     #[must_use]
     pub(crate) fn signal(&self) -> Signal {
@@ -1151,6 +1258,9 @@ impl ControlRecord {
                 pairs.push(("strands.box.control.origin_version", version.clone()));
             }
         }
+        if let Some(invocation) = &self.invocation {
+            pairs.push((INVOCATION_ID, invocation.clone()));
+        }
         pairs
     }
 
@@ -1180,6 +1290,7 @@ impl ControlRecord {
             enforcement: None,
             digest: None,
             source: None,
+            invocation: None,
             unix_nanos: SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map_or(0, |since| since.as_nanos()),
@@ -1554,6 +1665,8 @@ mod tests {
                 ControlOperation::ExtensionStopped,
                 ControlOperation::IngressUnread,
                 ControlOperation::IngressUnreadClosed,
+                ControlOperation::ApprovalRequested,
+                ControlOperation::ApprovalResolved,
             ]
             .map(ControlOperation::as_str),
             [
@@ -1569,7 +1682,67 @@ mod tests {
                 "extension_stopped",
                 "ingress_unread",
                 "ingress_unread_closed",
+                "approval_requested",
+                "approval_resolved",
             ]
+        );
+    }
+
+    /// **A decision's approval and would-approve read back as stated**, and an approval
+    /// record names the invocation its call was held in.
+    #[test]
+    fn a_decisions_approval_and_would_approve_read_back() {
+        let decision =
+            DecisionRecord::deny(r#"notes::Action::"delete""#, "notes/delete", "ask", "no")
+                .caused_by(DecisionCause::ApprovalRejected)
+                .determined_by([DeterminingPolicy::new("ask")])
+                .approved_as("apr-1", "rejected", Some("ana"));
+        assert_eq!(
+            decision.approval(),
+            Some(("apr-1", "rejected", Some("ana")))
+        );
+        assert_eq!(decision.rule(), "ask", "the rule that asked governs");
+        let attributes = decision.attributes();
+        for (key, value) in [
+            (APPROVAL_ID, "apr-1"),
+            (APPROVAL_STATE, "rejected"),
+            (APPROVAL_APPROVER, "ana"),
+        ] {
+            assert_eq!(text_of(&attributes, key).as_deref(), Some(value), "{key}");
+        }
+        assert!(
+            attributes.iter().all(|(key, _)| *key != WOULD_APPROVE),
+            "an enforced denial would not have asked"
+        );
+
+        let observed = DecisionRecord::deny(r#"notes::Action::"delete""#, "notes/delete", "a", "x")
+            .caused_by(DecisionCause::Forbidden)
+            .not_enforced()
+            .would_have_asked();
+        assert!(!observed.would_approve(), "no would-deny, nothing to ask");
+        let observed = observed
+            .with_would_deny(["ask".to_string()])
+            .would_have_asked();
+        assert!(observed.would_approve());
+        assert!(
+            observed
+                .attributes()
+                .iter()
+                .any(|(key, value)| *key == WOULD_APPROVE
+                    && matches!(value, AnyValue::Boolean(true)))
+        );
+        assert!(
+            !observed.clone().with_would_deny([]).would_approve(),
+            "clearing the would-deny clears it"
+        );
+
+        let requested = ControlRecord::completed(ControlOperation::ApprovalRequested, "apr-1")
+            .in_invocation("inv-0123");
+        assert_eq!(requested.invocation(), Some("inv-0123"));
+        assert!(
+            requested
+                .attributes()
+                .contains(&(INVOCATION_ID, "inv-0123".to_string()))
         );
     }
 
@@ -2221,8 +2394,18 @@ mod tests {
             DecisionCause::PolicyPending,
             DecisionCause::InternalFault,
             DecisionCause::Enforcement,
+            DecisionCause::ApprovalRejected,
+            DecisionCause::ApprovalExpired,
+            DecisionCause::ApprovalUnavailable,
+            DecisionCause::ApprovalAbandoned,
+            DecisionCause::ApprovalSuperseded,
         ] {
             assert!(cause.admits_deny(), "{} denies", cause.as_str());
+            assert!(
+                cause == DecisionCause::Enforcement || !cause.admits_permit(),
+                "{} never permits",
+                cause.as_str()
+            );
         }
         assert!(
             !DecisionCause::Permitted.admits_deny(),
@@ -2276,6 +2459,11 @@ mod tests {
             DecisionCause::PolicyPending,
             DecisionCause::InternalFault,
             DecisionCause::Enforcement,
+            DecisionCause::ApprovalRejected,
+            DecisionCause::ApprovalExpired,
+            DecisionCause::ApprovalUnavailable,
+            DecisionCause::ApprovalAbandoned,
+            DecisionCause::ApprovalSuperseded,
         ];
         for (index, one) in every.iter().enumerate() {
             for other in &every[index + 1..] {

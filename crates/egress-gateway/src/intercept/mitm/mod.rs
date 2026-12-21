@@ -179,6 +179,47 @@ pub(crate) struct SharedState {
     pub(crate) reply_copies: Arc<body::CopyBudget>,
     /// The TCP address this gateway listens on, which it never dials; `None` for AF_UNIX.
     pub(crate) listening: Option<SocketAddr>,
+    /// The calls held for an approver at once, each of which keeps its connection.
+    pub(crate) holds: HoldSlots,
+}
+
+/// The calls a gateway holds for an approver at once: at most a quarter of its connections, so
+/// held calls never take every connection from the calls no rule holds.
+pub(crate) struct HoldSlots {
+    held: std::sync::atomic::AtomicUsize,
+    limit: usize,
+}
+
+impl HoldSlots {
+    /// The slots of a gateway that serves `max_connections` at once.
+    pub(crate) fn for_connections(max_connections: usize) -> Self {
+        Self {
+            held: std::sync::atomic::AtomicUsize::new(0),
+            limit: max_connections / 4,
+        }
+    }
+
+    /// One slot, until the returned guard drops, or `None` when every slot is taken.
+    pub(crate) fn take(&self) -> Option<HoldSlot<'_>> {
+        use std::sync::atomic::Ordering;
+        self.held
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |held| {
+                (held < self.limit).then_some(held + 1)
+            })
+            .ok()
+            .map(|_| HoldSlot(self))
+    }
+}
+
+/// One taken [`HoldSlots`] slot, given back on drop.
+pub(crate) struct HoldSlot<'a>(&'a HoldSlots);
+
+impl Drop for HoldSlot<'_> {
+    fn drop(&mut self) {
+        self.0
+            .held
+            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
 }
 
 impl SharedState {
@@ -369,6 +410,7 @@ impl MitmInterceptor {
                 Bound::Tcp(_, address) => Some(*address),
                 Bound::Unix(..) => None,
             },
+            holds: HoldSlots::for_connections(config.max_connections),
         });
 
         let connections = Arc::new(listener::Connections::new(config.max_connections));
@@ -404,5 +446,23 @@ impl MitmInterceptor {
             accept_thread,
             host_roots,
         ))
+    }
+}
+
+#[cfg(test)]
+mod hold_slot_tests {
+    use super::HoldSlots;
+
+    /// A quarter of the connections, rounded down, so a gateway with fewer than four holds none.
+    #[test]
+    fn a_gateway_holds_at_most_a_quarter_of_its_connections() {
+        for (connections, limit) in [(0, 0), (3, 0), (4, 1), (8, 2), (256, 64)] {
+            let slots = HoldSlots::for_connections(connections);
+            let taken: Vec<_> = std::iter::from_fn(|| slots.take()).take(1000).collect();
+            assert_eq!(taken.len(), limit, "{connections} connections");
+        }
+        let slots = HoldSlots::for_connections(4);
+        drop(slots.take());
+        assert!(slots.take().is_some(), "a dropped slot is given back");
     }
 }

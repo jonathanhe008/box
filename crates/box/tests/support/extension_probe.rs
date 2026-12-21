@@ -1,6 +1,6 @@
 //! An extension that speaks the extension protocol for `box_extensions` and `box_credentials`:
-//! `initialize`, one `feed/subscribe`, the taps it is asked for, then `initialized`, and each fd 3
-//! frame copied to a file.
+//! `initialize`, one `feed/subscribe`, the taps it is asked for, then `initialized`, each fd 3
+//! frame copied to a file, and each approval answered as it is told.
 //!
 //! | Variable | Says |
 //! |---|---|
@@ -14,6 +14,8 @@
 //! | `BOX_EXTENSION_PROBE_EGRESS_HOSTS` | when set, the JSON list `egress/tap` names after the subscription |
 //! | `BOX_EXTENSION_PROBE_ENV` | the file the probe writes the names of its environment to, when set |
 //! | `BOX_EXTENSION_PROBE_PID` | the file the probe writes its process id to once it runs, when set |
+//! | `BOX_EXTENSION_PROBE_APPROVE` | how each `approval/request` is answered: `allow`, `deny`, `ignore`, or `exit` (the probe exits); unset ignores each |
+//! | `BOX_EXTENSION_PROBE_APPROVE_DELAY_MS` | how long the probe waits before it sends each `allow` or `deny`, when set |
 
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead as _, BufReader, Write as _};
@@ -149,7 +151,39 @@ fn main() {
         copying.join().expect("the frame copier");
         return;
     }
+    let approve = std::env::var("BOX_EXTENSION_PROBE_APPROVE").ok();
     let copying = std::thread::spawn(move || copy_frames(frames));
-    while receive(&mut stdin, &mut log).is_some() {}
+    let mut answers = 200;
+    while let Some(line) = receive(&mut stdin, &mut log) {
+        let Some(approve) = approve.as_deref() else {
+            continue;
+        };
+        let Ok(message) = serde_json::from_str::<serde_json::Value>(&line) else {
+            continue;
+        };
+        if message["method"] != "approval/request" {
+            continue;
+        }
+        match approve {
+            "exit" => std::process::exit(0),
+            "allow" | "deny" => {
+                if let Some(delay) = std::env::var("BOX_EXTENSION_PROBE_APPROVE_DELAY_MS")
+                    .ok()
+                    .and_then(|delay| delay.parse::<u64>().ok())
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(delay));
+                }
+                answers += 1;
+                let answer = serde_json::json!({
+                    "jsonrpc": "2.0", "id": answers, "method": "approval/answer",
+                    "params": {
+                        "id": message["params"]["id"], "decision": approve, "approver": "probe",
+                    },
+                });
+                send(&answer.to_string());
+            }
+            _ => {}
+        }
+    }
     copying.join().expect("the frame copier");
 }

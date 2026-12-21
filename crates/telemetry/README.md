@@ -100,6 +100,10 @@ thread. It must neither block nor wait. `ObservedRecord::otlp_json` is the recor
 `LogRecord`, as a file target stores it without its resource, which `Collector::run_id` names. A second call is refused and leaves the first observer
 in place.
 
+A `DecisionRecord` states whether a log-only denial would have waited for an approver
+(`would_have_asked`) and the approval that ended a held call (`approved_as`). A `ControlRecord` names the invocation an approval was held in
+with `in_invocation`.
+
 ## The agent's own signals
 
 The collector binds one loopback port and the box hands the agent its address in

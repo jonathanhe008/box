@@ -132,7 +132,7 @@ async fn a_started_extension_is_granted_feed_and_receives_each_decision_on_fd_3(
     let directory = tempfile::tempdir().unwrap();
     let script = format!(
         "{}{}{INITIALIZED}{COPY_FRAMES}",
-        initialize("[\"feed\",\"approval\",\"frobnicate\"]"),
+        initialize("[\"feed\",\"example\",\"frobnicate\"]"),
         request(
             r#"{"jsonrpc":"2.0","id":2,"method":"feed/subscribe","params":{"id":"all","kinds":["decision"]}}"#,
             "subscribe"
@@ -160,7 +160,7 @@ async fn a_started_extension_is_granted_feed_and_receives_each_decision_on_fd_3(
     assert_eq!(
         result["refused"],
         json!([
-            {"capability": "approval", "reason": "not supported by this box"},
+            {"capability": "example", "reason": "not supported by this box"},
             {"capability": "frobnicate", "reason": "not supported by this box"},
         ])
     );
@@ -324,7 +324,7 @@ async fn a_method_outside_the_grants_is_refused_by_its_code() {
             "subscribe"
         ),
         request(
-            r#"{"jsonrpc":"2.0","id":3,"method":"approval/answer","params":{}}"#,
+            r#"{"jsonrpc":"2.0","id":3,"method":"example/answer","params":{}}"#,
             "unanswered"
         ),
         request(
@@ -613,4 +613,432 @@ async fn the_program_receives_only_its_composed_environment() {
         .collect();
     names.sort_unstable();
     assert_eq!(names, ["DIR", "PATH"], "{environment}");
+}
+
+/// Wait at most 10 s for `$DIR/<file>` to hold a line.
+async fn written(directory: &Path, file: &str) {
+    let path = directory.join(file);
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while std::fs::metadata(&path).map_or(true, |file| file.len() == 0) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{file} was not written"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+fn ticket(id: &str, ttl: Duration) -> egress_gateway::ApprovalTicket {
+    egress_gateway::ApprovalTicket {
+        id: id.to_string(),
+        action: r#"notes::Action::"delete""#.to_string(),
+        resource: "notes/delete".to_string(),
+        rule_id: "ask-delete".to_string(),
+        question: "Delete note 7?".to_string(),
+        input: json!({"id": 7}),
+        ttl,
+    }
+}
+
+/// Each approval control record: its operation, outcome, reason or detail, and invocation.
+fn approval_records(records: &Mutex<Vec<Value>>) -> Vec<(String, String, String, Option<String>)> {
+    records
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|record| {
+            let operation = attribute(record, "strands.box.control.operation")?;
+            operation.starts_with("approval_").then(|| {
+                (
+                    operation,
+                    attribute(record, "strands.box.control.outcome").unwrap_or_default(),
+                    attribute(record, "strands.box.control.reason")
+                        .or_else(|| attribute(record, "strands.box.control.detail"))
+                        .unwrap_or_default(),
+                    attribute(record, "strands.box.invocation.id"),
+                )
+            })
+        })
+        .collect()
+}
+
+/// An approval extension: it keeps the request in `$DIR/request`, waits `$PAUSE` seconds, then
+/// answers it with `$DECISION` twice, keeping Box's answers in `$DIR/first` and `$DIR/second`.
+fn approver(directory: &Path, decision: &str, pause: &str) -> Launch {
+    let script = format!(
+        "{}{INITIALIZED}read -r request; printf '%s\\n' \"$request\" > \"$DIR/request\"\n\
+         id=$(printf '%s' \"$request\" | sed -n 's/.*\"id\":\"\\(apr-[^\"]*\\)\".*/\\1/p')\n\
+         sleep \"$PAUSE\"\n\
+         line=\"{{\\\"jsonrpc\\\":\\\"2.0\\\",\\\"id\\\":2,\\\"method\\\":\\\"approval/answer\\\",\
+         \\\"params\\\":{{\\\"id\\\":\\\"$id\\\",\\\"decision\\\":\\\"$DECISION\\\",\
+         \\\"approver\\\":\\\"ana\\\"}}}}\"\n\
+         printf '%s\\n' \"$line\"; read -r answer; printf '%s\\n' \"$answer\" > \"$DIR/first\"\n\
+         printf '%s\\n' \"$line\"; read -r answer; printf '%s\\n' \"$answer\" > \"$DIR/second\"\n\
+         while read -r line; do :; done\n",
+        initialize("[\"approval\"]"),
+    );
+    let mut launch = launch("approver", &script, directory, true);
+    // `approval` is granted only when the operator names it.
+    launch.grant = Some(vec!["approval".to_string()]);
+    launch.environment =
+        credentials::PassLists::new(["DIR", "DECISION", "PAUSE"], Vec::<String>::new())
+            .expect("a pass list")
+            .compose([
+                ("DIR".into(), directory.as_os_str().to_owned()),
+                ("DECISION".into(), decision.into()),
+                ("PAUSE".into(), pause.into()),
+            ]);
+    launch
+}
+
+/// **An approval takes exactly one answer**: the first resolves the held call, and a second one
+/// for the same id is refused with -33003.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_approval_takes_one_answer_and_refuses_a_second() {
+    for (decision, expected) in [
+        (
+            "allow",
+            egress_gateway::ApprovalVerdict::Approved {
+                approver: "ana".to_string(),
+            },
+        ),
+        (
+            "deny",
+            egress_gateway::ApprovalVerdict::Rejected {
+                approver: "ana".to_string(),
+            },
+        ),
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let Harness {
+            hub,
+            controls: records,
+            ..
+        } = hub();
+        hub.start(approver(directory.path(), decision, "0"), START_DEADLINE)
+            .await
+            .expect("the approver starts");
+        let verdict = hub
+            .approval_gate(Arc::new(ingress::Invocations::new()))
+            .wait(ticket("apr-test-1", Duration::from_secs(30)))
+            .await;
+        assert_eq!(verdict, expected);
+        written(directory.path(), "second").await;
+        hub.stop().await;
+
+        let request = answer(directory.path(), "request");
+        assert_eq!(request["method"], "approval/request");
+        let params = &request["params"];
+        assert_eq!(params["id"], "apr-test-1");
+        assert_eq!(params["action"], r#"notes::Action::"delete""#);
+        assert_eq!(params["resource"], "notes/delete");
+        assert_eq!(params["rule_id"], "ask-delete");
+        assert_eq!(params["question"], "Delete note 7?");
+        assert_eq!(params["input"], json!({"id": 7}));
+        assert!(
+            params["expires_at"]
+                .as_str()
+                .is_some_and(|time| time.ends_with('Z')),
+            "{params}"
+        );
+        assert_eq!(params.get("invocation"), None, "no invocation was open");
+        assert_eq!(answer(directory.path(), "first")["result"], json!({}));
+        assert_eq!(
+            answer(directory.path(), "second")["error"]["code"],
+            -33003,
+            "a second answer is refused"
+        );
+        assert_eq!(hub.approvals.waiting(), 0);
+        let recorded = approval_records(&records);
+        assert_eq!(recorded.len(), 2, "{recorded:?}");
+        assert_eq!(
+            (recorded[0].0.as_str(), recorded[0].1.as_str()),
+            ("approval_requested", "ok"),
+        );
+        assert_eq!(recorded[1].0, "approval_resolved");
+        assert_eq!(
+            recorded[1].1,
+            if decision == "allow" { "ok" } else { "refused" }
+        );
+    }
+}
+
+/// **An approval request names the one inbound request open as the call is held**, and both of
+/// its records name it too; with two open, none is named.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_approval_names_the_one_invocation_open_as_the_call_is_held() {
+    for open in [1, 2] {
+        let directory = tempfile::tempdir().unwrap();
+        let Harness {
+            hub,
+            controls: records,
+            ..
+        } = hub();
+        hub.start(approver(directory.path(), "allow", "0"), START_DEADLINE)
+            .await
+            .expect("the approver starts");
+        let invocations = Arc::new(ingress::Invocations::new());
+        let gate = hub.approval_gate(Arc::clone(&invocations));
+        let ids: Vec<String> = (0..open).map(|_| invocations.open_for_tests()).collect();
+        let verdict = gate
+            .wait(ticket("apr-test-inv", Duration::from_secs(30)))
+            .await;
+        assert!(
+            matches!(verdict, egress_gateway::ApprovalVerdict::Approved { .. }),
+            "{verdict:?}"
+        );
+        for id in &ids {
+            invocations.close_for_tests(id);
+        }
+        written(directory.path(), "second").await;
+        hub.stop().await;
+
+        let named = (open == 1).then(|| ids[0].clone());
+        let params = &answer(directory.path(), "request")["params"];
+        assert_eq!(
+            params.get("invocation").and_then(Value::as_str),
+            named.as_deref(),
+            "{open} open: {params}"
+        );
+        let stamps: Vec<Option<String>> = approval_records(&records)
+            .into_iter()
+            .map(|(_, _, _, invocation)| invocation)
+            .collect();
+        assert_eq!(stamps, [named.clone(), named], "{open} open");
+    }
+}
+
+/// **An approval no one answers in time expires**, and the late answer is refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unanswered_approval_expires_and_a_late_answer_is_refused() {
+    let directory = tempfile::tempdir().unwrap();
+    let Harness {
+        hub,
+        controls: records,
+        ..
+    } = hub();
+    hub.start(approver(directory.path(), "allow", "1"), START_DEADLINE)
+        .await
+        .expect("the approver starts");
+    let started = std::time::Instant::now();
+    let verdict = hub
+        .approval_gate(Arc::new(ingress::Invocations::new()))
+        .wait(ticket("apr-test-2", Duration::from_millis(300)))
+        .await;
+    assert_eq!(verdict, egress_gateway::ApprovalVerdict::Expired);
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "the deadline ends the wait"
+    );
+    written(directory.path(), "first").await;
+    hub.stop().await;
+    assert_eq!(answer(directory.path(), "first")["error"]["code"], -33003);
+    assert!(
+        approval_records(&records)
+            .iter()
+            .any(
+                |(operation, _, reason, _)| operation == "approval_resolved" && reason == "expired"
+            )
+    );
+}
+
+/// **A wait the gateway drops is withdrawn**: as when the workload leaves, the approval leaves
+/// the waiting set, its end is recorded as `withdrawn`, and the approver's later answer is refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wait_the_gateway_drops_is_recorded_withdrawn() {
+    let directory = tempfile::tempdir().unwrap();
+    let Harness {
+        hub,
+        controls: records,
+        ..
+    } = hub();
+    hub.start(approver(directory.path(), "allow", "1"), START_DEADLINE)
+        .await
+        .expect("the approver starts");
+    let wait = hub
+        .approval_gate(Arc::new(ingress::Invocations::new()))
+        .wait(ticket("apr-test-gone", Duration::from_secs(30)));
+    // The gateway stops waiting before the approver answers.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), wait)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        hub.approvals().waiting(),
+        0,
+        "the approval left the waiting set"
+    );
+    written(directory.path(), "first").await;
+    hub.stop().await;
+    assert_eq!(answer(directory.path(), "first")["error"]["code"], -33003);
+    assert!(
+        approval_records(&records)
+            .iter()
+            .any(
+                |(operation, outcome, reason, _)| operation == "approval_resolved"
+                    && outcome == "refused"
+                    && reason == "withdrawn"
+            ),
+        "{:?}",
+        approval_records(&records)
+    );
+}
+
+/// **A stopping box ends every held call unavailable at once, and refuses the late answer**: a
+/// wait the approver would answer only after its pause ends when the box closes its approvals, a
+/// wait asked for after that never waits, and the approver's later `allow` is refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn closing_the_approvals_ends_every_held_call_and_refuses_a_late_answer() {
+    let directory = tempfile::tempdir().unwrap();
+    let Harness {
+        hub,
+        controls: records,
+        ..
+    } = hub();
+    hub.start(approver(directory.path(), "allow", "2"), START_DEADLINE)
+        .await
+        .expect("the approver starts");
+    let gate = hub.approval_gate(Arc::new(ingress::Invocations::new()));
+    let waiting = tokio::spawn(gate.wait(ticket("apr-test-close", Duration::from_secs(60))));
+    written(directory.path(), "request").await;
+    let started = std::time::Instant::now();
+    hub.approvals().close();
+    let verdict = waiting.await.expect("the wait");
+    assert_eq!(verdict, egress_gateway::ApprovalVerdict::Unavailable);
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "the close ends it"
+    );
+    let after = hub
+        .approval_gate(Arc::new(ingress::Invocations::new()))
+        .wait(ticket("apr-test-after", Duration::from_secs(60)))
+        .await;
+    assert_eq!(after, egress_gateway::ApprovalVerdict::Unavailable);
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "and none waits after it"
+    );
+    written(directory.path(), "first").await;
+    hub.stop().await;
+    assert_eq!(
+        answer(directory.path(), "first")["error"]["code"],
+        -33003,
+        "the late answer is refused"
+    );
+    assert!(
+        approval_records(&records)
+            .iter()
+            .any(
+                |(operation, _, reason, _)| operation == "approval_requested"
+                    && reason == "the box is stopping"
+            ),
+        "{:?}",
+        approval_records(&records)
+    );
+}
+
+/// **An approver that stops while asked ends its approval as unavailable**, at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_approver_that_stops_ends_its_pending_approval_unavailable() {
+    let directory = tempfile::tempdir().unwrap();
+    let script = format!(
+        "{}{INITIALIZED}read -r request; printf '%s\\n' \"$request\" > \"$DIR/request\"\nexit 0\n",
+        initialize("[\"approval\"]"),
+    );
+    let Harness { hub, .. } = hub();
+    hub.start(
+        launch("approver", &script, directory.path(), true),
+        START_DEADLINE,
+    )
+    .await
+    .expect("the approver starts");
+    let started = std::time::Instant::now();
+    let verdict = hub
+        .approval_gate(Arc::new(ingress::Invocations::new()))
+        .wait(ticket("apr-test-3", Duration::from_secs(60)))
+        .await;
+    assert_eq!(verdict, egress_gateway::ApprovalVerdict::Unavailable);
+    assert!(started.elapsed() < Duration::from_secs(30));
+    hub.stop().await;
+}
+
+/// **Only the extension an approval was sent to may answer it**: one not granted `approval` is
+/// refused with -33001, and an answer to an id no one asked is refused with -33003.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unasked_or_unknown_answer_is_refused() {
+    let answering = |capabilities: &str, file: &str| {
+        format!(
+            "{}{INITIALIZED}{}while read -r line; do :; done\n",
+            initialize(capabilities),
+            request(
+                r#"{"jsonrpc":"2.0","id":2,"method":"approval/answer","params":{"id":"apr-none","decision":"allow","approver":"ana"}}"#,
+                file
+            ),
+        )
+    };
+    for (capabilities, grant, file, code) in [
+        ("[\"approval\"]", "approval", "unknown", -33003),
+        ("[\"feed\"]", "feed", "ungranted", -33001),
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let Harness { hub, .. } = hub();
+        let mut extension = launch(
+            "asked",
+            &answering(capabilities, file),
+            directory.path(),
+            true,
+        );
+        extension.grant = Some(vec![grant.to_string()]);
+        hub.start(extension, START_DEADLINE)
+            .await
+            .expect("the extension starts");
+        written(directory.path(), file).await;
+        hub.stop().await;
+        assert_eq!(
+            answer(directory.path(), file)["error"]["code"],
+            code,
+            "{file}"
+        );
+    }
+}
+
+/// **With no extension granted `approval`, a held call is refused at once**, and both records say so.
+#[tokio::test(flavor = "multi_thread")]
+async fn with_no_approver_a_held_call_is_unavailable_at_once() {
+    let directory = tempfile::tempdir().unwrap();
+    let script = format!("{}{INITIALIZED}{COPY_FRAMES}", initialize("[\"feed\"]"));
+    let Harness {
+        hub,
+        controls: records,
+        ..
+    } = hub();
+    hub.start(
+        launch("audit", &script, directory.path(), true),
+        START_DEADLINE,
+    )
+    .await
+    .expect("the extension starts");
+    let started = std::time::Instant::now();
+    let verdict = hub
+        .approval_gate(Arc::new(ingress::Invocations::new()))
+        .wait(ticket("apr-test-4", Duration::from_secs(60)))
+        .await;
+    assert_eq!(verdict, egress_gateway::ApprovalVerdict::Unavailable);
+    assert!(started.elapsed() < Duration::from_secs(1));
+    hub.stop().await;
+    let recorded = approval_records(&records);
+    assert!(
+        recorded.iter().any(
+            |(operation, outcome, _, _)| operation == "approval_requested" && outcome == "refused"
+        ),
+        "{recorded:?}"
+    );
+    assert!(
+        recorded
+            .iter()
+            .any(|(operation, _, reason, _)| operation == "approval_resolved"
+                && reason == "unavailable"),
+        "{recorded:?}"
+    );
 }

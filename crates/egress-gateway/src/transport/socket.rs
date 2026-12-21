@@ -65,6 +65,40 @@ pub(crate) enum SocketShutdown {
 }
 
 impl SocketShutdown {
+    /// Resolve once the peer closed its sending side or reset it, from readiness alone, since the
+    /// served connection reads nothing while a request waits; never when it cannot be watched.
+    pub(crate) async fn read_closed(&self) {
+        enum Watched {
+            Tcp(tokio::net::TcpStream),
+            Unix(tokio::net::UnixStream),
+        }
+        let watched = match self {
+            Self::Tcp(socket) => socket
+                .try_clone()
+                .and_then(tokio::net::TcpStream::from_std)
+                .map(Watched::Tcp),
+            Self::Unix(socket) => socket
+                .try_clone()
+                .and_then(tokio::net::UnixStream::from_std)
+                .map(Watched::Unix),
+        };
+        let Ok(watched) = watched else {
+            return std::future::pending().await;
+        };
+        loop {
+            let ready = match &watched {
+                Watched::Tcp(socket) => socket.ready(tokio::io::Interest::READABLE).await,
+                Watched::Unix(socket) => socket.ready(tokio::io::Interest::READABLE).await,
+            };
+            match ready {
+                Ok(ready) if ready.is_read_closed() => return,
+                // Bytes wait unread, which this watch leaves for the connection; look again soon.
+                Ok(_) => tokio::time::sleep(std::time::Duration::from_millis(50)).await,
+                Err(_) => return std::future::pending().await,
+            }
+        }
+    }
+
     pub(crate) fn shutdown(&self) {
         let _ = match self {
             Self::Tcp(socket) => socket.shutdown(std::net::Shutdown::Both),
@@ -246,6 +280,25 @@ impl Line {
 
 /// The largest head the box reads.
 pub(crate) const MAX_HEAD_BYTES: usize = 64 * 1024;
+
+/// Watches whether the workload left its connection, which a held call waits on.
+#[derive(Clone, Default)]
+pub(crate) struct Departure(Option<Arc<SocketShutdown>>);
+
+impl Departure {
+    /// Watch the connection `socket` refers to.
+    pub(crate) fn of(socket: SocketShutdown) -> Self {
+        Self(Some(Arc::new(socket)))
+    }
+
+    /// Resolve once the workload closed its sending side or reset the connection.
+    pub(crate) async fn gone(&self) {
+        match &self.0 {
+            Some(socket) => socket.read_closed().await,
+            None => std::future::pending().await,
+        }
+    }
+}
 
 /// A stream that counts what it accepts, and can copy the first head it reads.
 pub(crate) struct Counted<S> {

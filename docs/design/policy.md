@@ -353,10 +353,13 @@ of mixed types, so the rule would stay pending until discovery finishes and then
 other arms would go unenforced. It also
 refuses a temporal predicate on `mcp:call::error` or a per-tool `::error`, because an MCP call records only
 `::response`, and one on `net:connect::error`, because a connect records only `::response`. It also
-refuses a rule that carries an annotation other than `@id` or `@description`, because Box reads no
-other: a denial message written as `@reason` would load and never reach the agent. It also refuses
-a rule that carries `@id` or `@description` twice, because lowering keeps only the last value: the
-rule would be named, or would deny, with a value its author did not choose.
+refuses a rule that carries an annotation other than `@id`, `@description`, `@approve`, or
+`@approve_ttl`, because Box reads no other: a denial message written as `@reason` would load and
+never reach the agent. It also refuses a rule that carries one of those twice, because lowering
+keeps only the last value: the rule would be named, or would deny, with a value its author did not
+choose. It reads `@approve` and `@approve_ttl` from the lowered Cedar policy, and refuses them on a
+`permit`, on a rule whose head names anything but per-tool MCP actions, with an empty question,
+and `@approve_ttl` without `@approve` or outside 1 to 240 seconds.
 
 The `run` verb validates the policy before it writes any box state. A box with no local MCP server
 validates against the complete action schema. Passing this check confirms the policy text;
@@ -468,8 +471,10 @@ has these limits:
 - A temporal macro can lose its history. In Dogwood 1.1.2, a rule that calls a temporal macro such
   as `count_within` loses its accumulated state when the text before the call changes, even by a
   comment. A rule written inline keeps its state. Nothing Box ships calls a macro.
-- A verdict is allow or deny. No rule can pause a request for human approval. See [there is no
-  approval verdict](decisions.md#there-is-no-approval-verdict).
+- A verdict is allow or deny. An [`@approve` rule](../user/policy.md#a-rule-that-waits-for-an-approver)
+  denies a remote tool call with `ApprovalRequired`; the egress adapter holds that one decision,
+  unconcluded, and the approver's answer concludes it under the live lock, recording nothing new. A
+  reload since the hold refuses it. A stdio MCP tool call is never held.
 - A refusal reveals policy details. It names the component, the reason, and the rule, so a workload
   can learn the shape of the policy from what fails. See [a refusal names the component, the reason,
   and the rule](decisions.md#a-denial-names-the-rule-that-refused-it).

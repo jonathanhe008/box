@@ -7,11 +7,13 @@
 //! | [`session`] | one extension's process, control channel, handshake, and dispatch |
 //! | [`data`] | fd 3: the bounded frame queues that never wait, and their writer |
 //! | [`feed`] | the `feed` capability: decision and control frames |
+//! | [`approval`] | the `approval` capability: held calls and the one answer each takes |
 //! | [`ingress_tap`] | the `ingress` capability: each inbound HTTP request and its response head |
 //! | [`egress_tap`] | the `egress` capability: each exchange the gateway relays to a tapped host |
 //! | [`tap`] | what the two taps share: frame rendering, headers, and host patterns |
 //! | [`programs`] | startup: the checked programs, their disclosure, and the left-out extensions |
 
+pub(crate) mod approval;
 pub(crate) mod capability;
 pub(crate) mod data;
 pub(crate) mod egress_tap;
@@ -55,6 +57,7 @@ pub(crate) struct ExtensionHub {
     registry: Arc<Registry>,
     feed: Arc<feed::Feed>,
     policy: Arc<policy_sources::PolicyDoor>,
+    approvals: Arc<approval::Approvals>,
     ingress: Arc<ingress_tap::IngressTap>,
     egress: Arc<egress_tap::EgressTap>,
     controls: ControlSink,
@@ -69,34 +72,42 @@ impl ExtensionHub {
     /// The hub of the box `id` named `name`, with every capability this box implements, writing its
     /// control records to `controls`.
     pub(crate) fn new(id: &str, name: &str, run: &str, controls: ControlSink) -> Arc<Self> {
-        let feed = Arc::new(feed::Feed::default());
-        let policy = Arc::new(policy_sources::PolicyDoor::default());
-        let ingress = Arc::new(ingress_tap::IngressTap::new());
-        let egress = Arc::new(egress_tap::EgressTap::new());
-        let capabilities: Vec<Arc<dyn Capability>> = vec![
-            Arc::clone(&feed) as Arc<dyn Capability>,
-            Arc::clone(&policy) as Arc<dyn Capability>,
-            Arc::clone(&ingress) as Arc<dyn Capability>,
-            Arc::clone(&egress) as Arc<dyn Capability>,
-        ];
-        Arc::new(Self {
-            registry: Arc::new(Registry {
-                box_info: json!({
-                    "id": id,
-                    "name": name,
-                    "run": run,
-                    "version": env!("CARGO_PKG_VERSION"),
+        Arc::new_cyclic(|hub| {
+            let feed = Arc::new(feed::Feed::default());
+            let policy = Arc::new(policy_sources::PolicyDoor::default());
+            let approvals = Arc::new(approval::Approvals::new(
+                std::sync::Weak::clone(hub),
+                Arc::clone(&controls),
+            ));
+            let ingress = Arc::new(ingress_tap::IngressTap::new());
+            let egress = Arc::new(egress_tap::EgressTap::new());
+            let capabilities: Vec<Arc<dyn Capability>> = vec![
+                Arc::clone(&feed) as Arc<dyn Capability>,
+                Arc::clone(&policy) as Arc<dyn Capability>,
+                Arc::clone(&approvals) as Arc<dyn Capability>,
+                Arc::clone(&ingress) as Arc<dyn Capability>,
+                Arc::clone(&egress) as Arc<dyn Capability>,
+            ];
+            Self {
+                registry: Arc::new(Registry {
+                    box_info: json!({
+                        "id": id,
+                        "name": name,
+                        "run": run,
+                        "version": env!("CARGO_PKG_VERSION"),
+                    }),
+                    capabilities,
                 }),
-                capabilities,
-            }),
-            feed,
-            policy,
-            ingress,
-            egress,
-            controls,
-            sessions: Mutex::new(Vec::new()),
-            watchers: Mutex::new(Vec::new()),
-            stopping: AtomicBool::new(false),
+                feed,
+                policy,
+                approvals,
+                ingress,
+                egress,
+                controls,
+                sessions: Mutex::new(Vec::new()),
+                watchers: Mutex::new(Vec::new()),
+                stopping: AtomicBool::new(false),
+            }
         })
     }
 
@@ -155,6 +166,46 @@ impl ExtensionHub {
     ) -> Arc<dyn egress_gateway::ExchangeTap> {
         self.egress.read_invocations(invocations);
         Arc::clone(&self.egress) as Arc<dyn egress_gateway::ExchangeTap>
+    }
+
+    /// Where the gateway holds a call an `@approve` rule waits on, naming the one request of the
+    /// run's `invocations` open as it is held.
+    pub(crate) fn approval_gate(
+        &self,
+        invocations: Arc<ingress::Invocations>,
+    ) -> Arc<dyn egress_gateway::ApprovalGate> {
+        self.approvals.read_invocations(invocations);
+        Arc::new(approval::ApprovalHold(Arc::clone(&self.approvals)))
+    }
+
+    /// The run's approvals, which the box closes before it stops its gateway.
+    pub(crate) fn approvals(&self) -> Arc<approval::Approvals> {
+        Arc::clone(&self.approvals)
+    }
+
+    /// Queue the notification `method` to each running extension granted `capability` without
+    /// waiting; answer the name of each that took it.
+    pub(crate) fn notify_granted(
+        &self,
+        capability: &str,
+        method: &str,
+        params: &Value,
+    ) -> Vec<String> {
+        self.running()
+            .iter()
+            .filter(|session| session.peer().is_granted(capability))
+            .filter(|session| session.peer().notify(method, params.clone()))
+            .map(|session| session.name.clone())
+            .collect()
+    }
+
+    /// The name of each running extension granted `capability`.
+    pub(crate) fn granted_to(&self, capability: &str) -> Vec<String> {
+        self.running()
+            .iter()
+            .filter(|session| session.peer().is_granted(capability))
+            .map(|session| session.name.clone())
+            .collect()
     }
 
     /// Queue the notification `method` to each running extension without waiting; answer how
@@ -300,6 +351,8 @@ impl ExtensionHub {
     /// Stop the extension: `box/stopping`, stdin and fd 3 closed, then up to 5 s to exit before its
     /// process group is killed.
     pub(crate) async fn stop(&self) {
+        // No held call goes ahead once the box stops.
+        self.approvals.close();
         self.broadcast("box/stopping", &json!({}));
         self.stopping.store(true, Ordering::SeqCst);
         let sessions = self
