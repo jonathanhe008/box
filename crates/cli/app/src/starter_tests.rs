@@ -2271,6 +2271,48 @@ fn a_place_that_reads_a_variable_that_a_saved_profiles_source_passes_stops_the_s
     }
 }
 
+/// Detection reads no credential that a saved profile's extension plugin passes to its program,
+/// as it reads none of a secret source's.
+#[test]
+fn a_place_that_reads_a_variable_that_a_saved_profiles_extension_passes_stops_the_step() {
+    let plugin = "[plugin]\nname = \"@box/audit\"\nversion = 1\nkind = \"enterprise-extension\"\n\
+                  [inputs.audit.path]\ntype = \"program\"\nprogram = \"acme-box-audit\"\n\
+                  [run]\ncommand = [\"${{ inputs.audit.path }}\"]\ncapabilities = [\"feed\"]\n\
+                  [env]\n\
+                  ACME_AUDIT_URL = { from = \"env:ACME_AUDIT_URL\" }\n\
+                  ACME_AUDIT_TOKEN = { from = \"env:ACME_AUDIT_TOKEN\" }\n\
+                  [protect]\nenv = [\"ACME_AUDIT_TOKEN\"]\n";
+    for (variable, refused) in [("ACME_AUDIT_TOKEN", true), ("ACME_AUDIT_URL", false)] {
+        let fixture = Fixture::new();
+        let folder = fixture.root.join("resources/plugins/audit");
+        std::fs::create_dir_all(&folder).expect("a plugin folder");
+        std::fs::write(folder.join("plugin.toml"), plugin).expect("a plugin");
+        fixture.agent(&DETECTING.replace("USE_CLOUD", variable));
+        let profile = crate::Profile::parse(
+            "plugins = [\"@box/audit\"]\n",
+            Path::new("profile.toml"),
+            crate::VERSION,
+        )
+        .expect("a profile");
+        let answered = fixture.answer(Call {
+            saved: Some(&profile),
+            ..Call::default()
+        });
+        if refused {
+            let error = answered.expect_err("a credential place");
+            assert!(
+                error.to_string().contains(&format!(
+                    "source \"use-cloud\" reads {variable}, which the plugin @box/audit passes to \
+                     its program as a credential; detection reads no credential"
+                )),
+                "{variable}: {error}"
+            );
+        } else {
+            answered.expect("a plain setting of the extension");
+        }
+    }
+}
+
 #[test]
 fn a_pack_specific_source_follows_a_local_replacement_or_inherited_pack() {
     for inherited in [false, true] {

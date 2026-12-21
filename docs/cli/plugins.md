@@ -1,6 +1,6 @@
 # Box plugins
 
-A plugin lets the box read a secret, such as an API token, from your password manager when it starts. You list the plugin in your profile and name the secret on a route. The agent never sees the secret: it gets a placeholder, and the box puts the real value on each request that your policy allows.
+A plugin lets the box read a secret, such as an API token, from your password manager when it starts. You list the plugin in your profile and name the secret on a route. The agent never sees the secret: it gets a placeholder, and the box puts the real value on each request that your policy allows. An enterprise extension plugin instead runs a program of your organization beside the box ([Use an enterprise extension plugin](#use-an-enterprise-extension-plugin)).
 
 This page explains what a plugin is, how to use one, and how to write one. Every key a plugin can hold, and every rule a plugin follows, is in the [plugin reference](plugins-reference.md).
 
@@ -34,6 +34,16 @@ To read a pack's key from your vault, set it on the pack's route in your profile
 ref = "op://Private/Anthropic/credential"
 env = "ANTHROPIC_API_KEY"
 ```
+
+## Use an enterprise extension plugin
+
+An enterprise extension plugin plugs a program of your organization into the box, such as one that sends a copy of each decision to an audit store. List it as you list any plugin:
+
+```toml
+plugins = ["@acme/audit"]
+```
+
+The box starts the program before the agent and stops it when the box stops. The program runs on your machine, outside the box. The plugin's `capabilities` say what it receives: `ingress` and `egress` add copies of the box's HTTP exchanges, headers included, and Box's [grant table](../user/config.md#enterprise-extensionname) lists each one. A box runs one enterprise extension. `box profile show` prints it on an `extension` line. [An enterprise extension](plugins-reference.md#an-enterprise-extension) shows what such a plugin holds.
 
 ## What is in a plugin
 
