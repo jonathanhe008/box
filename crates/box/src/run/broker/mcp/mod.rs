@@ -22,4 +22,6 @@ pub(crate) use discovery::CompletionOutcome;
 pub(crate) use discovery::report_omitted;
 pub(crate) use discovery::{DiscoveryRegistry, DiscoveryRegistryHost, DiscoveryReleaseGuard};
 pub(crate) use exchange::{McpProgram, is_server_stop};
-pub(crate) use server::{RunningMcpServer, StartedMcpServer, list_tools};
+pub(crate) use server::{
+    RunningMcpServer, StartedMcpServer, list_tools, read_line_frame, single_line,
+};

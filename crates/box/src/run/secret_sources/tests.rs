@@ -218,6 +218,7 @@ fn record(text: &str) -> Record {
         contained_mcp: BTreeMap::new(),
         telemetry: tables.telemetry,
         secret_source: Default::default(),
+        extension: Default::default(),
     }
 }
 

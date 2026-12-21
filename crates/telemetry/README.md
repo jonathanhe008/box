@@ -94,6 +94,12 @@ construction. `correlated` attaches the call's request context, so the two recor
 receives none. `Collector::accepts(signal)` tells a caller whether any target receives a signal at
 all, so it can skip the work for one nobody takes.
 
+`Collector::observe_records` sets one `RecordObserver`, which receives each later decision and
+control-plane record as an `ObservedRecord`, before the targets filter it and on the recording
+thread. It must neither block nor wait. `ObservedRecord::otlp_json` is the record as one OTLP/JSON
+`LogRecord`, as a file target stores it without its resource, which `Collector::run_id` names. A second call is refused and leaves the first observer
+in place.
+
 ## The agent's own signals
 
 The collector binds one loopback port and the box hands the agent its address in

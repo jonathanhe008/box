@@ -455,6 +455,20 @@
       }
     },
     {
+      "id": "enterprise-extension",
+      "source": "docs/user/enterprise-extension.md",
+      "slug": "guides/enterprise-extension",
+      "title": "Enterprise extension",
+      "description": "Run a host program beside a box that receives a copy of each decision through the extension protocol.",
+      "nav": {
+        "group": [
+          "Box Core",
+          "Guides"
+        ],
+        "order": 12
+      }
+    },
+    {
       "id": "tutorial-strands-sdk-agent",
       "source": "docs/user/tutorials/strands-sdk-agent.md",
       "slug": "guides/run-strands-harness",
@@ -465,7 +479,7 @@
           "Box Core",
           "Deploy"
         ],
-        "order": 12
+        "order": 13
       }
     },
     {
@@ -479,7 +493,7 @@
           "Box Core",
           "Deploy"
         ],
-        "order": 13
+        "order": 14
       }
     },
     {
@@ -493,7 +507,7 @@
           "Box Core",
           "Deploy"
         ],
-        "order": 14
+        "order": 15
       }
     },
     {
@@ -507,7 +521,7 @@
           "Box Core",
           "Deploy"
         ],
-        "order": 15
+        "order": 16
       }
     },
     {
@@ -521,7 +535,7 @@
           "Box Core",
           "Deploy"
         ],
-        "order": 16
+        "order": 17
       }
     },
     {
@@ -535,7 +549,7 @@
           "Box Core",
           "Deploy"
         ],
-        "order": 17
+        "order": 18
       }
     }
   ]

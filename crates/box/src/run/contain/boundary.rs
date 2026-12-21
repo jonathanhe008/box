@@ -2336,6 +2336,7 @@ mod tests {
                 contained_mcp: Default::default(),
                 telemetry: Default::default(),
                 secret_source: Default::default(),
+                extension: Default::default(),
             };
             let attachment = Attachment {
                 proxy_port: 41080,

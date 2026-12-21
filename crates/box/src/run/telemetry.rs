@@ -80,7 +80,12 @@ impl PolicyIdentity {
 fn sha256(text: &str) -> String {
     use sha2::{Digest as _, Sha256};
 
-    let hex = Sha256::digest(text.as_bytes())
+    sha256_label(&Sha256::digest(text.as_bytes()))
+}
+
+/// A SHA-256 `digest` as `sha256:` and lowercase hex, the spelling every control record uses.
+pub(crate) fn sha256_label(digest: &[u8]) -> String {
+    let hex = digest
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect::<String>();

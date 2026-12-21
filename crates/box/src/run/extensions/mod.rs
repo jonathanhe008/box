@@ -1,0 +1,340 @@
+//! The extensions of one run: host programs that speak the extension protocol with the box, and
+//! observe its decisions without changing one (docs/user/enterprise-extension.md).
+//!
+//! | Module | Owns |
+//! |---|---|
+//! | [`capability`] | the [`Capability`](capability::Capability) trait, `initialize` negotiation, and the JSON-RPC errors |
+//! | [`session`] | one extension's process, control channel, handshake, and dispatch |
+//! | [`data`] | fd 3: the bounded frame queues that never wait, and their writer |
+//! | [`feed`] | the `feed` capability: decision and control frames |
+//! | [`programs`] | startup: the checked programs, their disclosure, and the left-out extensions |
+
+pub(crate) mod capability;
+pub(crate) mod data;
+pub(crate) mod feed;
+pub(crate) mod programs;
+pub(crate) mod session;
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use telemetry::{ControlOperation, ControlRecord, ObservedRecord};
+
+use crate::error::{BoxError, ExtensionError};
+use capability::Capability;
+use session::{Launch, Registry, Session};
+
+pub(crate) use programs::ExtensionPrograms;
+
+/// The longest an extension may take from its spawn to `initialized`.
+pub(crate) const START_DEADLINE: Duration = Duration::from_secs(30);
+
+/// The longest the box waits for an extension to exit once it is told to stop.
+const STOP_GRACE: Duration = Duration::from_secs(5);
+
+/// The longest fd 3 may take to write what it holds when an extension stops.
+const DATA_GRACE: Duration = Duration::from_secs(2);
+
+/// The longest an extension that did not start may take to read why and exit before it is killed.
+const REFUSAL_GRACE: Duration = Duration::from_secs(1);
+
+/// Where the hub writes its control records: the run's collector, or a test's list.
+pub(crate) type ControlSink = Arc<dyn Fn(ControlRecord) + Send + Sync>;
+
+/// The extensions of one run, one per box, shared by everything that reaches them.
+pub(crate) struct ExtensionHub {
+    registry: Arc<Registry>,
+    feed: Arc<feed::Feed>,
+    controls: ControlSink,
+    sessions: Mutex<Vec<Arc<Session>>>,
+    /// The task that watches each started extension, which a stop awaits.
+    watchers: Mutex<Vec<tokio::task::JoinHandle<()>>>,
+    /// Set once the box stops its extensions, so a stop is reported once, as the box's own.
+    stopping: AtomicBool,
+}
+
+impl ExtensionHub {
+    /// The hub of the box `id` named `name`, with every capability this box implements, writing its
+    /// control records to `controls`.
+    pub(crate) fn new(id: &str, name: &str, run: &str, controls: ControlSink) -> Arc<Self> {
+        let feed = Arc::new(feed::Feed::default());
+        let capabilities: Vec<Arc<dyn Capability>> = vec![Arc::clone(&feed) as Arc<dyn Capability>];
+        Arc::new(Self {
+            registry: Arc::new(Registry {
+                box_info: json!({
+                    "id": id,
+                    "name": name,
+                    "run": run,
+                    "version": env!("CARGO_PKG_VERSION"),
+                }),
+                capabilities,
+            }),
+            feed,
+            controls,
+            sessions: Mutex::new(Vec::new()),
+            watchers: Mutex::new(Vec::new()),
+            stopping: AtomicBool::new(false),
+        })
+    }
+
+    /// The hub of a run with extensions, writing its control records to `collector`, which gives
+    /// the feed a copy of each decision and control record as it stores them.
+    pub(crate) fn for_run(
+        programs: &ExtensionPrograms,
+        id: &str,
+        name: &str,
+        collector: &Arc<telemetry::Collector>,
+    ) -> Result<Option<Arc<Self>>, BoxError> {
+        if programs.is_empty() {
+            return Ok(None);
+        }
+        let recording = Arc::clone(collector);
+        let hub = Self::new(
+            id,
+            name,
+            collector.run_id(),
+            Arc::new(move |record| recording.control(record)),
+        );
+        let feed = Arc::clone(&hub.feed);
+        let observing = collector.observe_records(Arc::new(move |record: &ObservedRecord<'_>| {
+            feed.offer(record);
+        }));
+        if !observing {
+            return Err(ExtensionError::Start {
+                name: "feed".to_string(),
+                reason: "another observer already holds the run's records".to_string(),
+            }
+            .into());
+        }
+        Ok(Some(hub))
+    }
+
+    /// Queue the notification `method` to each running extension without waiting; answer how
+    /// many took it.
+    pub(crate) fn broadcast(&self, method: &str, params: &Value) -> usize {
+        self.running()
+            .iter()
+            .filter(|session| session.peer().notify(method, params.clone()))
+            .count()
+    }
+
+    fn running(&self) -> Vec<Arc<Session>> {
+        self.sessions
+            .lock()
+            .map(|sessions| sessions.clone())
+            .unwrap_or_default()
+    }
+
+    /// Start the box's extension and wait for `initialized` until `deadline`, refusing the run when
+    /// a required one does not start.
+    pub(crate) async fn start(
+        self: &Arc<Self>,
+        launch: Launch,
+        deadline: Duration,
+    ) -> Result<(), BoxError> {
+        let (session, reason) = match Session::spawn(&launch, Arc::clone(&self.registry)) {
+            Ok(session) => match tokio::time::timeout(deadline, session.running()).await {
+                Ok(Ok(())) => {
+                    self.started(session);
+                    return Ok(());
+                }
+                Ok(Err(reason)) => (Some(session), reason),
+                Err(_) => (
+                    Some(session),
+                    format!("it did not send `initialized` within {deadline:?}"),
+                ),
+            },
+            Err(reason) => (None, reason),
+        };
+        if let Some(session) = session {
+            session.claim_report();
+            // The extension may read the answer that says why, then exit on its own.
+            session.peer().close_control();
+            session
+                .exited_by(tokio::time::Instant::now() + REFUSAL_GRACE)
+                .await;
+            session.finish(reason.clone());
+            self.forget(&session);
+            close_data(&session).await;
+        }
+        (self.controls)(ControlRecord::refused(
+            ControlOperation::ExtensionStopped,
+            &launch.name,
+            &reason,
+        ));
+        if launch.required {
+            return Err(ExtensionError::Start {
+                name: launch.name,
+                reason,
+            }
+            .into());
+        }
+        ::diagnostics::diag!(
+            B0901,
+            "[enterprise-extension.{}] did not start, and the box continues without it: {reason}",
+            launch.name
+        );
+        Ok(())
+    }
+
+    /// Record that `session` started, and watch it for the rest of the run.
+    fn started(self: &Arc<Self>, session: Arc<Session>) {
+        let peer = session.peer();
+        let granted = if peer.granted().is_empty() {
+            "none".to_string()
+        } else {
+            peer.granted().join(", ")
+        };
+        let refused: Vec<String> = peer
+            .refused()
+            .iter()
+            .map(|(capability, reason)| format!("{capability} ({reason})"))
+            .collect();
+        ::diagnostics::diag!(
+            B0217,
+            "[enterprise-extension.{}] started; granted: {granted}{}",
+            session.name,
+            if refused.is_empty() {
+                String::new()
+            } else {
+                format!("; refused: {}", refused.join(", "))
+            }
+        );
+        (self.controls)(
+            ControlRecord::completed(ControlOperation::ExtensionStarted, &session.name)
+                .digested(&session.program_sha256)
+                .detailed(&format!("granted: {granted}")),
+        );
+        if let Ok(mut sessions) = self.sessions.lock() {
+            sessions.push(Arc::clone(&session));
+        }
+        let hub = Arc::downgrade(self);
+        let watcher = tokio::spawn(async move {
+            let reason = session.stopped().await;
+            let Some(hub) = hub.upgrade() else {
+                return;
+            };
+            if hub.stopping.load(Ordering::SeqCst) || !session.claim_report() {
+                return;
+            }
+            // An extension that broke the protocol may still run.
+            session.finish(reason.clone());
+            let losses = hub.forget(&session);
+            close_data(&session).await;
+            let reason = with_losses(reason, losses.total());
+            ::diagnostics::diag!(
+                B0901,
+                "[enterprise-extension.{}] stopped while the box ran, and the box continues without it: \
+                 {reason}",
+                session.name
+            );
+            (hub.controls)(ControlRecord::refused(
+                ControlOperation::ExtensionStopped,
+                &session.name,
+                &reason,
+            ));
+        });
+        if let Ok(mut watchers) = self.watchers.lock() {
+            watchers.push(watcher);
+        }
+    }
+
+    /// Drop what each capability holds for `session`, and keep the loss counters of its
+    /// subscriptions, which are final once its fd 3 is closed.
+    fn forget(&self, session: &Session) -> feed::Losses {
+        let losses = self.feed.losses_of(&session.name);
+        for capability in &self.registry.capabilities {
+            capability.stopped(session.peer());
+        }
+        losses
+    }
+
+    /// Stop the extension: `box/stopping`, stdin and fd 3 closed, then up to 5 s to exit before its
+    /// process group is killed.
+    pub(crate) async fn stop(&self) {
+        self.broadcast("box/stopping", &json!({}));
+        self.stopping.store(true, Ordering::SeqCst);
+        let sessions = self
+            .sessions
+            .lock()
+            .map(|mut sessions| std::mem::take(&mut *sessions))
+            .unwrap_or_default();
+        // A session that stopped while the box ran was reported by its watcher.
+        let sessions: Vec<Arc<Session>> = sessions
+            .into_iter()
+            .filter(|session| session.claim_report())
+            .collect();
+        let mut stopped = Vec::with_capacity(sessions.len());
+        for session in &sessions {
+            session.peer().close_control();
+            let earlier = match session.phase() {
+                session::Phase::Stopped(reason) => Some(reason),
+                _ => None,
+            };
+            stopped.push((earlier, self.forget(session)));
+        }
+        let watchers = self
+            .watchers
+            .lock()
+            .map(|mut watchers| std::mem::take(&mut *watchers))
+            .unwrap_or_default();
+        let closing: Vec<_> = sessions
+            .iter()
+            .map(|session| {
+                let peer = Arc::clone(session.peer());
+                tokio::task::spawn_blocking(move || peer.close_data(DATA_GRACE))
+            })
+            .collect();
+        for closed in closing {
+            let _ = closed.await;
+        }
+        let until = tokio::time::Instant::now() + STOP_GRACE;
+        for (session, (earlier, losses)) in sessions.iter().zip(stopped) {
+            let lost = losses.total();
+            let exited = session.exited_by(until).await;
+            session.finish("the box stopped");
+            if !exited {
+                session
+                    .exited_by(tokio::time::Instant::now() + STOP_GRACE)
+                    .await;
+            }
+            let detail = match (earlier, exited) {
+                (Some(reason), _) => format!("the box stopped; {reason}"),
+                (None, true) => "the box stopped".to_string(),
+                (None, false) => format!(
+                    "the box stopped; it was killed after {} s",
+                    STOP_GRACE.as_secs()
+                ),
+            };
+            (self.controls)(
+                ControlRecord::completed(ControlOperation::ExtensionStopped, &session.name)
+                    .detailed(&with_losses(detail, lost)),
+            );
+        }
+        // A watcher that took the report of a stop just before this one writes its record now,
+        // so every record precedes the drain that follows.
+        for watcher in watchers {
+            let _ = watcher.await;
+        }
+    }
+}
+
+/// End `session`'s fd 3 once it wrote what it holds, off the runtime's workers.
+async fn close_data(session: &Session) {
+    let peer = Arc::clone(session.peer());
+    let _ = tokio::task::spawn_blocking(move || peer.close_data(DATA_GRACE)).await;
+}
+
+/// `text`, then how many frames were lost when there were any.
+fn with_losses(text: String, lost: u64) -> String {
+    if lost == 0 {
+        text
+    } else {
+        format!("{text}; {lost} feed frames were lost")
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -13,6 +13,7 @@
 //! |---|---|
 //! | [`process`] | `[agent]` and `[tool.<name>]`: one `ProcessSpec` each |
 //! | [`egress`] | `[egress.a]`: which secret attaches to which request |
+//! | [`extension`] | `[enterprise-extension.<name>]`: which host programs observe this box's decisions |
 //! | [`filesystem`] | the translation of a `ProcessSpec`'s eight lists into containment cells |
 //! | [`gateway`] | `[gateway]`: the hosts whose plain HTTP the egress gateway upgrades to HTTPS |
 //! | [`grammar`] | `[tool.<name>.grammar]`: the tool grammars a box installs |
@@ -29,6 +30,7 @@
 
 pub(crate) mod egress;
 pub(crate) mod env;
+pub(crate) mod extension;
 pub(crate) mod filesystem;
 pub(crate) mod gateway;
 pub(crate) mod grammar;
@@ -706,6 +708,7 @@ impl RunContract {
                         .map_or(Enforcement::Enforce, |key| key.enforcement),
                     egress::holds_secret_type(&egress, &remote_mcp),
                     holds_multi_credential_keys(&egress, &remote_mcp),
+                    !self.file.extension.is_empty(),
                 ),
                 experimental_features: self.file.experimental_features.in_record(
                     holds_secret_source_keys(&self.file.secret_source, &egress, &remote_mcp),
@@ -726,6 +729,7 @@ impl RunContract {
                 agent: self.file.agent.clone(),
                 tool: self.file.tool.clone(),
                 secret_source: self.file.secret_source.clone(),
+                extension: self.file.extension.clone(),
                 egress,
                 remote_mcp,
                 mcp: mcp_servers,
@@ -828,6 +832,14 @@ pub(crate) struct Record {
         skip_serializing_if = "BTreeMap::is_empty"
     )]
     pub(crate) secret_source: BTreeMap<String, SecretSourceEntry>,
+
+    /// The host programs that observe this box's decisions, as `[enterprise-extension.<name>]` declared them.
+    #[serde(
+        default,
+        rename = "enterprise-extension",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub(crate) extension: BTreeMap<String, extension::ExtensionEntry>,
 
     /// The credential declarations, verbatim.
     #[serde(default, rename = "egress", skip_serializing_if = "BTreeMap::is_empty")]
@@ -949,6 +961,9 @@ const RESOURCE_LIMITS_RECORD_VERSION: u32 = 45;
 /// `secret.env` list, or `required`, so an older build refuses the box rather than attaching one
 /// credential under one variable.
 const MULTI_CREDENTIAL_RECORD_VERSION: u32 = 46;
+/// The record version of a record that declares an `[enterprise-extension.<name>]` table, so an older build
+/// refuses the box rather than resuming it without the host programs it was configured with.
+const EXTENSION_RECORD_VERSION: u32 = 47;
 
 /// Experimental mechanisms require explicit operator selection.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1048,9 +1063,12 @@ fn record_version<'a>(
     enforcement: Enforcement,
     secret_type: bool,
     multi_credential: bool,
+    extensions: bool,
 ) -> u32 {
     let ingress = agent.is_some_and(|agent| !agent.ingress.is_empty());
-    if multi_credential {
+    if extensions {
+        EXTENSION_RECORD_VERSION
+    } else if multi_credential {
         MULTI_CREDENTIAL_RECORD_VERSION
     } else if limits.has_resource_limits() {
         RESOURCE_LIMITS_RECORD_VERSION
@@ -1423,6 +1441,7 @@ impl Record {
             MACH_RECORD_VERSION,
             RESOURCE_LIMITS_RECORD_VERSION,
             MULTI_CREDENTIAL_RECORD_VERSION,
+            EXTENSION_RECORD_VERSION,
         ]
         .contains(&stamped.version)
         {
@@ -1470,6 +1489,7 @@ impl Record {
             record.enforcement,
             egress::holds_secret_type(&record.egress, &record.remote_mcp),
             holds_multi_credential_keys(&record.egress, &record.remote_mcp),
+            !record.extension.is_empty(),
         );
         if record.version != expected {
             return Err(ConfigError::RecordVersion {
@@ -1482,6 +1502,7 @@ impl Record {
         record.limits.validate_platform()?;
         record.validate_processes()?;
         record.declared_sources()?;
+        extension::validate(&record.extension)?;
         Ok(record)
     }
 
@@ -1535,14 +1556,17 @@ impl Record {
 
     /// Each stored process table, with what judges its filesystem lists.
     pub(crate) fn process_tables(&self) -> ProcessTables {
-        ProcessTables::of(
+        let mut tables = ProcessTables::of(
             self.agent.as_ref(),
             &self.tool,
             &self.contained_mcp,
             self.policy.clone(),
             self.declares_stdio_mcp(),
             &self.secret_source,
-        )
+        );
+        tables.source_paths =
+            secret_source::every_protected_path(&self.secret_source, &self.extension);
+        tables
     }
 
     /// Each `aws://` reference of a route, a backend, or a telemetry target of this record, with its
@@ -1577,7 +1601,7 @@ impl Record {
 
     /// The stored `[secret-source.<scheme>]` tables, checked again.
     pub(crate) fn declared_sources(&self) -> Result<DeclaredSources, ConfigError> {
-        DeclaredSources::check(&self.secret_source)
+        Ok(DeclaredSources::check(&self.secret_source)?.with_extensions(&self.extension))
     }
 
     /// The credential routes for each backend entry, grouped per entry so each opens in one vault
@@ -1985,6 +2009,10 @@ struct ConfigFile {
     #[serde(default, rename = "secret-source")]
     secret_source: BTreeMap<String, SecretSourceEntry>,
 
+    /// The host programs that observe this box's decisions, keyed by extension name.
+    #[serde(default, rename = "enterprise-extension")]
+    extension: BTreeMap<String, extension::ExtensionEntry>,
+
     /// The credential declarations: what secret goes on which request.
     #[serde(default, rename = "egress")]
     egress: BTreeMap<String, EgressEntry>,
@@ -2064,7 +2092,7 @@ impl ConfigFile {
                     .to_string(),
             });
         }
-        DeclaredSources::check(&self.secret_source)
+        Ok(DeclaredSources::check(&self.secret_source)?.with_extensions(&self.extension))
     }
 
     /// Reject a config no run could honor, before anything is stored.
@@ -2128,6 +2156,7 @@ impl ConfigFile {
             &BTreeMap::new(),
             agent_ingress(self.agent.as_ref()),
         )?;
+        extension::validate(&self.extension)?;
         validate_egress(&self.egress, &self.declared_sources()?)?;
         Ok(())
     }
@@ -2288,6 +2317,7 @@ mod tests {
                             Enforcement::Enforce,
                             false,
                             false,
+                            false,
                         ),
                         expected_version
                     );
@@ -2345,6 +2375,7 @@ mod tests {
                 &stored.telemetry,
                 false,
                 Enforcement::Enforce,
+                false,
                 false,
                 false,
             ),
@@ -2583,6 +2614,7 @@ mod tests {
             contained_mcp: BTreeMap::new(),
             telemetry: std::collections::BTreeMap::new(),
             secret_source: Default::default(),
+            extension: Default::default(),
         }
     }
 
@@ -2887,6 +2919,7 @@ native-filesystem-policy = false
                                     &BTreeMap::new(),
                                     false,
                                     Enforcement::Enforce,
+                                    false,
                                     false,
                                     false,
                                 ),
@@ -4034,16 +4067,124 @@ env = {}
                 Enforcement::Enforce,
                 false,
                 false,
+                false,
             )
         };
         assert_eq!(version(true), TOOL_CALLS_RECORD_VERSION);
         assert_eq!(version(false), RECORD_VERSION);
     }
 
+    /// **A configuration load judges each `[enterprise-extension.<name>]` table**, so a bad name, grant,
+    /// program, or key refuses the file before anything is stored, and a valid table loads.
+    #[test]
+    fn a_configuration_load_judges_each_extension_table() {
+        let parse = |table: &str| {
+            ConfigFile::parse(
+                &format!("name = \"codex\"\nbox_dir = {LOAD_BOX_DIR:?}\n{table}"),
+                Path::new("box.toml"),
+            )
+        };
+        let launch = extension::tests::LAUNCH;
+        let program = extension::tests::PROGRAM;
+        let file = parse(&format!(
+            "[enterprise-extension.audit]\n{program}grant = [\"feed\"]\nrequired = false\n"
+        ))
+        .expect("a valid table loads");
+        assert_eq!(
+            file.extension["audit"].grant.as_deref(),
+            Some(&["feed".to_string()][..])
+        );
+        for (table, refusal) in [
+            (
+                format!("[enterprise-extension.Audit]\n{launch}"),
+                "invalid `[enterprise-extension.Audit]` table: an extension name is a lowercase letter",
+            ),
+            (
+                format!("[enterprise-extension.audit]\n{program}grant = [\"facts\"]\n"),
+                "invalid `[enterprise-extension.audit]` table: `grant` names \"facts\"",
+            ),
+            (
+                "[enterprise-extension.audit]\nprotocol = \"box.extension.v1\"\ncommand = [\"audit\"]\n"
+                    .to_string(),
+                "invalid `[enterprise-extension.audit]` table: `command` names the program \"audit\"",
+            ),
+            (
+                "[enterprise-extension.audit]\ntimeout = 5\n".to_string(),
+                "unknown field `timeout`",
+            ),
+            // An extension's credential is no reference's to read, as a secret source's is not.
+            (
+                format!(
+                    "[enterprise-extension.audit]\n{launch}pass-secret-env = [\"AUDIT_TOKEN\"]\n\
+                     [egress.api]\ndestinations = [\"api.example.com\"]\n\
+                     secret.ref = \"env://AUDIT_TOKEN\"\n"
+                ),
+                "the variable AUDIT_TOKEN is a credential of the extension `audit`",
+            ),
+        ] {
+            let message = parse(&table).expect_err("refused").to_string();
+            assert!(message.contains(refusal), "{table}: {message}");
+        }
+    }
+
+    /// **The committed `acme` example's `box.toml` loads**, with its `<HOME>` placeholders filled,
+    /// and names the program as `command[0]`, the one element Box protects.
+    #[test]
+    fn the_acme_example_configuration_loads() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../examples/enterprise-extension/acme/box.toml");
+        let text = std::fs::read_to_string(&path)
+            .expect("the example")
+            .replace("<HOME>", "/home/operator");
+        let file = ConfigFile::parse(&text, &path).expect("the example loads");
+        let acme = &file.extension["acme"];
+        assert_eq!(
+            acme.command,
+            ["/home/operator/box-tutorial/acme/acme-audit"],
+            "the script itself is the program"
+        );
+        assert_eq!(acme.pass_env, ["ACME_AUDIT_LOG"]);
+        assert_eq!(acme.grant.as_deref(), Some(&["feed".to_string()][..]));
+    }
+
+    /// **A record that declares an extension takes its own version above every other**, so a
+    /// build that knows no extension refuses it, and a record without one keeps its version.
+    #[test]
+    fn an_extension_table_requires_its_record_version() {
+        let launch = format!("[enterprise-extension.audit]\n{}", extension::tests::LAUNCH);
+        for body in [
+            launch.clone(),
+            format!("[limits]\nmemory = \"1G\"\n{launch}"),
+        ] {
+            let stored = pinned_record(&body);
+            assert_eq!(stored.version, EXTENSION_RECORD_VERSION, "{body}");
+            let text = stored.to_toml().unwrap();
+            assert_eq!(
+                Record::parse(&text, Path::new("record.toml"))
+                    .expect("this build reads its own record"),
+                stored,
+                "{body}"
+            );
+            let mut forged = stored.clone();
+            forged.version = MULTI_CREDENTIAL_RECORD_VERSION;
+            assert!(
+                matches!(
+                    Record::parse(&forged.to_toml().unwrap(), Path::new("record.toml")),
+                    Err(ConfigError::RecordVersion {
+                        expected: EXTENSION_RECORD_VERSION,
+                        ..
+                    })
+                ),
+                "{body}"
+            );
+        }
+        assert_eq!(pinned_record("").version, RECORD_VERSION);
+    }
+
     /// A foreign version refuses, and the refusal names BOTH versions.
     #[test]
     fn a_record_from_another_format_is_refused() {
-        for found in [RECORD_VERSION - 1, MULTI_CREDENTIAL_RECORD_VERSION + 1] {
+        for found in [RECORD_VERSION - 1, EXTENSION_RECORD_VERSION + 1] {
             let text = format!("version = {found}\n");
 
             let error = parsed_record(&text).expect_err("a foreign version must be refused");
@@ -5083,6 +5224,7 @@ env = {}
             declaring.process_tables().source_paths,
             [("reads", "~/.config/op"), ("deny", "/var/run/op")].map(|(list, entry)| {
                 ProtectedPath {
+                    owner: secret_source::SECRET_SOURCE,
                     scheme: "op".to_string(),
                     list,
                     entry: entry.to_string(),
@@ -6549,6 +6691,7 @@ command = ["mcp-server-fetch"]
             tables.source_paths,
             [("reads", "~/.config/op"), ("deny", "/var/run/op")].map(|(list, entry)| {
                 ProtectedPath {
+                    owner: secret_source::SECRET_SOURCE,
                     scheme: "op".to_string(),
                     list,
                     entry: entry.to_string(),
