@@ -1215,6 +1215,7 @@ permit(principal == Box::Agent::"self", action == Box::Action::"http:request", r
                 body_bytes: 10,
                 intercepted: true,
                 websocket: false,
+                view: crate::HttpView::UNKNOWN,
             },
         ]
     }
@@ -2077,6 +2078,7 @@ forbid(principal, action == issues_mcp::Action::"read", resource);
                     body_bytes: 0,
                     intercepted: true,
                     websocket: false,
+                    view: crate::HttpView::UNKNOWN,
                 };
                 let (decision, _) =
                     engine.decide(&GovernedBox::assigned("test-box"), &agent, &request);

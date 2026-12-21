@@ -580,6 +580,7 @@ impl Authority {
                     body_bytes,
                     intercepted,
                     websocket,
+                    ..
                 }) = request
                     && egress_gateway::HttpPathContext::ambiguous_spelling(path).is_some()
                 {
@@ -1664,6 +1665,7 @@ permit(principal, action == Box::Action::"mcp:call", resource) when { context.in
                     body_bytes: 1,
                     intercepted: true,
                     websocket: false,
+                    view: crate::HttpView::UNKNOWN,
                 }),
             )
             .1
@@ -1680,6 +1682,7 @@ permit(principal, action == Box::Action::"mcp:call", resource) when { context.in
             status: Some(200),
             intercepted: true,
             websocket: false,
+            view: crate::HttpView::UNKNOWN,
         }
     }
 

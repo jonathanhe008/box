@@ -117,6 +117,8 @@ pub enum Outcome<'a> {
         intercepted: bool,
         /// Whether this is a WebSocket handshake, which `websocket:connect` decides.
         websocket: bool,
+        /// The request's protocol fields, which the response carries as its request did.
+        view: crate::HttpView<'a>,
     },
     /// A resolved command line finished (`shell:exec::response`).
     ///

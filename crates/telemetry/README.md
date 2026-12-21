@@ -75,6 +75,11 @@ Each decision record names the principal, action, resource, policy rule or enfor
 verdict. A refusal also carries its reason. The shape is OTLP: `resourceLogs` for the box's own
 records and `resourceSpans` for an agent trace.
 
+`DecisionRecord::with_http` takes `HttpRequestFields`: the protocol, service, operation, and body
+state an HTTP request names, and its body's keyed HMAC-SHA-256, typed by the spellings of the
+gateway's own enums. They become `rpc.system`, `rpc.service`, `rpc.method`, and
+`strands.box.http.*` attributes. Each is a name or a digest.
+
 `Collector::mcp_unmatched` accepts `McpUnmatched::new(program, arguments)` and records it as an
 informational log in scope `strands-box.mcp`, with event name `strands.box.mcp.unmatched`.
 The constructor bounds the program and redacts expanded arguments. `correlated` attaches the

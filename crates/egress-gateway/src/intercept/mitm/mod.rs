@@ -104,6 +104,36 @@ pub struct MitmConfig {
     /// Matched as a whole host, without regard to case or a trailing dot. Empty means no upgrade, and
     /// every existing caller keeps today's behavior unchanged.
     pub upgrade_http: Vec<String>,
+    /// The destinations whose JSON object bodies name their call in a declared envelope.
+    pub envelopes: Vec<(credentials::DestinationPattern, crate::JsonEnvelope)>,
+    /// The key a named call's body digest is keyed with; `None` digests no body.
+    pub body_digest_key: Option<BodyDigestKey>,
+}
+
+/// The key of a request body's HMAC-SHA-256 digest. Its `Debug` prints no key byte.
+#[derive(Clone)]
+pub struct BodyDigestKey(ring::hmac::Key);
+
+impl BodyDigestKey {
+    /// The key over `bytes`, such as 32 random bytes one box keeps for all its runs.
+    #[must_use]
+    pub fn new(bytes: &[u8; 32]) -> Self {
+        Self(ring::hmac::Key::new(ring::hmac::HMAC_SHA256, bytes))
+    }
+
+    /// The HMAC-SHA-256 of `body` under this key, as a record's body digest names it.
+    #[must_use]
+    pub fn digest(&self, body: &[u8]) -> [u8; 32] {
+        let mut digest = [0u8; 32];
+        digest.copy_from_slice(ring::hmac::sign(&self.0, body).as_ref());
+        digest
+    }
+}
+
+impl std::fmt::Debug for BodyDigestKey {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("BodyDigestKey(<redacted>)")
+    }
 }
 
 /// Where a re-routed destination dials, and how the upstream leg speaks to it.
@@ -149,6 +179,8 @@ impl Default for MitmConfig {
             mcp_servers: Vec::new(),
             backends: Vec::new(),
             upgrade_http: Vec::new(),
+            envelopes: Vec::new(),
+            body_digest_key: None,
         }
     }
 }
@@ -250,6 +282,18 @@ impl SharedState {
             .iter()
             .find(|(configured, _)| connect::same_host(configured, host))
             .map(|(_, name)| name.as_str())
+    }
+
+    /// The JSON envelope the route of `destination` declares, matched as a credential route is.
+    fn envelope_for(
+        &self,
+        destination: &credentials::Destination<'_>,
+    ) -> Option<&crate::JsonEnvelope> {
+        self.config
+            .envelopes
+            .iter()
+            .find(|(pattern, _)| pattern.matches(destination))
+            .map(|(_, envelope)| envelope)
     }
 }
 
