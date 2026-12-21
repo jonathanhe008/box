@@ -159,7 +159,8 @@ impl Decision {
     }
 
     /// In log-only mode, a `forbid` or no-`permit` denial of a `recorded` request as `Allow` with
-    /// `would_deny`; every other verdict unchanged.
+    /// `would_deny`; a log-only rule's let-through of a request that is not `recorded` as a denial;
+    /// every other verdict unchanged.
     #[must_use]
     pub(crate) fn unenforced_when(self, log_only: bool, recorded: bool) -> Self {
         match self {
@@ -173,6 +174,17 @@ impl Decision {
                 attribution,
                 resource,
                 would_deny: Some(reason),
+            },
+            Self::Allow {
+                rule,
+                attribution,
+                resource,
+                would_deny: Some(DenyReason::Forbidden),
+            } if !recorded => Self::Deny {
+                reason: DenyReason::Forbidden,
+                rule,
+                attribution,
+                resource,
             },
             other => other,
         }
@@ -276,6 +288,33 @@ mod tests {
                 held,
                 "a pending policy or a fault still denies"
             );
+        }
+    }
+
+    /// A log-only rule's let-through stands only for a recorded request, in either box mode.
+    #[test]
+    fn a_log_only_rules_let_through_of_an_unrecorded_request_denies() {
+        let Decision::Deny {
+            rule, attribution, ..
+        } = forbidden()
+        else {
+            panic!("forbidden() denies");
+        };
+        let let_through = Decision::Allow {
+            rule,
+            attribution,
+            resource: String::new(),
+            would_deny: Some(DenyReason::Forbidden),
+        };
+        for log_only in [false, true] {
+            assert_eq!(
+                let_through.clone().unenforced_when(log_only, true),
+                let_through,
+                "a recorded let-through stands"
+            );
+            let refused = let_through.clone().unenforced_when(log_only, false);
+            assert!(!refused.is_allow(), "an unrecorded let-through denies");
+            assert_eq!(refused.would_deny(), None);
         }
     }
 }
