@@ -19,4 +19,17 @@ use crate::Decision;
 pub trait DecisionObserver: Send + Sync {
     /// Report one verdict. Fire-and-forget: it returns nothing and may not fail.
     fn observed(&self, action: &str, resource: &str, decision: &Decision);
+
+    /// Report the verdict of one declared operation's action, and whether its model marks the
+    /// operation read-only. The default reports it as [`Self::observed`] does.
+    fn observed_operation(
+        &self,
+        action: &str,
+        resource: &str,
+        decision: &Decision,
+        read_only: bool,
+    ) {
+        let _ = read_only;
+        self.observed(action, resource, decision);
+    }
 }

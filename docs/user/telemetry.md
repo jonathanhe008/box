@@ -226,8 +226,16 @@ carries none of them; its `.reason` says why. The digest tells which records car
 such as a retried call: one box gives one body the same digest on every run, and a reader without
 the key can't test a guessed body against it.
 
-`strands.box.policy.verdict` holds `deny` or `permit`. `strands.box.policy.cause` holds one of six
-values: `permitted`, `forbidden`, `no_match`, `policy_pending`, `internal_fault`, and `enforcement`.
+A request whose operation a [declared model](config.md#gateway) types also carries
+`strands.box.http.operation_type`: `read` for an operation the model marks `@readonly`, else
+`write`. When a per-operation rule decided it, `.action` names the per-operation action, such as
+`com_example_Orders::Action::"CancelOrder"`, and `.rule` that rule; when none did, the record names
+the `http:request` rule that admitted it. A `@sensitive` member reaches no record.
+
+`strands.box.policy.verdict` holds `deny` or `permit`. `strands.box.policy.cause` holds one of seven
+values: `permitted`, `forbidden`, `no_match`, `policy_pending`, `internal_fault`, `enforcement`,
+and `body_unreadable`, for a [per-operation action](policy/actions.md#per-operation-actions) a rule
+names whose body Box couldn't read.
 
 In [log-only mode](policy.md#log-only-mode), a denial that Box let through keeps `verdict = deny` and
 the policy's own cause and rules, and also carries `strands.box.policy.enforced = false`. The run's

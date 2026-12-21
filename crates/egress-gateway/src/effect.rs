@@ -229,6 +229,15 @@ pub trait EffectInterceptor: Send + Sync {
     fn stage_mcp_catalog(&self, _server: &str, _reply: McpListReply<'_>) -> io::Result<()> {
         Ok(())
     }
+
+    /// The operations the run declared on `routes`, the route names of one request's
+    /// destination, which the gateway consults to identify that request; the default is none.
+    fn operations<'a>(
+        &'a self,
+        _routes: &'a [String],
+    ) -> Option<Box<dyn crate::OperationDirectory + 'a>> {
+        None
+    }
 }
 
 /// Correlates one admitted outbound effect with its eventual outcome.

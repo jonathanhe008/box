@@ -135,7 +135,7 @@ with `expected ipaddr but saw String`.
 | `path` | String | The URL path in canonical form, without the query. |
 | `body_bytes` | Long | The request body length. |
 | `intercepted` | Bool | `true` when the gateway decrypted a TLS exchange, `false` for plain HTTP. |
-| `protocol` | String | The protocol that names the call: `aws-json`, `smithy-rpc-cbor`, `aws-query`, `json-envelope`, or `unknown`. |
+| `protocol` | String | The protocol that names the call: `aws-json`, `smithy-rpc-cbor`, `aws-query`, `json-envelope`, `rest-json`, or `unknown`. |
 | `service?` | String | The service the request names, by its shape name, such as `"DynamoDB_20120810"`. |
 | `operation?` | String | The operation the request names, such as `"DeleteTable"`. |
 | `body_state` | String | Whether Box read the body in its protocol's format: `parsed`, `empty`, `too_large`, `encoded`, `malformed`, or `untyped`. |
@@ -150,6 +150,7 @@ gateway reads the call from the request as the workload sent it, before any cred
 | `smithy-rpc-cbor` | The `Smithy-Protocol` header of Smithy RPC CBOR and a path that ends `/service/<service>/operation/<operation>`. |
 | `aws-query` | An `Action=<operation>` in an `application/x-www-form-urlencoded` body or the query string. It names no service. |
 | `json-envelope` | The body members its route's [`envelope`](../egress.md#name-the-call-of-a-json-envelope) declares, in a JSON object body. Box never reads an envelope on a route that declares none. |
+| `rest-json` | The `@http` method and URI template of an operation a [declared model](#per-operation-actions) types. It names no `service`. |
 | `unknown` | None of these. |
 
 Names are identifiers. A service is its shape name, so `com.example#Orders`, `com.example.Orders`,
@@ -219,6 +220,91 @@ guard or a budget can refuse the next handshake, but it cannot close a WebSocket
 
 Cloud metadata and link-local protection is two `forbid` rules on `net:connect`;
 [what Box always enforces](../security.md#what-box-always-enforces) lists them.
+
+## Per-operation actions
+
+A Smithy model that [`[gateway] smithy_models`](../config.md#gateway) names gives each operation of
+each service it defines its own action, `<namespace>::Action::"<Operation>"`. The namespace is the
+service's shape ID with every character but a letter, a digit, or `_` as `_`, so
+`com.example#Orders` gives `com_example_Orders`. The action carries the operation's input as
+`context.input.body`, typed from the model. Members are optional unless a client must send them,
+so a rule guards each with `has`:
+
+```cedar
+@id("orders.own-only")
+forbid (principal, action == com_example_Orders::Action::"GetOrder", resource)
+when {
+  context.input has body && context.input.body has orderId &&
+  context.input.body.orderId like "ORD-OTHER-*"
+};
+```
+
+It works as an MCP per-tool action does. It isn't default-deny: after `http:request` permits a
+request, the per-operation action only refuses, on a `forbid` that matches. An operation no rule
+names rides the `http:request` permit.
+
+The gateway finds a request's operation only on a destination of a route the model's
+[`routes`](../config.md#gateway) name, so a model's names and templates never apply to another
+host. There it reads `X-Amz-Target`, a Smithy RPC CBOR path, an `Action`, a route's
+[envelope](../egress.md#name-the-call-of-a-json-envelope), or, for `restJson1`, the operation's
+`@http` method and URI template, query literals included, which also makes `protocol`
+`rest-json`. A template's literal path segments and query literals are compared percent-decoded,
+as a server reads them, so `?%63ancel` is `?cancel`. A name in the request matches the service by
+its shape ID, its name, or its dotted `namespace.Name`, such as `Orders` in
+`X-Amz-Target: Orders.GetOrder`. On an envelope route the typed body is the input member; an
+envelope that names no service is the declared service that declares its operation. A name two
+declared services answer to, or two URI templates that match a request as closely, is refused with
+`400`.
+
+| From the model | Becomes |
+|---|---|
+| The service's protocol traits | `awsJson1_0`, `awsJson1_1`, `rpcv2Cbor`, `awsQuery`, or `restJson1`; a service with none is left out. A request in any of them is the operation. Box types bodies in the first of that list the service carries, and prints `B0504`; a body in another of them is unreadable |
+| An operation's input structure | `context.input.body`: strings, enums, booleans, integers, blobs, lists, structures, unions, and `date-time` timestamps. A float, a document, another timestamp, a member whose shape recurses, and under `rpcv2Cbor` any timestamp or blob are left out of the body |
+| `@required` | Required, except on a member of an `@input` structure or a `@clientOptional` member, which a client may omit |
+| `@readonly` | `strands.box.http.operation_type = "read"` on the record, else `"write"` |
+| `@sensitive`, on a member or its target | Removed from the body before the decision, so no rule, history, or record holds it. A recursive member is removed the same way |
+
+An operation whose input Box can't lower, such as an `@sensitive` input or any `awsQuery`
+operation, is left untyped and prints `B0504`. It is still its own action, with no
+`context.input.body`, so a rule may name it on its head alone. A rule that names it and reads
+`context.input` is refused when the box starts and by `strands-box check`, since it would never
+apply. Under `restJson1` the body holds only the members the body carries, not path labels, query
+members, or headers.
+
+The box's policy history keeps each declared operation's typed body, without its `@sensitive`
+members.
+
+When a rule's head names a typed operation's action and Box can't read its body, the action
+refuses the request with `body_unreadable`. Box can't read a body that isn't `parsed` or `empty`,
+an envelope input that isn't an object, a body over 10,000 values, a body that doesn't fit the
+operation's input (a required member missing, or a member of another type), or one sent in a
+protocol the service doesn't type its bodies in. An empty body is the empty input, as `{}` is.
+Such a body of an operation no rule names rides the `http:request` permit. A member the model
+doesn't declare is left out of `context.input.body`, as a Smithy server ignores it. A member whose
+name differs from a declared one only under case folding (`ORDERID` beside `orderId`, or `OrderId`
+alone), at any depth, is one a lenient server could read as the declared member, so the body is
+unreadable too.
+
+On a route a model covers, a request whose call Box can't read for certain could be any of the
+model's operations. That is:
+
+- an `X-Amz-Target`, RPC path, `Action`, or envelope that names a declared service or operation
+  only trimmed or under case folding, such as `Orders.cancelOrder` or `" CancelOrder"`;
+- a REST path that matches a declared template only once its `;` segment parameters are dropped or
+  its literals are read in any case, as a lenient server routes it;
+- an envelope body with no operation member, or with tokens after its object, or whose service
+  member names no service the route's models declare;
+- any request with an `X-HTTP-Method-Override`, `X-HTTP-Method`, or `X-Method-Override` header,
+  since the server may run another method than the one Box matched.
+
+Such a request is refused with `body_unreadable` when a rule's head names any operation of the
+route's models, and rides the `http:request` permit when none does. A `HEAD` request matches an
+operation's `GET` template, as a server routes it.
+
+Log-only mode does not let a `body_unreadable` refusal through: no rule decided it, so it is no
+recorded policy denial, and it refuses as a pending or degraded call does. A per-operation action
+records its `::request`; the exchange's outcome is the `http:request::response`, whose `input`
+names the operation.
 
 ## Shell
 

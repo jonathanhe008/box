@@ -1350,6 +1350,14 @@ impl EgressEntry {
         Ok(out)
     }
 
+    /// Each destination pattern of this entry, as the gateway matches a request against it.
+    pub(crate) fn destination_patterns(&self) -> Result<Vec<DestinationPattern>, BoxError> {
+        self.destinations
+            .iter()
+            .map(|destination| Ok(self.pattern(destination)?))
+            .collect()
+    }
+
     /// The envelope this entry declares, keyed by each of its destination patterns, as the gateway
     /// matches a request to it.
     pub(crate) fn envelope_routes(

@@ -568,6 +568,10 @@ and a body that names its call two ways. [The refused calls](policy/actions.md#r
 each case. The gateway holds an envelope route's body whole, so a body over the 16 MiB read limit
 is refused with `400`, where another route would stream it.
 
+With a [Smithy model](config.md#gateway) whose service the service member names, or, when the
+body names no service, whose service declares the operation, the input member is the operation's
+typed `context.input.body` ([per-operation actions](policy/actions.md#per-operation-actions)).
+
 ## Clients that ignore the proxy credentials
 
 The gateway serves only a request that presents the run's token, and answers any other with

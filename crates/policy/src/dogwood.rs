@@ -106,6 +106,35 @@ impl RequestSchema {
         self.tool_actions.contains(action)
     }
 
+    /// Whether `request` passes this schema's request gate as `identity`, its tool arguments
+    /// conformed first as a decision conforms them.
+    #[cfg(feature = "egress-adapter")]
+    pub(crate) fn admits(
+        &self,
+        principal: &Principal,
+        request: &Request<'_>,
+        identity: &ActionIdentity,
+    ) -> bool {
+        let conformed = match request {
+            Request::McpCall {
+                arguments: Some(arguments),
+                ..
+            } => match identity
+                .cedar_uid()
+                .and_then(|action| self.tool_inputs.conform(&action, arguments))
+            {
+                Ok(conformed) => conformed,
+                Err(_) => return false,
+            },
+            _ => None,
+        };
+        let conformed_request = conformed
+            .as_ref()
+            .and_then(|arguments| with_arguments(ActionRequest::Request(request), arguments));
+        let request = conformed_request.as_ref().unwrap_or(request);
+        crate::schema::to_cedar_request(principal, request, identity, &self.cedar).is_ok()
+    }
+
     /// Retains the selected output schema and conformed input until the reply arrives.
     pub(crate) fn pending_tool_response(
         &self,
@@ -1353,7 +1382,7 @@ fn rule_head(rendered: &str) -> Option<String> {
 }
 
 /// A rendered rule with each `temporal { … }` expression replaced by `true`.
-fn without_temporal(rendered: &str) -> String {
+pub(crate) fn without_temporal(rendered: &str) -> String {
     const KEYWORD: &str = "temporal";
     let bytes = rendered.as_bytes();
     let mut out = String::with_capacity(rendered.len());

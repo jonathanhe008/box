@@ -741,6 +741,52 @@ impl HostedBox {
             .map(|monitor| monitor.registration())
     }
 
+    /// Declare the operations of each `[gateway] smithy_models` model into `policy`, before the
+    /// workload starts. A model that does not read, or whose schema the policy refuses, refuses the
+    /// box; an operation left untyped is a warning.
+    pub(crate) fn declare_smithy_models(
+        policy: &PolicyEngine,
+        record: &Record,
+    ) -> Result<(), BoxError> {
+        // A declared service may not take the namespace of an MCP server the box runs, whether or
+        // not that server has been discovered yet.
+        let mcp_names: Vec<String> = record
+            .mcp
+            .iter()
+            .map(|server| server.name.clone())
+            .chain(record.remote_mcp.keys().cloned())
+            .chain(record.contained_mcp.keys().cloned())
+            .collect();
+        for model in &record.gateway.smithy_models {
+            let (source, text) = AuthoritySource::read(&model.path, "Smithy model")?;
+            let warnings = policy
+                .declare_smithy_model(&text, &model.routes, &mcp_names)
+                .map_err(|refusal| ConfigError::Contract {
+                    reason: format!(
+                        "`[gateway] smithy_models` model {} is refused: {refusal}",
+                        source.path().display()
+                    ),
+                })?;
+            for warning in warnings {
+                ::diagnostics::diag!(B0504, "{warning}");
+            }
+        }
+        // With no MCP server to discover, every schema is declared now, so a rule the models'
+        // types don't fit would wait for nothing: it refuses the box, as `check` refuses it.
+        if !record.gateway.smithy_models.is_empty()
+            && record.mcp.is_empty()
+            && record.remote_mcp.is_empty()
+            && record.contained_mcp.is_empty()
+        {
+            policy
+                .check_declared()
+                .map_err(|refusal| ConfigError::Contract {
+                    reason: format!("`[gateway] smithy_models`: {refusal}"),
+                })?;
+        }
+        Ok(())
+    }
+
     /// Open this box's one policy engine, applying its verdicts as `enforcement` says from the
     /// first decision on.
     pub(crate) fn prepare_policy(
@@ -975,6 +1021,7 @@ impl HostedBox {
                 dns_overrides: host_loopback_overrides(),
                 // The routes whose JSON bodies name their call in declared members.
                 envelopes: record.envelope_routes()?,
+                routes: record.model_routes()?,
                 body_digest_key: Some(root.body_digest_key()?),
                 ..MitmConfig::default()
             },
@@ -2194,6 +2241,105 @@ mod tests {
                 command: vec!["alpha-mcp".to_string()],
             }],
         )
+    }
+
+    /// **A Smithy model that does not read refuses the box**, naming the model; one that reads
+    /// declares its operations.
+    #[test]
+    fn a_smithy_model_that_does_not_read_refuses_the_box() {
+        let home = tempfile::tempdir().expect("operator home");
+        let root = crate::record::layout::testing::box_root(home.path(), "models");
+        let policy = PolicyEngine::open_staged(
+            &policy::Operator::unanchored(),
+            vec![policy::Policy {
+                origin: root.policy(),
+                text: r#"permit (principal, action == Box::Action::"http:request", resource);"#
+                    .to_string(),
+            }],
+            &home.path().join("dogwood.redb"),
+        )
+        .expect("the policy opens");
+        let mut record = record(&root);
+        for (name, text) in [
+            ("unversioned.smithy.json", r#"{"smithy":"3.0","shapes":{}}"#),
+            ("serviceless.smithy.json", r#"{"smithy":"2.0","shapes":{}}"#),
+        ] {
+            let model = home.path().join(name);
+            std::fs::write(&model, text).expect("model written");
+            record.gateway.smithy_models = vec![crate::record::config::gateway::SmithyModel {
+                path: model,
+                routes: vec!["orders".to_string()],
+            }];
+            let message = HostedBox::declare_smithy_models(&policy, &record)
+                .expect_err("a model that does not read")
+                .to_string();
+            assert!(
+                message.contains("`[gateway] smithy_models` model") && message.contains(name),
+                "{message}"
+            );
+        }
+        record.gateway.smithy_models = vec![crate::record::config::gateway::SmithyModel {
+            path: PathBuf::from(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../policy/tests/fixtures/acme-orders.smithy.json"
+            )),
+            routes: vec!["orders".to_string()],
+        }];
+        HostedBox::declare_smithy_models(&policy, &record).expect("a model that reads declares");
+
+        // With no MCP server to discover, a rule the model's types don't fit refuses the box.
+        let mut alone = record_with_mcp(&root, Vec::new());
+        alone.gateway = record.gateway.clone();
+        let misfit = PolicyEngine::open_staged(
+            &policy::Operator::unanchored(),
+            vec![policy::Policy {
+                origin: root.policy(),
+                text: r#"permit (principal, action == Box::Action::"http:request", resource);
+forbid (principal, action == com_example_Orders::Action::"GetOrder", resource)
+when { context.input has body && context.input.body.shippedTo == "home" };"#
+                    .to_string(),
+            }],
+            &home.path().join("misfit.redb"),
+        )
+        .expect("the staged policy opens");
+        let message = HostedBox::declare_smithy_models(&misfit, &alone)
+            .expect_err("a rule the model's types don't fit")
+            .to_string();
+        assert!(
+            message.contains("rule 2") && message.contains("doesn't fit the operations"),
+            "{message}"
+        );
+        HostedBox::declare_smithy_models(&policy, &alone)
+            .expect("a policy every rule of which fits declares");
+
+        // A service whose namespace an MCP server of the box takes refuses the box when it
+        // starts, before the server's schema is ever discovered.
+        let mut clash = record_with_mcp(
+            &root,
+            vec![crate::record::config::mcp::McpServer {
+                argument_wildcards: false,
+                name: "com.example_Orders".to_string(),
+                command: vec!["orders-mcp".to_string()],
+            }],
+        );
+        clash.gateway = record.gateway.clone();
+        let fresh = PolicyEngine::open_staged(
+            &policy::Operator::unanchored(),
+            vec![policy::Policy {
+                origin: root.policy(),
+                text: r#"permit (principal, action == Box::Action::"http:request", resource);"#
+                    .to_string(),
+            }],
+            &home.path().join("clash.redb"),
+        )
+        .expect("the policy opens");
+        let message = HostedBox::declare_smithy_models(&fresh, &clash)
+            .expect_err("a namespace an MCP server takes")
+            .to_string();
+        assert!(
+            message.contains("[mcp.com.example_Orders]") && message.contains("Smithy service"),
+            "{message}"
+        );
     }
 
     /// A collector with one file target, for a test that needs an authority rather than a record.

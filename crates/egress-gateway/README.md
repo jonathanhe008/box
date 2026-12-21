@@ -15,7 +15,7 @@ operators inspecting egress decisions.
 
 ## Public Interface
 
-The crate root is the complete public API — 44 names, 37 unconditional and 7
+The crate root is the complete public API — 46 names, 39 unconditional and 7
 behind the `tls-intercept` feature:
 
 | Area | Items |
@@ -27,7 +27,7 @@ behind the `tls-intercept` feature:
 | Effect lifecycle | `EffectAttempt`, `EffectInterceptor`, `EffectOutcome`, `EffectPermit`, `McpFrame`, `McpListReply`, `McpSource`, `ReplyObserver` |
 | Remote MCP | `McpTarget`, `McpTargetIdentity`, `canonicalize_mcp_frame`, `mcp_denial_response`, `refuse_duplicate_mcp_keys` |
 | Audit seam | `Emitter`, `StubEmitter` |
-| Protocol view | `ProtocolView`, `RequestParts`, `HttpProtocol`, `BodyState`, `JsonEnvelope` |
+| Protocol view | `ProtocolView`, `RequestParts`, `HttpProtocol`, `BodyState`, `JsonEnvelope`, `OperationDirectory`, `Lookup` |
 | Errors | `PROXY_ORIGIN_HEADER`, `PROXY_ORIGIN_VALUE`, `ProxyError`, `Result` |
 | Default adapter | `BackendDial`, `BodyDigestKey`, `HostRoots`, `MitmConfig`, `MitmHandle`, `MitmInterceptor`, `ResponseLimits` |
 
@@ -83,6 +83,16 @@ HMAC-SHA-256 of a named call's body under `MitmConfig::body_digest_key` (a `Body
 `Debug` prints no key byte). A view whose `ambiguity` is set names two calls, and the gateway
 refuses it with 400 before any effect; [the refused calls](../../docs/user/policy/actions.md#refused-calls)
 list each case. An envelope destination's body never streams.
+
+`EffectInterceptor::operations` returns the operations the run declared on one request's routes
+(from `MitmConfig::routes`) as an `OperationDirectory`; the default is none. The gateway passes it to
+`ProtocolView::classify_declared`, so a declaration applies only on its own routes. The view also
+reads a REST JSON operation by its declared method and URI template (`HttpProtocol::RestJson`),
+names the declared service the request answers to (`declared_service`), and keeps a typed
+operation's `input`, which the policy adapter strips of `@sensitive` members before any rule reads
+it; `Debug` prints no input. A call a declaration answers to only as a lenient server reads it
+(`Lookup::Unsure`) names the route's declared services (`unread_services`), and one two
+declarations answer to (`Lookup::Ambiguous`) is refused with 400.
 
 For an MCP request, `HttpRequest::mcp_source` identifies the HTTP method, upstream scheme, host, port,
 and the forwarded path and query after credential edits and any backend prefix. Backend routing and
@@ -255,7 +265,7 @@ fn start() -> egress_gateway::Result<MitmHandle> {
 
 `EffectAttempt` is `#[non_exhaustive]`, so an implementation needs a wildcard arm.
 
-`MitmConfig` has fifteen fields:
+`MitmConfig` has sixteen fields:
 
 | Field | Type | Default |
 |---|---|---|
@@ -274,6 +284,7 @@ fn start() -> egress_gateway::Result<MitmHandle> {
 | `upgrade_http` | `Vec<String>` | empty |
 | `envelopes` | `Vec<(DestinationPattern, JsonEnvelope)>` | empty |
 | `body_digest_key` | `Option<BodyDigestKey>` | `None` (no body is digested) |
+| `routes` | `Vec<(DestinationPattern, String)>` | empty (no declared operation is identified) |
 
 `unix_socket_path` selects the transport. `None` binds a localhost `TcpListener`
 at `bind_addr`; `Some(path)` binds only a `UnixListener`, at mode `0600`, and
