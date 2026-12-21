@@ -7,8 +7,10 @@ Read [configuration](../../docs/user/config.md) for the surface, and the relevan
 [design page](../../docs/design/README.md) before changing composition.
 
 - The four inputs are policy, credentials, name, and workload. A new source of authority is a
-  fifth input regardless of its spelling. `--work-dir`, `--bind`, `--read-path`, and `--home`
-  must keep reaching the workload as its own argv (`tests/four_inputs.rs`).
+  fifth input regardless of its spelling. A deny-only policy delegation that `box.toml` names, the
+  enterprise extension's `policy` capability, is part of the policy input. `--work-dir`, `--bind`,
+  `--read-path`, and `--home` must keep reaching the workload as its own argv
+  (`tests/four_inputs.rs`).
 - `box_dir` selects a box; the name labels it. Core owns no namespace of boxes and cannot enumerate
   ones it was not handed. The caller owns stopping the process and removing the directory.
 - `HOME` and `workspace` grant no filesystem access. Direct filesystem lists bypass `fs:*`

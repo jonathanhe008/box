@@ -46,31 +46,21 @@ use crate::run::contain::boundary::{
     ApprovedReach, Boundary, EgressMode, Launch, RuntimeReach, ShebangInterpreters, Site,
 };
 use crate::run::credential;
+use crate::run::extensions::policy_sources::PolicySources;
 use crate::run::lock::{BoxLive, Lock};
 use crate::run::secret_sources::RouteSecrets;
 use crate::run::telemetry;
 
-/// The running engine, its collector, and how its verdicts apply, which a reload keeps.
-type RunningPolicy = (
-    Arc<PolicyEngine>,
-    Arc<telemetry::Collector>,
-    crate::record::config::Enforcement,
-);
-
-static RUNNING_POLICY: Mutex<Option<RunningPolicy>> = Mutex::new(None);
+/// The running engine's composition: the operator's sources and every extension's forbid
+/// source, which a reload of the operator's sources keeps.
+static RUNNING_POLICY: Mutex<Option<PolicySources>> = Mutex::new(None);
 
 pub(crate) fn reload(sources: &[policy::Policy]) -> Result<(), BoxError> {
     let running = RUNNING_POLICY
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let (policy, collector, enforcement) = running.as_ref().ok_or(DaemonError::NotRunning)?;
-    let identity = telemetry::PolicyIdentity::of(sources);
-    let result = policy.reload(sources).map_err(BoxError::from);
-    collector.control(match &result {
-        Ok(()) => identity.installed(enforcement.as_str()),
-        Err(error) => identity.refused(&error.to_string()),
-    });
-    result
+    let composition = running.as_ref().ok_or(DaemonError::NotRunning)?;
+    composition.reload_operator(sources).map_err(BoxError::from)
 }
 
 /// What the workload's boundary needs from the box hosting it.
@@ -829,6 +819,7 @@ impl HostedBox {
         root: &BoxRoot,
         record: &Record,
         policy: Arc<PolicyEngine>,
+        sources: PolicySources,
         commands: Arc<ConfiguredCommands>,
         collector: Arc<telemetry::Collector>,
         policy_decisions: Option<crate::PolicyDecisionSender>,
@@ -1145,10 +1136,10 @@ impl HostedBox {
         )?;
         BoxLive::publish(root, proxy_port)?;
         let published = PublishedRecord(root.clone());
+        drop(policy);
         *RUNNING_POLICY
             .lock()
-            .unwrap_or_else(|error| error.into_inner()) =
-            Some((policy, Arc::clone(&collector), record.enforcement));
+            .unwrap_or_else(|error| error.into_inner()) = Some(sources);
         Ok(Self {
             discovery: Some(discovery),
             broker: Some(broker),
@@ -1402,6 +1393,21 @@ fn require_no_private_key(root: &BoxRoot, trust: &Path) -> Result<(), BoxError> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The composition a test box's reload goes through: `policy` with no operator source kept
+    /// and no forbid source, writing its records to `collector`.
+    fn test_sources(
+        policy: &Arc<PolicyEngine>,
+        collector: &Arc<telemetry::Collector>,
+    ) -> PolicySources {
+        let collector = Arc::clone(collector);
+        PolicySources::new(
+            Arc::clone(policy),
+            Vec::new(),
+            crate::record::config::Enforcement::Enforce,
+            Arc::new(move |record| collector.control(record)),
+        )
+    }
 
     #[test]
     fn reserved_name_maps_to_ipv4_loopback() {
@@ -2257,6 +2263,7 @@ permit (principal, action == alpha::Action::"read", resource);"#
             root,
             record,
             Arc::clone(&policy),
+            test_sources(&policy, &collector),
             commands,
             Arc::clone(&collector),
             None,
@@ -2689,7 +2696,8 @@ when temporal {
             HostedBox::open(
                 &root,
                 &record,
-                policy,
+                Arc::clone(&policy),
+                test_sources(&policy, &collector),
                 Arc::new(ConfiguredCommands::load(&record).expect("the commands load")),
                 collector,
                 None,

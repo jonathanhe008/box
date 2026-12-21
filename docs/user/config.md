@@ -83,7 +83,7 @@ The file carries fifteen keys. `name` and `box_dir` are required.
 | `[tool.<name>]` | tables | One process each, which the agent selects by invocation. The label takes the same characters as `name`. |
 | `[egress.<name>]` | tables | Which secret attaches to which outbound destination. |
 | `[secret-source.<scheme>]` | tables | The host program that reads the secret of a reference in `<scheme>://`. See [`[secret-source.<scheme>]`](#secret-sourcescheme). |
-| `[enterprise-extension.<name>]` | tables | A host program that receives copies of this box's decisions and control records. See [`[enterprise-extension.<name>]`](#enterprise-extensionname). |
+| `[enterprise-extension.<name>]` | table | The one host program that receives copies of this box's decisions and control records, and may add forbid-only policy. See [`[enterprise-extension.<name>]`](#enterprise-extensionname). |
 | `[mcp.<name>]` | tables | The MCP servers this box declares. |
 | `[telemetry.<label>]` | tables | Where this box's decision records and agent spans go. |
 | `file-attributes` | boolean | Whether write folders on macOS may also set file times, and with them set-ID bits, the group, the owner, and access control lists. `false` by default. |
@@ -1651,9 +1651,10 @@ These limits remain:
 
 ## `[enterprise-extension.<name>]`
 
-Each table declares one extension: a host program that Box starts before the workload, outside
-every sandbox, and that runs until the box stops. It receives copies of the decisions and control
-records it subscribes to, and a copy never delays a decision. [Enterprise extension](enterprise-extension.md) describes
+The table declares the box's one extension: a host program that Box starts before the workload,
+outside every sandbox, and that runs until the box stops. It receives copies of the decisions and
+control records it subscribes to, and a copy never delays a decision. Granted `policy`, it can add
+forbid-only rules. [Enterprise extension](enterprise-extension.md) describes
 the protocol the program speaks.
 
 ```toml
@@ -1682,7 +1683,7 @@ workload.
 | `required` | boolean | Whether a failed start refuses the box. `true` by default. |
 
 The name is a lowercase letter, then at most 31 lowercase letters, digits, `_`, or `-`. A `grant`
-entry is `feed`.
+entry is `feed` or `policy`.
 
 The program starts from `/` with an environment Box composes: the operator's `HOME`, the `PATH`
 `/usr/bin:/bin`, and each variable a pass list names. It inherits nothing else from

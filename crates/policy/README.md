@@ -18,7 +18,7 @@ enforcement point.
 
 ## Public Interface
 
-A standalone build of this package exports **65 names with `--all-features`, and 58 by default.**
+A standalone build of this package exports **66 names with `--all-features`, and 59 by default.**
 Every build exports the two history timer types. Box enables the three adapter features,
 which add seven names.
 
@@ -38,6 +38,7 @@ which add seven names.
 | `Outcome`, `Delivery`, `FsResult` | One completed effect, submitted as history. |
 | `PendingToolResponse`, `McpReply` | The per-tool `::response` an allowed `tools/call` owes, from `refine_tool_call` to `record_tool_response` (or `record_tool_reply`, which reads the reply frame and its `structuredContent`), and how the call ended. `McpReply::as_str` spells the end as `output.reply` does. |
 | `EffectivePolicy`, `ENGINE_ID` | Active engine and source identity. |
+| `ForbidSource` | One named, versioned source of `forbid` rules that `PolicyEngine::reload_with_forbids` composes beside the operator's policy; it computes its own digest, and `PolicyAttribution::source` names it on a decision. |
 | `PolicyError` | Startup, history-recording, and history-flush errors. |
 | `PolicyCheck`, `Finding`, `RuleRef`, `Location` | What `check` finds in a policy: each finding's message, rules, source location, and help. |
 | `SchemaStage`, `PolicyDiagnostic`, `PolicyStagingError` | Runtime MCP schema staging results and errors. |

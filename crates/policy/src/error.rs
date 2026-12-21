@@ -33,6 +33,10 @@ pub enum PolicyError {
     #[error("policy gives one @id to more than one rule: {0}")]
     SharedRuleId(String),
 
+    /// A forbid source holds a `permit`.
+    #[error("a forbid source holds only `forbid` rules: {0}")]
+    PermitInForbidSource(String),
+
     /// A rule's scope is only the reserved `fs:other`, which no operation raises.
     #[error("policy names only a reserved action: {0}")]
     ReservedAction(String),

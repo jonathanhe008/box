@@ -5,7 +5,8 @@
 //! |---|---|
 //! | `BOX_EXTENSION_PROBE_FRAMES` | the file each fd 3 line is appended to |
 //! | `BOX_EXTENSION_PROBE_LOG` | the file each line Box writes on stdin is appended to |
-//! | `BOX_EXTENSION_PROBE_MODE` | `normal`, `crash` (exit 3 at once), `no-initialized` (never sends it), `stall-fd3` (reads fd 3 only once stdin ends), or `linger` (outlives stdin and fd 3 until killed) |
+//! | `BOX_EXTENSION_PROBE_MODE` | `normal`, `crash` (exit 3 at once), `no-initialized` (never sends it), `stall-fd3` (reads fd 3 only once stdin ends), `linger` (outlives stdin and fd 3 until killed), or `exit-after-start` (exits once it sent `initialized`) |
+//! | `BOX_EXTENSION_PROBE_POLICY` | the JSON parameters of one `policy/set` it sends before `initialized`, when set |
 //! | `BOX_EXTENSION_PROBE_CAPABILITIES` | the JSON list `initialize` requests; default `["feed"]` |
 //! | `BOX_EXTENSION_PROBE_QUEUE` | the `queue` of the subscription, when set |
 //! | `BOX_EXTENSION_PROBE_ENV` | the file the probe writes the names of its environment to, when set |
@@ -86,11 +87,22 @@ fn main() {
     if receive(&mut stdin, &mut log).is_none() {
         return;
     }
+    if let Ok(params) = std::env::var("BOX_EXTENSION_PROBE_POLICY") {
+        send(&format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"policy/set\",\"params\":{params}}}"
+        ));
+        if receive(&mut stdin, &mut log).is_none() {
+            return;
+        }
+    }
     if mode == "no-initialized" {
         while receive(&mut stdin, &mut log).is_some() {}
         return;
     }
     send("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\"}");
+    if mode == "exit-after-start" {
+        std::process::exit(0);
+    }
     if let Some(path) = std::env::var_os("BOX_EXTENSION_PROBE_PID") {
         std::fs::write(path, std::process::id().to_string()).expect("write the process id");
     }

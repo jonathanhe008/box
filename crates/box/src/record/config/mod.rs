@@ -13,7 +13,7 @@
 //! |---|---|
 //! | [`process`] | `[agent]` and `[tool.<name>]`: one `ProcessSpec` each |
 //! | [`egress`] | `[egress.a]`: which secret attaches to which request |
-//! | [`extension`] | `[enterprise-extension.<name>]`: which host programs observe this box's decisions |
+//! | [`extension`] | `[enterprise-extension.<name>]`: the host program that receives this box's records and may add denies |
 //! | [`filesystem`] | the translation of a `ProcessSpec`'s eight lists into containment cells |
 //! | [`gateway`] | `[gateway]`: the hosts whose plain HTTP the egress gateway upgrades to HTTPS |
 //! | [`grammar`] | `[tool.<name>.grammar]`: the tool grammars a box installs |
@@ -762,7 +762,7 @@ pub(crate) struct Record {
     )]
     pub(crate) secret_source: BTreeMap<String, SecretSourceEntry>,
 
-    /// The host programs that observe this box's decisions, as `[enterprise-extension.<name>]` declared them.
+    /// The enterprise extension, as its `[enterprise-extension.<name>]` table declared it.
     #[serde(
         default,
         rename = "enterprise-extension",
@@ -1913,7 +1913,7 @@ struct ConfigFile {
     #[serde(default, rename = "secret-source")]
     secret_source: BTreeMap<String, SecretSourceEntry>,
 
-    /// The host programs that observe this box's decisions, keyed by extension name.
+    /// The enterprise extension's table, keyed by its name.
     #[serde(default, rename = "enterprise-extension")]
     extension: BTreeMap<String, extension::ExtensionEntry>,
 

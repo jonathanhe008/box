@@ -132,7 +132,7 @@ async fn a_started_extension_is_granted_feed_and_receives_each_decision_on_fd_3(
     let directory = tempfile::tempdir().unwrap();
     let script = format!(
         "{}{}{INITIALIZED}{COPY_FRAMES}",
-        initialize("[\"feed\",\"policy\",\"frobnicate\"]"),
+        initialize("[\"feed\",\"approval\",\"frobnicate\"]"),
         request(
             r#"{"jsonrpc":"2.0","id":2,"method":"feed/subscribe","params":{"id":"all","kinds":["decision"]}}"#,
             "subscribe"
@@ -160,7 +160,7 @@ async fn a_started_extension_is_granted_feed_and_receives_each_decision_on_fd_3(
     assert_eq!(
         result["refused"],
         json!([
-            {"capability": "policy", "reason": "not supported by this box"},
+            {"capability": "approval", "reason": "not supported by this box"},
             {"capability": "frobnicate", "reason": "not supported by this box"},
         ])
     );
@@ -324,8 +324,8 @@ async fn a_method_outside_the_grants_is_refused_by_its_code() {
             "subscribe"
         ),
         request(
-            r#"{"jsonrpc":"2.0","id":3,"method":"policy/set","params":{}}"#,
-            "policy"
+            r#"{"jsonrpc":"2.0","id":3,"method":"approval/answer","params":{}}"#,
+            "unanswered"
         ),
         request(
             "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"feed/subscribe\",\r\"params\":{}}",
@@ -376,7 +376,10 @@ async fn a_method_outside_the_grants_is_refused_by_its_code() {
         answer(directory.path(), "subscribe")["error"]["code"],
         -33001
     );
-    assert_eq!(answer(directory.path(), "policy")["error"]["code"], -32601);
+    assert_eq!(
+        answer(directory.path(), "unanswered")["error"]["code"],
+        -32601
+    );
     assert_eq!(
         answer(directory.path(), "carriage")["error"]["code"],
         -32600

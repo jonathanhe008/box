@@ -9,11 +9,11 @@ use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use cedar_policy::EntityUid;
 use dogwood_local_engine::DurableError;
 
-use super::{Policy, SchemaStage, authored};
+use super::{ForbidSource, Policy, SchemaStage, authored};
 use crate::check::{Finding, Refused, RuleRef, annotated_id};
 use crate::dogwood::{
-    DogwoodEngine, RequestSchema, check_canonical_policy_set, expand_policy_source,
-    refuse_input_reads_before_discovery, rule_conditions, validate_canonical_policy_set,
+    DogwoodEngine, RequestSchema, SourceTags, check_canonical_policy_set, expand_policy_source,
+    is_permit, refuse_input_reads_before_discovery, rule_conditions, validate_canonical_policy_set,
 };
 use crate::request::ActionRequest;
 use crate::schema::{
@@ -55,6 +55,8 @@ struct ProposalState {
     /// The pending rules installed under `previous_schemas`, so that they keep their history.
     retained: BTreeSet<usize>,
     request_schemas: Vec<SourceRequestSchema>,
+    /// How many of `candidates`, from the first, are the operator's; forbid sources follow.
+    operator_rules: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -174,6 +176,7 @@ impl Authority {
         let candidates = candidates(&authored(&sources)).map_err(Refused::into_error)?;
         let mut proposal = ProposalState {
             operator: operator.clone(),
+            operator_rules: candidates.len(),
             candidates,
             grammar_schemas,
             schemas: BTreeMap::new(),
@@ -261,7 +264,13 @@ impl Authority {
     /// schema-independent subset and open `Discovering`, because at startup the typed schemas
     /// have not arrived yet and a box that denied everything until they did would be useless.
     /// Reject the entire replacement if any rule fails validation, and keep the current policy.
-    pub(super) fn reload(&self, sources: &[Policy]) -> Result<(), PolicyStagingError> {
+    pub(super) fn reload(
+        &self,
+        sources: &[Policy],
+        forbids: &[Arc<ForbidSource>],
+    ) -> Result<Vec<String>, PolicyStagingError> {
+        let composition = compose(sources, forbids).map_err(Refused::into_error)?;
+        let displaced = composition.displaced.clone();
         // Same order as `stage_mcp_schema`: proposal first, then live. A reload that took them
         // the other way round would deadlock against a schema staging mid-discovery.
         let mut proposal_guard = self
@@ -275,35 +284,109 @@ impl Authority {
         };
         let mut proposed = current.clone();
         // The operator and the discovered schemas carry over; only the authored rules change.
-        proposed.candidates = candidates(&authored(sources)).map_err(Refused::into_error)?;
+        // Each forbid source arrives macro-expanded, so its text cannot change an operator rule.
+        proposed.candidates = candidates(&composition.text).map_err(Refused::into_error)?;
+        proposed.operator_rules = composition.operator_rules;
         proposed.ready = BTreeSet::new();
         proposed.pending = BTreeMap::new();
+        let operator_unchanged = current.operator_rules == proposed.operator_rules
+            && current.candidates[..current.operator_rules]
+                .iter()
+                .zip(&proposed.candidates)
+                .all(|(was, now)| was.expanded_source == now.expanded_source);
+        let forbids_changed = current.candidates[current.operator_rules..]
+            .iter()
+            .map(|candidate| &candidate.expanded_source)
+            .ne(proposed.candidates[proposed.operator_rules..]
+                .iter()
+                .map(|candidate| &candidate.expanded_source));
 
         let schemas = proposed.schema_sources();
         let complete = proposed.complete_policy_set();
-        let (effective_schema, _) = validate_canonical_policy_set(
+        let complete_error = match validate_canonical_policy_set(
             &complete,
             &proposed.grammar_schemas,
             &schemas,
             &proposed.operator,
             &[],
-        )?;
+        ) {
+            Ok((effective_schema, _)) => {
+                let mut live = self.live.lock().map_err(|_| {
+                    PolicyStagingError::Durable("policy authority lock poisoned".to_string())
+                })?;
+                let previous = live.engine.replace_source_tags(composition.tags);
+                if let Err(error) = live.engine.commit_staged(&complete, effective_schema) {
+                    live.engine.replace_source_tags(previous);
+                    return Err(PolicyStagingError::Durable(error.to_string()));
+                }
+                proposed.mark_all_ready();
+                proposed.request_schemas.clear();
+                live.readiness = Readiness::Ready;
+                live.pending_tools = BTreeSet::new();
+                live.degraded_tools.clear();
+                // Only the operator's own sources make log-only mode let a missing permit
+                // through, so a forbid source on a box with no policy never turns a default deny
+                // into an allow.
+                live.installed_policy = !sources.is_empty();
+                drop(live);
+                *proposal_guard = Some(proposed);
+                return Ok(displaced);
+            }
+            Err(error) => error,
+        };
 
+        // The complete set does not validate. When only the forbid sources changed and an
+        // operator rule still waits for a schema (discovery has not finished, or it degraded),
+        // the change composes over the subset that serves, as a staged schema does. Any other
+        // reload is refused whole.
+        let waiting = {
+            let live = self.live.lock().map_err(|_| {
+                PolicyStagingError::Durable("policy authority lock poisoned".to_string())
+            })?;
+            live.readiness == Readiness::Discovering || !live.degraded_tools.is_empty()
+        };
+        if !operator_unchanged || !forbids_changed || !waiting {
+            return Err(complete_error.into());
+        }
+        refuse_input_reads_before_discovery(&complete).map_err(Refused::into_error)?;
+        proposed.classify(&schemas)?;
+        if let Some((_, reason)) = proposed.pending.range(proposed.operator_rules..).next() {
+            return Err(PolicyError::Schema(format!(
+                "a forbid source's rule names a tool whose schema has not arrived: {reason}"
+            ))
+            .into());
+        }
+        let subset = proposed.ready_policy_set();
+        let (subset_schema, _) = validate_canonical_policy_set(
+            &subset,
+            &proposed.grammar_schemas,
+            &schemas,
+            &proposed.operator,
+            &proposed.ready_positions(),
+        )?;
+        let stored = self
+            .live
+            .lock()
+            .map_err(|_| PolicyStagingError::Durable("policy authority lock poisoned".to_string()))?
+            .engine
+            .stored_statements();
+        let retaining = proposed.retaining_install(&stored, &schemas);
         let mut live = self.live.lock().map_err(|_| {
             PolicyStagingError::Durable("policy authority lock poisoned".to_string())
         })?;
-        live.engine
-            .commit_staged(&complete, effective_schema)
-            .map_err(|error| PolicyStagingError::Durable(error.to_string()))?;
-        proposed.mark_all_ready();
+        let previous = live.engine.replace_source_tags(composition.tags);
+        if let Err(error) = commit_discovering(&mut live.engine, retaining, &subset, subset_schema)
+        {
+            live.engine.replace_source_tags(previous);
+            return Err(PolicyStagingError::Durable(error.to_string()));
+        }
+        if live.readiness == Readiness::Discovering {
+            live.pending_tools = pending_typed_tools(&proposed);
+        }
         proposed.request_schemas.clear();
-        live.readiness = Readiness::Ready;
-        live.pending_tools = BTreeSet::new();
-        live.degraded_tools.clear();
-        live.installed_policy = !sources.is_empty();
         drop(live);
         *proposal_guard = Some(proposed);
-        Ok(())
+        Ok(displaced)
     }
 
     /// Validates one schema proposal and commits only a valid complete policy set.
@@ -1154,6 +1237,86 @@ fn commit_discovering(
     }
 }
 
+/// The text the engine loads for the operator's `sources` and then each forbid source, and which
+/// source each statement came from.
+struct Composition {
+    /// The operator's authored text, then each forbid source's statements, macro-expanded on its
+    /// own, so neither a forbid source's `def` nor the operator's reaches the other's rules.
+    text: String,
+    /// How many statements the operator's text expands to.
+    operator_rules: usize,
+    tags: SourceTags,
+    /// Each forbid source left out because it claims an `@id` of the operator's policy.
+    displaced: Vec<String>,
+}
+
+/// Compose `sources` then `forbids`, or refuse a `permit` in a forbid source, or an `@id` a forbid
+/// source shares with another rule.
+fn compose(sources: &[Policy], forbids: &[Arc<ForbidSource>]) -> Result<Composition, Refused> {
+    let mut text = authored(sources);
+    let mut tags = SourceTags::new();
+    let mut ids = BTreeMap::new();
+    let operator = expand_policy_source(&text)?;
+    let operator_rules = operator.len();
+    for statement in operator {
+        if let Some(id) = annotated_id(&statement.source) {
+            ids.insert(id, OPERATOR.to_string());
+        }
+        tags.entry(statement.source).or_default().push(None);
+    }
+    let mut displaced = Vec::new();
+    for forbid in forbids {
+        let statements = expand_policy_source(&forbid.text)?;
+        // The operator's policy outranks every source: a source that claims one of its `@id`s is
+        // left out, so no source can hold the operator's own reload back.
+        if statements.iter().any(|statement| {
+            annotated_id(&statement.source)
+                .is_some_and(|id| ids.get(&id).is_some_and(|holder| holder == OPERATOR))
+        }) {
+            displaced.push(forbid.name.clone());
+            continue;
+        }
+        for statement in statements {
+            if is_permit(&statement.source) {
+                return Err(PolicyError::PermitInForbidSource(format!(
+                    "`{}` holds a `permit`: {}",
+                    forbid.name,
+                    statement
+                        .source
+                        .lines()
+                        .find(|line| !line.trim_start().starts_with('@'))
+                        .unwrap_or_default()
+                        .trim()
+                ))
+                .into());
+            }
+            if let Some(id) = annotated_id(&statement.source)
+                && let Some(holder) = ids.insert(id.clone(), format!("`{}`", forbid.name))
+            {
+                return Err(PolicyError::SharedRuleId(format!(
+                    "{id:?}, in `{}` and in {holder}",
+                    forbid.name
+                ))
+                .into());
+            }
+            text.push('\n');
+            text.push_str(&statement.source);
+            tags.entry(statement.source)
+                .or_default()
+                .push(Some(Arc::clone(forbid)));
+        }
+    }
+    Ok(Composition {
+        text,
+        operator_rules,
+        tags,
+        displaced,
+    })
+}
+
+/// The holder of an `@id` that the operator's own policy states.
+const OPERATOR: &str = "the operator's policy";
+
 /// Parse and macro-expand an authored bundle into one candidate per rule.
 fn candidates(source: &str) -> Result<Vec<CandidatePolicy>, Refused> {
     Ok(expand_policy_source(source)?
@@ -1450,6 +1613,7 @@ pub(super) fn check_staged(
     let candidates = candidates(&authored(sources)).map_err(|refused| refused.findings)?;
     let mut proposal = ProposalState {
         operator: operator.clone(),
+        operator_rules: candidates.len(),
         candidates,
         grammar_schemas,
         schemas: BTreeMap::new(),
@@ -1511,6 +1675,7 @@ fn is_inert(error: &PolicyError) -> bool {
             | PolicyError::InputAcrossFamilies(_)
             | PolicyError::MixedActionNamespaces(_)
             | PolicyError::SharedRuleId(_)
+            | PolicyError::PermitInForbidSource(_)
             | PolicyError::ReservedAction(_)
             | PolicyError::InertTemporalPermit(_)
             | PolicyError::UnsupportedClause(_)
@@ -1758,7 +1923,7 @@ permit(principal, action == Box::Action::"mcp:call", resource) when { context.in
 when { context.input.value == "blocked" };"#,
         ));
         authority
-            .reload(&policies)
+            .reload(&policies, &[])
             .expect("the typed forbid reloads");
         assert!(
             matches!(

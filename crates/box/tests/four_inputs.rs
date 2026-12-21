@@ -37,10 +37,11 @@
 //! `[egress.<name>]` entry, an `[mcp.<name>]` entry, or a `[telemetry.<label>]` target names it.
 //! So the key decides where a secret comes from, and it permits no request.
 //!
-//! `[enterprise-extension.<name>]` names a host program that receives a copy of the decisions it subscribes
-//! to. A copy never blocks or changes a decision, and this build grants an extension only `feed`,
-//! so like `[telemetry]` it is a destination and not a fifth input. A capability through which an
-//! extension supplies policy or answers an approval reopens that question when it is added.
+//! `[enterprise-extension.<name>]` names the one host program that speaks the extension protocol.
+//! A record it receives through `feed` is a copy that never blocks or changes a decision, so there
+//! it is a destination, like `[telemetry]`. Through `policy` it sets forbid-only sources beside the
+//! operator's policy. The operator names the program and grants `policy`, and a source can only
+//! deny, so that is a deny-only delegation inside the policy input, not a fifth input.
 //!
 //! `[agent] env` names variables the box adds to the composed environment. It cannot name a
 //! reserved variable, so it cannot reach proxy routing, CA trust, or the fixed identity, and it
@@ -220,8 +221,8 @@ fn the_config_record_carries_only_the_four_inputs() {
          `file-attributes`, which widens only the workload's own write grants, `[gateway]`, \
          whose upgraded requests policy still decides, `monty`, which selects what a bare \
          `python3` runs and grants nothing, `[secret-source]`, which names where a \
-         credential comes from and permits no request, and `[extension]`, which receives copies \
-         of decisions and changes none. \
+         credential comes from and permits no request, and `[enterprise-extension]`, which \
+         receives copies of records and can add only the denies the operator delegates to it. \
          Unknown keys must remain errors; any further input requires a deliberate contract change."
     );
 }
