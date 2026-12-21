@@ -107,6 +107,10 @@ pub struct MitmConfig {
     /// Who receives a copy of each exchange to a host it taps, the request before any edit and the
     /// response after redaction; `None` copies nothing.
     pub exchange_tap: Option<std::sync::Arc<dyn crate::ExchangeTap>>,
+    /// The headers the box owns on egress routes: on each request, the workload's copies are
+    /// stripped and the box's values set, after the exchange tap's copy, in the credentials' fold
+    /// and before their signature; `None` edits nothing.
+    pub context: Option<std::sync::Arc<dyn crate::ContextCapability>>,
 }
 
 /// Where a re-routed destination dials, and how the upstream leg speaks to it.
@@ -153,6 +157,7 @@ impl Default for MitmConfig {
             backends: Vec::new(),
             upgrade_http: Vec::new(),
             exchange_tap: None,
+            context: None,
         }
     }
 }

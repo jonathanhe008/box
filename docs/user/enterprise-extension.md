@@ -5,7 +5,9 @@ in `box.toml` declares: the organization's authority for that box's agent. A box
 it before the workload, outside every sandbox, and it runs until the box stops. It receives a copy
 of each decision and control record it subscribes to, as Box stores the record. An extension
 granted `ingress` or `egress` also receives a copy of the inbound or outbound HTTP exchanges it
-taps. Box never waits on the extension to make a copy, and the extension can change no verdict. This page is the
+taps. Box never waits on the extension to make a copy, and the extension can change no verdict. An extension
+granted `context` receives the inbound headers an ingress withholds from the agent, and sets
+headers the gateway puts on outbound requests in place of any copy the workload sent. This page is the
 reference for the protocol an extension speaks, version `1`. [`examples/enterprise-extension/acme`](../../examples/enterprise-extension/acme/) is a
 small extension that speaks it directly.
 
@@ -85,7 +87,7 @@ two reasons:
 
 | Reason | When |
 |---|---|
-| `not supported by this box` | This build has no module for the capability. This build supports `feed`, `policy`, `ingress`, and `egress`, so any other name gets this reason. |
+| `not supported by this box` | This build has no module for the capability. This build supports `feed`, `policy`, `ingress`, `egress`, and `context`, so any other name gets this reason. |
 | `not granted by the operator` | The table's `grant` list leaves the capability out. |
 
 <a id="startup-and-the-deadline"></a>
@@ -208,9 +210,10 @@ arrive on fd 3. It takes no parameters, and a second call changes nothing. The a
 {"jsonrpc":"2.0","id":3,"method":"ingress/tap","params":{}}
 ```
 
-The tap shows each request as the caller sent it, every header included, such as `authorization`.
-Box authenticates no caller: an extension that reads a caller's identity from a header validates
-it itself. A `tcp` entry is never tapped.
+The tap shows each request as the caller sent it, every header included, such as `authorization`,
+except the headers the entry [withholds](config.md#withhold). Box authenticates no caller: an
+extension that reads a caller's identity from a header validates it itself. A `tcp` entry is never
+tapped.
 
 ### `egress/tap`
 
@@ -239,7 +242,106 @@ most 1 MiB of the body and every header except these:
 The response body is copied after the gateway removes any secret the upstream echoed, chunk by
 chunk as it passes to the workload, so a streamed response arrives as it streams. A request that
 policy or a capability refused is not tapped; its decision is on the feed. After a WebSocket
-upgrade, no byte is tapped.
+upgrade, no byte is tapped. A [context header](#contextset) is never in a copy, neither the
+workload's copy nor the box's value, as no header a credential edits is.
+
+<a id="contextneeded"></a>
+
+### `context/needed`
+
+Capability `context`. A notification Box sends each extension granted `context` when an
+[HTTP-mode `[[agent.ingress]]`](config.md#http-mode) withholds headers from a request. It carries
+each header's value as the caller sent it. A request that sends a withheld header twice is closed
+instead:
+
+```json
+{"jsonrpc":"2.0","method":"context/needed","params":{"invocation":"inv-018f6d2e4a1b9c3d5e7f0a2b4c6d","inbound":{"txn-token":"eyJhbGciOi..."}}}
+```
+
+The entry's [`withhold`](config.md#withhold) list names the headers. The relay removes them from
+the request head before the agent reads it, and this notification is the only place a value goes.
+The request's `ingress.request` frame leaves the headers out. The two travel on different
+channels, stdin and fd 3, so don't rely on their order. A request that carries none of the headers
+sends no notification.
+
+<a id="contextset"></a>
+
+### `context/set` and `context/clear`
+
+Capability `context`, which Box grants only when the table's `grant` names it. `context/set` does
+one of two things, and answers `{}`:
+
+- **Declare a header**, before `initialized`: an item with no `value`. From the box's start, the
+  gateway removes every copy of the header the workload sends on the declared routes, for the whole
+  run. A value is set only on a declared route, so the workload can never supply the header there.
+- **Set a value**, at any time: the header the gateway puts on each request to a declared route the
+  item's routes name. A later item with the same `id` replaces it.
+
+```json
+{"jsonrpc":"2.0","id":4,"method":"context/set","params":{"item":{"id":"orders","header":"Txn-Token","scope":{"routes":["orders.acme.example"]},"required":true}}}
+{"jsonrpc":"2.0","id":5,"method":"context/set","params":{"item":{"id":"caller-inv-018f6d2e","header":"Txn-Token","value":"eyJhbGciOi...","scope":{"routes":["orders.acme.example"],"invocation":"inv-018f6d2e4a1b9c3d5e7f0a2b4c6d"},"expires_at":"2026-12-18T10:30:00Z","provenance":{"kind":"derived","from":"inbound:txn-token"}}}}
+```
+
+| Field | Type | Meaning |
+|---|---|---|
+| `id` | string | 1 to 256 printable ASCII bytes. Your name for the item. |
+| `header` | string | The header, in any case. |
+| `value` | string | The value, at most 8 KiB, as a credential's: not empty, not only whitespace, and no control character. Absent: the item declares the header. Box records only a keyed digest of it. |
+| `scope.routes` | string array | 1 to 16 destination patterns, as an `[egress.<name>]` route's `destinations` spells them: `host[:port][/path]`, with a leading `*.` wildcard at most. `*` is refused. A value's routes must each be declared for its header. |
+| `scope.invocation` | string | A value's invocation, as `context/needed` names it. Absent: the value is box-wide. |
+| `expires_at` | string | A value's expiry: an RFC 3339 time in UTC, such as `2026-12-18T10:30:00Z`. Absent: it never expires. |
+| `required` | boolean | A declaration's: default `false`. When `true`, a request on the declared routes with no live value for the header is refused. |
+| `provenance` | object | A value's source: `{"kind": "derived", "from": "inbound:<header>"}`, which needs `scope.invocation`. Box checks that it withheld that header from that invocation; the derivation itself is your statement. `derived` is the only kind. |
+
+`context/clear {"id": …}` removes a value this extension set, and answers `{}`. A declaration lasts
+the run. A value of an invocation goes when the invocation ends.
+
+Box refuses an item with `-33005`, and records the refusal, when its fields don't read as above, a
+declaration arrives after `initialized`, a value names an undeclared route, the box holds 1024 live
+values or 64 declarations already, or its header is one of these:
+
+- `authorization`, `proxy-authorization`, `host`, or `cookie`;
+- any `x-amz-*` or `x-strands-box-*` header;
+- a hop-by-hop or framing header: `connection`, `content-length`, `expect`, `keep-alive`,
+  `proxy-authenticate`, `proxy-connection`, `te`, `trailer`, `trailers`, `transfer-encoding`, or
+  `upgrade`;
+- a header a configured credential places, such as a route's `secret.header`.
+
+**How a request is edited.** For each request whose host, port, and path a declared route matches,
+the gateway takes each declared header, and:
+
+1. It removes every copy the workload sent, from the first request of the run.
+2. It sets the live value of the request's invocation: the one request an HTTP-mode ingress has
+   open, as a [decision record](#feed-frames) names it. With no value for that invocation, or no
+   request open, it sets the live box-wide value.
+3. While several inbound requests are open, Box can't tell which one a request belongs to. A
+   required header is then refused if any open invocation has its own value for it, and any other
+   header gets the box-wide value, or none. The same holds while any open connection carries
+   requests Box can't name, such as one relayed as bytes alone.
+4. A required header with no live value to set is refused with `403` and `x-strands-box-egress:
+   refused`, and its decision record's reason begins `context_required:`.
+
+**Which caller's value rides a call.** A value of an invocation rides any call made on its routes
+while that invocation is the only one open, by any process in the box. Box can't tell which inbound
+request caused an outbound call; the agent's timing decides it. A value set per invocation doesn't
+isolate callers: an agent that answers caller A and then works for A while caller B is open makes
+that work carry B's value. To keep one caller's value on that caller's work, run one inbound request
+at a time.
+
+**Retry a `context_required` refusal.** Box never waits on an extension: the gateway reads the
+values as they are when the request arrives. A call the agent makes before your `context/set` for
+its invocation lands gets the box-wide value, or, for a required header, `403` with a reason that
+begins `context_required:`. An agent that calls right away retries that refusal.
+
+The gateway edits the request after the [egress tap](#egresstap) copies it, in the same pass as the
+credentials and before their signature, so an `aws://` signature covers the context header, and no
+copy holds its value. A context header a credential also places refuses the request. Each value is
+scrubbed from the response as a credential is, and the request asks for an uncompressed response so
+it can be. A value leaves only over TLS, or in plain HTTP to `host.box.internal` when every matching
+route names it exactly, with a port, as a credential does; a value is refused on a request a route
+re-routes to a backend. Policy reads no header, so a context header doesn't change a decision, but
+the service that receives it acts on the caller's behalf. An extension that stops leaves its values
+in force until they expire.
 
 ## Frames
 
@@ -292,7 +394,7 @@ Each request has its frames in this order: `ingress.request`, its `ingress.data`
 
 | Frame | Fields |
 |---|---|
-| `ingress.request` | `invocation`; `method`; `path`, the request target as sent; `headers`, every header with its name in lowercase, and a repeated name's values joined by `, `. |
+| `ingress.request` | `invocation`; `method`; `path`, the request target as sent; `headers`, every header the agent reads with its name in lowercase, and a repeated name's values joined by `, `. |
 | `ingress.data` | `invocation`; `dir`, `request`; `offset`, the chunk's place in the request body; `b64`, the chunk in base64. The body's chunked coding is removed. A chunk holds at most 48 KiB. The response body is not tapped. |
 | `ingress.response` | `invocation`; `status`; `headers`, as in `ingress.request`. An interim `1xx` response other than `101` sends no frame. |
 | `ingress.close` | `invocation`, and `reason` when its connection was relayed as bytes alone, such as `the connection was upgraded`. |
@@ -364,6 +466,21 @@ Each `policy/set` and `policy/remove` writes a `policy_installed` or `policy_ref
 source's rule determined carries `strands.box.policy.origin`, `.origin_version`, and
 `.origin_digest`.
 
+<a id="context-records"></a>
+
+Context writes these records, and none carries a value:
+
+| Operation | Outcome | Carries |
+|---|---|---|
+| `context_set` | `ok` | A declaration: the item's `id` as the subject, and the detail `declared header <name>; routes <patterns>; <required or optional>; set by <extension>`. A value: the item's `id` as the subject, the value's digest, and the detail `header <name>; routes <patterns>; invocation <id or none (box-wide)>; expires <time or never>; provenance <derived from <from>, stated by <extension>; the box withheld that header from the invocation, or none>; set by <extension>`. |
+| `context_set` | `refused` | The item's `id`, or `<no id>`, the reason, and the detail `set by <extension>`. |
+| `context_cleared` | `ok` | The item's `id`, and the detail `header <name>; routes <patterns>; invocation <…>; cleared by <extension>`. |
+| `context_withheld` | `ok` | The invocation as the subject, each withheld value's digest, in the order the detail names the headers, and the detail `withheld <names>; handed to <n> extension(s)`, or `; no extension took them`. In a box with no extension, only the first request that withholds each name is recorded. |
+
+A digest is `hmac-sha256:<hex>`, keyed by a secret Box draws when the box starts. The same value has
+the same digest within one run, so a value's `context_set` joins the `context_withheld` it came
+from, and a different digest in any other run.
+
 ## Errors
 
 | Code | Meaning |
@@ -375,3 +492,4 @@ source's rule determined carries `strands.box.policy.origin`, `.origin_version`,
 | `-32603` | Box could not serve the request, for example because its policy state is unavailable. |
 | `-33001` | The method belongs to a capability that `initialize` did not grant. |
 | `-33002` | The policy source was refused. `data.findings` holds one `{"message"}` that says why. |
+| `-33005` | The context item was refused, and nothing was set; or `context/clear` names no item this extension set. |

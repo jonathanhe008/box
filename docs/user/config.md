@@ -803,6 +803,7 @@ workload_port = 8001
 | `listen` | string | The IP address and port the box binds for callers, such as `"0.0.0.0:8080"`. Required in each entry. |
 | `workload_port` | integer | The port the agent's server listens on in its sandbox. Required in each entry. |
 | `protocol` | string | How the relay reads what it carries. `"tcp"`, the default, relays bytes alone. `"http"` also reads each HTTP/1.1 request and gives it an invocation id. See [HTTP mode](#http-mode). |
+| `withhold` | string array | Request headers the agent must never read, such as a caller's `Txn-Token`. HTTP mode only. See [withhold](#withhold). |
 
 <a id="http-mode"></a>
 
@@ -840,6 +841,45 @@ full, or until its connection closes.
 - A record that holds an `http` entry is stored at version 48, whatever else it declares, so an
   older build refuses the box.
 
+<a id="withhold"></a>
+
+### Withhold
+
+`withhold` names request headers the box removes from each request head before the agent reads
+it, so the agent can't leak or replay a value it never received. A service that echoes the header
+back in a response hands the value to the agent, as it would any value: Box does not scrub context
+values from responses.
+
+```toml
+[[agent.ingress]]
+listen        = "0.0.0.0:8080"
+workload_port = 8081
+protocol      = "http"
+withhold      = ["Txn-Token"]
+```
+
+- Each value goes to the extensions granted [`context`](enterprise-extension.md#contextneeded), which can
+  set it on the egress routes that need it as a [context item](enterprise-extension.md#contextset). With no
+  such extension, the value is dropped.
+- Names match without regard to case. A request that sends a withheld header twice is closed. The
+  `ingress` tap never shows a withheld header. Each request that carried one writes a
+  `context_withheld` record with its names and a [keyed digest](enterprise-extension.md#context-records) of
+  each value, never a value; with no extension, only the first request per name is recorded.
+- The relay holds each request head until it is read whole, at most 64 KiB, then writes it without
+  the withheld lines. Every other byte passes as it came.
+- Where an entry that withholds nothing would relay bytes alone, an entry that withholds headers
+  closes the connection, because a head it didn't read could carry a withheld header: a head that
+  isn't HTTP/1.1, a body framed two ways, a pipelined request, a response no request asked for,
+  bytes sent before an upgrade is answered, or a request after an upgrade the agent refused. It
+  also closes on a chunked trailer field, on a `CONNECT`, and on an upgrade to anything but a
+  WebSocket, such as `h2c`, whose later requests it could not read. The box prints `B0706` for the
+  first such connection and then at each power of two. After a WebSocket upgrade the agent
+  accepted, the caller's bytes pass as bytes alone.
+- `withhold` needs `protocol = "http"`, names at most 16 headers, each once, and never `host`,
+  `content-length`, `transfer-encoding`, or `connection`, which frame or route the request.
+- A record whose entry withholds a header is stored at version 48, whatever else it declares, so an
+  older build refuses the box rather than hand the agent the header.
+
 The agent listens on `workload_port` on `127.0.0.1` or `0.0.0.0`, because the relay connects to
 `127.0.0.1` only. An agent that listens on `::1` alone gets no callers, and the box logs that nothing
 accepts on its port. On Linux the agent's sandbox creates no IPv6 socket, so an agent that binds
@@ -863,6 +903,8 @@ At startup the box prints each listener:
 strands-box: note[B0701]: [ingress] 0.0.0.0:8080 is relayed to the agent's port 8081, read as HTTP/1.1 with an invocation id per request, at most 640 callers at once
 strands-box: note[B0701]: [ingress] 0.0.0.0:8000 is relayed to the agent's port 8001, at most 640 callers at once
 ```
+
+An entry that withholds headers adds `, withholding <names> from the agent` after the HTTP clause.
 
 On Linux, the box starts no listener's relay until the agent's sandbox reports that it is ready, and
 a caller that arrives earlier waits in the listen queue. A sandbox that does not report ready within
@@ -1720,10 +1762,11 @@ workload.
 | `required` | boolean | Whether a failed start refuses the box. `true` by default. |
 
 The name is a lowercase letter, then at most 31 lowercase letters, digits, `_`, or `-`. A `grant`
-entry is one of `feed`, `policy`, `ingress`, and `egress`. To keep an extension from reading the inbound
+entry is one of `feed`, `policy`, `ingress`, `egress`, and `context`. To keep an extension from reading the inbound
 requests of an [HTTP-mode](#http-mode) ingress, their headers included, leave `ingress` out of its
 `grant`. To keep it from reading copies of the workload's outbound requests and their responses,
-leave `egress` out.
+leave `egress` out. To keep it from receiving the headers an ingress [withholds](#withhold), and
+from setting headers on outbound requests, leave `context` out.
 
 The program starts from `/` with an environment Box composes: the operator's `HOME`, the `PATH`
 `/usr/bin:/bin`, and each variable a pass list names. It inherits nothing else from
@@ -1750,9 +1793,9 @@ A table with `required = false` whose program is not installed is left out of th
 On Linux, the kernel ends the program when `strands-box run` dies. macOS has no such call, so there
 the program must exit when its stdin ends.
 
-A box that declares an extension stores its record at version 47, or at 48 when an
-[`[[agent.ingress]]`](#http-mode) entry reads HTTP. A build that knows no extension refuses that
-record.
+A box that declares an extension stores its record at version 47, at 48 when an
+[`[[agent.ingress]]`](#http-mode) entry reads HTTP, or at 49 when one [withholds](#withhold)
+headers. A build that knows no extension refuses that record.
 
 ## `[mcp.<name>]`
 

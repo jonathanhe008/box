@@ -1081,6 +1081,19 @@ impl EgressSecret {
     }
 }
 
+/// The headers the credentials of every `[egress.<name>]` route and remote MCP server place, in
+/// lowercase, which no context item may name.
+pub(crate) fn credential_placed_headers(
+    egress: &BTreeMap<String, EgressEntry>,
+    remote_mcp: &BTreeMap<String, EgressEntry>,
+) -> Vec<String> {
+    egress
+        .values()
+        .chain(remote_mcp.values())
+        .flat_map(EgressEntry::placed_headers)
+        .collect()
+}
+
 /// Where one credential lands on a request, so two credentials of one route can be told apart.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Place {
@@ -1128,6 +1141,20 @@ impl EgressEntry {
                     .iter()
                     .map(|(id, secret)| (format!("credential.{id}"), secret)),
             )
+    }
+
+    /// The headers this entry's credentials place on a request, in lowercase: a header placement's
+    /// name, and `authorization` for Basic auth and for a signature. A query placement places none.
+    pub(crate) fn placed_headers(&self) -> Vec<String> {
+        self.secrets()
+            .filter_map(|secret| match Self::placement(secret) {
+                Placement::Header { name, .. } => Some(name.to_ascii_lowercase()),
+                Placement::BasicAuth | Placement::SignedInBoundary => {
+                    Some(DEFAULT_HEADER.to_ascii_lowercase())
+                }
+                Placement::QueryParam { .. } => None,
+            })
+            .collect()
     }
 
     /// Each secret this entry names: its own, and the `auth` of each backend.
@@ -4867,6 +4894,59 @@ mod tests {
         );
     }
 
+    /// The headers an entry's credentials place, which no context item may name: a named header,
+    /// `authorization` for a default or a signed placement, a backend's auth, and none for a query
+    /// placement.
+    #[test]
+    fn an_entry_names_the_headers_its_credentials_place() {
+        let entries = load(
+            r#"
+            [egress.named]
+            destinations = ["api.one.test"]
+            secret.ref = "env://TOKEN"
+            secret.header = "X-Api-Key"
+
+            [egress.bearer]
+            destinations = ["api.two.test"]
+            secret.ref = "env://TOKEN"
+
+            [egress.query]
+            destinations = ["api.three.test"]
+            secret.ref = "env://TOKEN"
+            secret.placement = "query_param"
+            secret.param = "key"
+
+            [egress.signed]
+            destinations = ["bedrock-runtime.us-west-2.amazonaws.com"]
+            secret.ref = "aws://default"
+
+            [egress.routed]
+            destinations = ["api.four.test"]
+
+            [[egress.routed.backends]]
+            url = "https://gw.example.com"
+            auth.ref = "env://TOKEN"
+            auth.header = "X-Backend-Token"
+            "#,
+        )
+        .expect("the entries load");
+        let placed = |name: &str| entries[name].placed_headers();
+        assert_eq!(placed("named"), ["x-api-key"]);
+        assert_eq!(placed("bearer"), ["authorization"]);
+        assert!(placed("query").is_empty());
+        assert_eq!(placed("signed"), ["authorization"]);
+        assert_eq!(placed("routed"), ["x-backend-token"]);
+        let remote = load(
+            "[egress.mcp]\ndestinations = [\"mcp.five.test\"]\nsecret.ref = \"env://TOKEN\"\n\
+             secret.header = \"X-Mcp-Key\"\n",
+        )
+        .expect("loads");
+        let every = credential_placed_headers(&entries, &remote);
+        for header in ["x-api-key", "x-backend-token", "x-mcp-key"] {
+            assert!(every.iter().any(|held| held == header), "{every:?}");
+        }
+    }
+
     /// The preflight's credential set is every distinct `credsd://` credential, in order — and it
     /// ignores `env://` and `aws://` sources, which name no credsd credential.
     #[test]
@@ -5630,6 +5710,7 @@ mod tests {
             listen: "0.0.0.0:8080".to_string(),
             workload_port: 8081,
             protocol: crate::record::config::ingress::Protocol::Tcp,
+            withhold: Vec::new(),
         }];
         let check = |destination: &str, rest: &str| {
             let fixture: Fixture = toml::from_str(&format!(

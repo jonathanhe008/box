@@ -625,6 +625,8 @@ A request the gateway refuses while the box runs gets an HTTP 403 with the heade
 | The policy decision, naming the rule | `net:connect` or `http:request` refused the request. |
 | `blocked by egress control` | A request to a route's destinations lacks the placeholder, carries a different value, or can't be signed. That includes an API Gateway or EC2 host that a signed route matches only by a wildcard. A bare `aws://` chain that resolved at startup but later stops (a rotated-away credential, a `credential_process` that begins to fail) can't be signed and refuses here; one that is already broken at startup stops `box run` instead. |
 | `credential not permitted on a plaintext request` | A plain `http://` request went to a route's destination, including one the gateway [upgrades to HTTPS](#upgrade-plain-http-to-https). |
+| `blocked by egress context` | An extension's [context item](enterprise-extension.md#contextset) is required on the host and none can be set for the request: none is live, or several inbound requests are open and one has its own item. The decision record's reason begins `context_required:`. A reason that begins `context refused:` means the extension's edit named a header no context may touch. |
+| `context not permitted on a plaintext request` | A plain `http://` request to a host other than `host.box.internal` would carry a context header. |
 | `... the gateway's own listener ...` | The request named the gateway's own port. |
 | `request authority rejected` | The request inside a `CONNECT` named a different host. |
 | `response blocked by egress control` | The server sent a compressed response to a credentialed request. |

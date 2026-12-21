@@ -8,11 +8,13 @@
 //! | [`data`] | fd 3: the bounded frame queues that never wait, and their writer |
 //! | [`feed`] | the `feed` capability: decision and control frames |
 //! | [`ingress_tap`] | the `ingress` capability: each inbound HTTP request and its response head |
+//! | [`context`] | the `context` capability: headers the box sets on egress routes, and the inbound headers withheld from the agent |
 //! | [`egress_tap`] | the `egress` capability: each exchange the gateway relays to a tapped host |
 //! | [`tap`] | what the two taps share: frame rendering, headers, and host patterns |
 //! | [`programs`] | startup: the checked programs, their disclosure, and the left-out extensions |
 
 pub(crate) mod capability;
+pub(crate) mod context;
 pub(crate) mod data;
 pub(crate) mod egress_tap;
 pub(crate) mod feed;
@@ -57,6 +59,7 @@ pub(crate) struct ExtensionHub {
     policy: Arc<policy_sources::PolicyDoor>,
     ingress: Arc<ingress_tap::IngressTap>,
     egress: Arc<egress_tap::EgressTap>,
+    context: Arc<context::ContextDoor>,
     controls: ControlSink,
     sessions: Mutex<Vec<Arc<Session>>>,
     /// The task that watches each started extension, which a stop awaits.
@@ -73,13 +76,18 @@ impl ExtensionHub {
         let policy = Arc::new(policy_sources::PolicyDoor::default());
         let ingress = Arc::new(ingress_tap::IngressTap::new());
         let egress = Arc::new(egress_tap::EgressTap::new());
+        let context = Arc::new(context::ContextDoor::new(
+            context::KeyedDigest::new(),
+            Arc::clone(&controls),
+        ));
         let capabilities: Vec<Arc<dyn Capability>> = vec![
             Arc::clone(&feed) as Arc<dyn Capability>,
             Arc::clone(&policy) as Arc<dyn Capability>,
             Arc::clone(&ingress) as Arc<dyn Capability>,
             Arc::clone(&egress) as Arc<dyn Capability>,
+            Arc::clone(&context) as Arc<dyn Capability>,
         ];
-        Arc::new(Self {
+        let hub = Arc::new(Self {
             registry: Arc::new(Registry {
                 box_info: json!({
                     "id": id,
@@ -93,11 +101,20 @@ impl ExtensionHub {
             policy,
             ingress,
             egress,
+            context,
             controls,
             sessions: Mutex::new(Vec::new()),
             watchers: Mutex::new(Vec::new()),
             stopping: AtomicBool::new(false),
-        })
+        });
+        // The context hands withheld headers to the extension when it is granted `context`.
+        let reach = Arc::downgrade(&hub);
+        hub.context.hand_off_to(Box::new(move |params| {
+            reach.upgrade().map_or(0, |hub| {
+                hub.broadcast_to(context::CONTEXT, context::NEEDED, params)
+            })
+        }));
+        hub
     }
 
     /// The hub of a run with extensions, writing its control records to `collector`, which gives
@@ -157,6 +174,37 @@ impl ExtensionHub {
         Arc::clone(&self.egress) as Arc<dyn egress_gateway::ExchangeTap>
     }
 
+    /// The context headers the egress gateway sets on each request, choosing an invocation's value
+    /// from the run's `invocations`.
+    pub(crate) fn context(
+        &self,
+        invocations: Arc<ingress::Invocations>,
+    ) -> Arc<dyn egress_gateway::ContextCapability> {
+        self.context.read_invocations(invocations);
+        Arc::clone(&self.context) as Arc<dyn egress_gateway::ContextCapability>
+    }
+
+    /// Where an HTTP ingress hands the headers it withholds from the agent.
+    pub(crate) fn withheld(&self) -> Arc<dyn ingress::Withheld> {
+        Arc::clone(&self.context) as Arc<dyn ingress::Withheld>
+    }
+
+    /// Refuse every context item that names one of `headers`, the headers a configured credential
+    /// places, from before the extension starts.
+    pub(crate) fn reserve_context_headers(&self, headers: impl IntoIterator<Item = String>) {
+        self.context.reserve(headers);
+    }
+
+    /// Queue the notification `method` to each running extension granted `capability`, without
+    /// waiting; answer how many took it.
+    pub(crate) fn broadcast_to(&self, capability: &str, method: &str, params: &Value) -> usize {
+        self.running()
+            .iter()
+            .filter(|session| session.peer().is_granted(capability))
+            .filter(|session| session.peer().notify(method, params.clone()))
+            .count()
+    }
+
     /// Queue the notification `method` to each running extension without waiting; answer how
     /// many took it.
     pub(crate) fn broadcast(&self, method: &str, params: &Value) -> usize {
@@ -176,6 +224,17 @@ impl ExtensionHub {
     /// Start the box's extension and wait for `initialized` until `deadline`, refusing the run when
     /// a required one does not start.
     pub(crate) async fn start(
+        self: &Arc<Self>,
+        launch: Launch,
+        deadline: Duration,
+    ) -> Result<(), BoxError> {
+        let started = self.start_one(launch, deadline).await;
+        // The workload starts next, so every header the box owns is declared by now.
+        self.context.seal();
+        started
+    }
+
+    async fn start_one(
         self: &Arc<Self>,
         launch: Launch,
         deadline: Duration,

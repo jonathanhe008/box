@@ -12,6 +12,7 @@ pub use destination::{Destination, DestinationPattern};
 pub use inject::InjectMode;
 pub use reference::Locator;
 pub use route::{PhantomCheck, RouteSpec};
+pub use secret::Secret;
 pub use secret_source::{
     HOST_PROGRAM_PATH, LaunchVariable, PassListRefusal, PassLists, SecretSourceCommand,
 };
@@ -21,7 +22,6 @@ pub use secret_source::{
 // `Phantom::token`, and `AwsSessionCredentials` only ever travels from the AWS source to the signer.
 pub(crate) use inject::{DEFAULT_PHANTOM_PREFIX, PhantomToken, check_phantom_prefix};
 pub(crate) use material::AwsSessionCredentials;
-pub(crate) use secret::Secret;
 // The `{ref}` text and how a declared program's stdout is read, for the command source alone.
 pub(crate) use secret_source::{SECRET_REFERENCE_TOKEN, SecretSourceOutput};
 // The route's private kind enum, for the store's dispatch. Re-exported crate-internally rather than

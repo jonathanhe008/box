@@ -25,6 +25,15 @@ pub(crate) enum Event {
         invocation: String,
         fallback: Option<String>,
     },
+    /// The values withheld from a request head.
+    Withheld {
+        invocation: String,
+        headers: Vec<(String, String)>,
+    },
+    /// The receiver was told an invocation ended.
+    Forgotten {
+        invocation: String,
+    },
 }
 
 /// A tap that keeps each call, and wakes whoever waits for one.
@@ -67,6 +76,21 @@ impl Tap for Recorder {
     }
 }
 
+impl crate::Withheld for Recorder {
+    fn withheld(&self, invocation: &str, headers: &[(String, String)]) {
+        self.keep(Event::Withheld {
+            invocation: invocation.to_string(),
+            headers: headers.to_vec(),
+        });
+    }
+
+    fn closed(&self, invocation: &str) {
+        self.keep(Event::Forgotten {
+            invocation: invocation.to_string(),
+        });
+    }
+}
+
 impl Recorder {
     fn keep(&self, event: Event) {
         self.events.lock().unwrap().push(event);
@@ -88,6 +112,20 @@ impl Recorder {
             .unwrap();
         drop(events);
         self.closes()
+    }
+
+    /// Each set of values withheld, with its invocation, in order.
+    pub(crate) fn withheld(&self) -> Vec<(String, Vec<(String, String)>)> {
+        self.events()
+            .into_iter()
+            .filter_map(|event| match event {
+                Event::Withheld {
+                    invocation,
+                    headers,
+                } => Some((invocation, headers)),
+                _ => None,
+            })
+            .collect()
     }
 
     pub(crate) fn events(&self) -> Vec<Event> {
@@ -159,6 +197,7 @@ fn watched() -> (Watcher, Arc<Recorder>, Arc<Invocations>) {
         8080,
         Arc::clone(&invocations),
         Some(Arc::clone(&recorder) as Arc<dyn Tap>),
+        None,
     );
     (watcher, recorder, invocations)
 }
@@ -356,7 +395,7 @@ fn an_accepted_switch_closes_its_request_and_hides_every_invocation_until_the_cl
             "{reason}: no later request is named"
         );
 
-        let mut other = Watcher::new(8080, Arc::clone(&invocations), None);
+        let mut other = Watcher::new(8080, Arc::clone(&invocations), None, None);
         other.requested(b"GET /other HTTP/1.1\r\n\r\n");
         assert_eq!(
             invocations.only(),
@@ -439,7 +478,7 @@ fn a_refused_upgrade_hides_every_invocation_until_its_connection_closes() {
     );
     assert_eq!(invocations.only(), None);
 
-    let mut other = Watcher::new(8080, Arc::clone(&invocations), None);
+    let mut other = Watcher::new(8080, Arc::clone(&invocations), None, None);
     other.requested(b"GET /other HTTP/1.1\r\n\r\n");
     assert_eq!(
         invocations.only(),
@@ -683,4 +722,282 @@ fn chunk_sizes_are_hexadecimal_and_bounded() {
         chunked.feed(b"1\r\naXX", &mut |_| {}).is_err(),
         "data ends with CRLF"
     );
+}
+
+// ─── Withholding ────────────────────────────────────────────────────────────────
+
+/// The header the withholding tests remove.
+const WITHHELD: &str = "txn-token";
+
+/// A watcher that withholds [`WITHHELD`], whose tap and receiver are one recorder.
+fn withholding() -> (Watcher, Arc<Recorder>) {
+    let recorder = Arc::new(Recorder::default());
+    let withhold = Withhold {
+        names: vec![WITHHELD.to_string()],
+        to: Arc::clone(&recorder) as Arc<dyn crate::Withheld>,
+    };
+    let watcher = Watcher::new(
+        8080,
+        Arc::new(Invocations::new()),
+        Some(Arc::clone(&recorder) as Arc<dyn Tap>),
+        Some(Arc::new(withhold)),
+    );
+    (watcher, recorder)
+}
+
+/// Feed `bytes` to `watcher` in pieces of `step` bytes, and answer what the relay writes, or
+/// `None` once the watcher ends the connection.
+fn forwarded(watcher: &mut Watcher, bytes: &[u8], step: usize) -> Option<Vec<u8>> {
+    let mut written = Vec::new();
+    for piece in bytes.chunks(step) {
+        let mut out = Vec::new();
+        match watcher.forward(piece, &mut out) {
+            Forward::Same => written.extend_from_slice(piece),
+            Forward::Rewritten => written.extend_from_slice(&out),
+            Forward::Close => return None,
+        }
+    }
+    Some(written)
+}
+
+/// **The agent never reads a withheld header**: whatever the read boundaries, the relay writes the
+/// head without the header's line, in any case, and every other byte as it came, the empty line
+/// before a request line, the body, and a second keep-alive request included. The value goes to
+/// the receiver before the tap hears of the request, the tap never sees the header, and the
+/// receiver hears when each invocation ends.
+#[test]
+fn a_withheld_header_never_reaches_the_agent_and_its_value_goes_to_the_receiver_first() {
+    let first = b"\r\nPOST /invocations HTTP/1.1\r\nHost: agent\r\nTxn-Token: secret-one\r\n\
+        Accept: */*\r\nContent-Length: 5\r\n\r\nhello";
+    let second = b"GET /next HTTP/1.1\r\nTxn-Token-Extra: kept\r\nTXN-TOKEN: secret-three\r\n\r\n";
+    let second_written = b"GET /next HTTP/1.1\r\nTxn-Token-Extra: kept\r\n\r\n";
+    let expected = b"\r\nPOST /invocations HTTP/1.1\r\nHost: agent\r\nAccept: */*\r\n\
+        Content-Length: 5\r\n\r\nhello";
+    for step in [1, 2, 7, 64, first.len()] {
+        let (mut watcher, recorder) = withholding();
+        let written = forwarded(&mut watcher, first, step).expect("the connection stays open");
+        assert_eq!(
+            String::from_utf8_lossy(&written),
+            String::from_utf8_lossy(expected),
+            "read {step} bytes at a time"
+        );
+        // The second follows the first's response, as a keep-alive caller sends it.
+        watcher.responded(b"HTTP/1.1 204 No Content\r\n\r\n");
+        assert_eq!(
+            forwarded(&mut watcher, second, step).as_deref(),
+            Some(&second_written[..])
+        );
+        let ids = recorder.invocations();
+        assert_eq!(ids.len(), 2, "both requests are read");
+        assert_eq!(
+            recorder.withheld(),
+            [
+                (
+                    ids[0].clone(),
+                    vec![(WITHHELD.to_string(), "secret-one".to_string())]
+                ),
+                (
+                    ids[1].clone(),
+                    vec![(WITHHELD.to_string(), "secret-three".to_string())]
+                ),
+            ],
+            "one handover per request, under its own invocation"
+        );
+        let events = recorder.events();
+        let handed = events
+            .iter()
+            .position(|event| matches!(event, Event::Withheld { .. }))
+            .expect("handed over");
+        let tapped = events
+            .iter()
+            .position(|event| matches!(event, Event::Request { .. }))
+            .expect("tapped");
+        assert!(
+            handed < tapped,
+            "the value is handed over first: {events:?}"
+        );
+        assert!(
+            !format!("{events:?}")
+                .replace("secret-one", "")
+                .replace("secret-three", "")
+                .contains("secret-"),
+            "the tap never sees a value: {events:?}"
+        );
+        assert_eq!(recorder.body(&ids[0]), b"hello");
+        watcher.responded(b"HTTP/1.1 204 No Content\r\n\r\n");
+        let forgotten: Vec<String> = recorder
+            .events()
+            .into_iter()
+            .filter_map(|event| match event {
+                Event::Forgotten { invocation } => Some(invocation),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(forgotten, ids, "the receiver hears each invocation end");
+    }
+}
+
+/// **A withheld header sent twice closes the connection**, since a token header has one value and
+/// no joined value would be the caller's.
+#[test]
+fn a_repeated_withheld_header_closes_the_connection() {
+    let (mut watcher, recorder) = withholding();
+    let request = b"GET / HTTP/1.1\r\nTxn-Token: one\r\ntxn-token: two\r\n\r\n";
+    assert_eq!(forwarded(&mut watcher, request, request.len()), None);
+    assert!(recorder.withheld().is_empty(), "nothing is handed over");
+}
+
+/// **A withholding connection the watcher can no longer read is closed, and nothing of its head
+/// is written**: a head that is not HTTP/1.1, a body framed two ways, a pipelined request, and a
+/// head over the limit.
+#[test]
+fn a_withholding_connection_that_cannot_be_read_is_closed_before_the_head_is_written() {
+    for request in [
+        &b"GET / HTTP/1.1\r\ntxn-token: secret\r\nBad Header\r\n\r\n"[..],
+        b"POST / HTTP/1.1\r\ntxn-token: secret\r\nContent-Length: 1\r\n\
+          Transfer-Encoding: chunked\r\n\r\n",
+        b"GET /a HTTP/1.1\r\n\r\nGET /b HTTP/1.1\r\ntxn-token: secret\r\n\r\n",
+        // Spellings a lenient reader would take as the header, which the rewrite would miss.
+        b"GET / HTTP/1.1\r\nTxn-Token : secret\r\n\r\n",
+        b"GET / HTTP/1.1\r\nX-Other: a\r\n Txn-Token: secret\r\n\r\n",
+        b"GET / HTTP/1.1\r\nTxn-Token: secret\nHost: a\r\n\r\n",
+    ] {
+        let (mut watcher, _recorder) = withholding();
+        assert_eq!(
+            forwarded(&mut watcher, request, request.len()),
+            None,
+            "{}",
+            String::from_utf8_lossy(request)
+        );
+    }
+    let (mut watcher, _recorder) = withholding();
+    let mut long = b"GET / HTTP/1.1\r\ntxn-token: secret\r\nX-Long: ".to_vec();
+    long.extend(vec![b'a'; MAXIMUM_HEAD_BYTES + 1]);
+    let mut closed = false;
+    for piece in long.chunks(4096) {
+        let mut out = Vec::new();
+        match watcher.forward(piece, &mut out) {
+            Forward::Rewritten => assert!(out.is_empty(), "a partial head is held back"),
+            Forward::Close => {
+                closed = true;
+                break;
+            }
+            Forward::Same => panic!("a withholding watcher rewrites"),
+        }
+    }
+    assert!(closed, "a head over the limit closes the connection");
+}
+
+/// **An upgrade is relayed as bytes only once the agent accepts it**: its head loses the withheld
+/// header; a byte before the answer, a next request after a refused upgrade, and one after a
+/// response the watcher cannot read each close the connection; after a `101`, the other
+/// protocol's bytes pass as they come.
+#[test]
+fn a_withholding_connection_relays_bytes_only_after_an_accepted_upgrade() {
+    let upgrade = b"GET /ws HTTP/1.1\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\
+        txn-token: secret\r\n\r\n";
+    let rewritten = b"GET /ws HTTP/1.1\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n";
+    let next = b"GET / HTTP/1.1\r\ntxn-token: later\r\n\r\n";
+
+    let (mut watcher, _recorder) = withholding();
+    assert_eq!(
+        forwarded(&mut watcher, upgrade, 5).as_deref(),
+        Some(&rewritten[..])
+    );
+    assert_eq!(
+        forwarded(&mut watcher, b"\x81\x00", 2),
+        None,
+        "a byte before the answer"
+    );
+
+    let (mut watcher, recorder) = withholding();
+    forwarded(&mut watcher, upgrade, upgrade.len()).expect("open");
+    watcher.responded(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\r\n");
+    let frames = [&b"\x81\x85\x00\x00\x00\x00"[..], next].concat();
+    assert_eq!(
+        forwarded(&mut watcher, &frames, 9),
+        Some(frames.clone()),
+        "the other protocol's bytes pass"
+    );
+    assert_eq!(recorder.withheld().len(), 1);
+
+    for answer in [
+        &b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"[..],
+        b"not http\r\n\r\n",
+    ] {
+        let (mut watcher, _recorder) = withholding();
+        forwarded(&mut watcher, upgrade, upgrade.len()).expect("open");
+        watcher.responded(answer);
+        assert_eq!(
+            forwarded(&mut watcher, next, 4),
+            None,
+            "a request after {:?} would go unread",
+            String::from_utf8_lossy(answer)
+        );
+    }
+}
+
+/// **No other place in a request carries a withheld header past the watcher**: a chunked trailer
+/// closes the connection before any byte of it is written, at every read boundary, and so do a
+/// `CONNECT` and an upgrade to a protocol other than WebSocket, such as `h2c`, whose later requests
+/// the watcher could not read.
+#[test]
+fn a_trailer_a_tunnel_or_a_non_websocket_upgrade_closes_a_withholding_connection() {
+    let head = b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n";
+    let trailer = b"0\r\nTxn-Token: secret-in-a-trailer\r\n\r\n";
+    for step in 1..=trailer.len() {
+        let (mut watcher, _recorder) = withholding();
+        let mut written = forwarded(&mut watcher, head, head.len()).expect("open");
+        let mut closed = false;
+        for piece in trailer.chunks(step) {
+            let mut out = Vec::new();
+            match watcher.forward(piece, &mut out) {
+                Forward::Rewritten => written.extend_from_slice(&out),
+                Forward::Close => {
+                    closed = true;
+                    break;
+                }
+                Forward::Same => panic!("a withholding watcher rewrites"),
+            }
+        }
+        assert!(closed, "read {step} bytes at a time");
+        assert!(
+            !String::from_utf8_lossy(&written).contains("Txn"),
+            "read {step} bytes at a time: {}",
+            String::from_utf8_lossy(&written)
+        );
+    }
+    let (mut watcher, _recorder) = withholding();
+    let ended = [&head[..], b"0\r\n\r\n"].concat();
+    assert_eq!(
+        forwarded(&mut watcher, &ended, 1),
+        Some(ended.clone()),
+        "a body with no trailer passes"
+    );
+
+    for request in [
+        &b"CONNECT orders.acme.example:443 HTTP/1.1\r\nHost: orders.acme.example:443\r\n\r\n"[..],
+        b"GET / HTTP/1.1\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\n\
+          HTTP2-Settings: AAMAAABkAAQCAAAAAAIAAAAA\r\n\r\n",
+    ] {
+        let (mut watcher, recorder) = withholding();
+        assert_eq!(forwarded(&mut watcher, request, 5), None);
+        assert!(
+            recorder.invocations().is_empty(),
+            "no invocation is left open"
+        );
+    }
+}
+
+/// A head without a withheld header passes byte for byte, and hands nothing over.
+#[test]
+fn a_head_without_a_withheld_header_passes_as_it_came() {
+    let (mut watcher, recorder) = withholding();
+    let request = b"GET / HTTP/1.1\r\nHost: a\r\nX-Txn-Token: kept\r\n\r\n";
+    assert_eq!(
+        forwarded(&mut watcher, request, 3).as_deref(),
+        Some(&request[..])
+    );
+    assert!(recorder.withheld().is_empty());
+    assert_eq!(recorder.invocations().len(), 1);
 }

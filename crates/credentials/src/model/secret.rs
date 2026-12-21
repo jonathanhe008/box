@@ -7,11 +7,13 @@ use crate::{CredentialError, Result, redact_credential_ref};
 
 /// One resolved opaque secret, wiped on drop and redacted in `Debug`.
 #[derive(Clone)]
-pub(crate) struct Secret(Zeroizing<String>);
+pub struct Secret(Zeroizing<String>);
 
 impl Secret {
-    /// Wrap `raw`, or refuse it as unusable.
-    pub(crate) fn new(raw: Zeroizing<String>, reference: &str) -> Result<Self> {
+    /// Wrap `raw`, or refuse it as unusable: empty, only whitespace, or holding a control
+    /// character. `reference` names where it came from, redacted in the refusal.
+    pub fn new(raw: impl Into<Zeroizing<String>>, reference: &str) -> Result<Self> {
+        let raw = raw.into();
         // The reason is named, but never the value: the message goes to an operator's terminal and
         // a diagnostic record, and a partial secret in either is the leak this crate exists to
         // prevent.
@@ -34,8 +36,8 @@ impl Secret {
         }
     }
 
-    /// The plaintext, for the vault's own attach and redact legs.
-    pub(crate) fn as_str(&self) -> &str {
+    /// The plaintext, for the leg that attaches it.
+    pub fn as_str(&self) -> &str {
         &self.0
     }
 

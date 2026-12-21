@@ -125,7 +125,7 @@ Both tables hold the same four fields, and a `[tool.<label>]` also holds `gramma
 | `env` | Variables the box adds to this process's composed environment |
 | `filesystem` | The direct reach of this process's own filesystem calls |
 | `grammar` | `[tool.<label>]` only, and experimental: the tool grammar for the program the tool runs. It loads only when `[experimental-features] tool-grammars = true` |
-| `ingress` | `[agent]` only, as `[[agent.ingress]]`: up to five listeners, each an address the box listens on for callers, the agent's port it relays them to, and a `protocol` of `tcp` (bytes alone, the default) or `http` (each request also gets an invocation id); needs `ingress = true` in `[experimental-features]` |
+| `ingress` | `[agent]` only, as `[[agent.ingress]]`: up to five listeners, each an address the box listens on for callers, the agent's port it relays them to, and a `protocol` of `tcp` (bytes alone, the default) or `http` (each request also gets an invocation id), and, in `http` mode, a `withhold` list of request headers the agent never reads; needs `ingress = true` in `[experimental-features]` |
 
 `tool_grammars.rs` pins the `tool-grammars` switch, the startup refusals, and the grammar action
 that decides a spawn of a bound program.
