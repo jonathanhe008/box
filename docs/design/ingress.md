@@ -13,7 +13,8 @@ can also reach the agent's port without the relay.
 |---|---|
 | Accepts | A TCP connection on each `listen` address. |
 | Relays | The caller's bytes to the agent's `workload_port`, and the agent's bytes back, until both sides close. |
-| Does not | Authenticate or authorize a caller, end TLS, read or change the bytes, log a caller's identity, or pass on a caller's address. |
+| Reads | With `protocol = "http"` only: each HTTP/1.1 request and response head as it passes, to name each request with an invocation id. See [HTTP mode](#http-mode). |
+| Does not | Authenticate or authorize a caller, end TLS, change the bytes, log a caller's identity, or pass on a caller's address. |
 | Changes | Nothing about what the agent can reach. The agent stays in its sandbox, and policy still decides everything it does. |
 
 ## What the host must provide
@@ -73,6 +74,88 @@ macOS has no network namespaces, so the agent shares the Mac's network. Box adds
 that lets the agent listen on each `workload_port` and on no other port. The relay connects to
 `127.0.0.1:workload_port` on the Mac's loopback. Seatbelt limits which port the agent listens on,
 not who connects to it, so the relay is the supported way in but not the only one.
+
+<a id="http-mode"></a>
+
+## HTTP mode
+
+An entry with `protocol = "http"` relays the same bytes in the same order, and also reads them. The
+relay copies each direction in its own loop: it reads a chunk, hands it to an HTTP/1.1 reader, and
+then writes it. The reader never holds a byte back and never waits, so the relay's pace is the pace
+of the two sockets. `TCP_NODELAY` stays on both sockets.
+
+The reader follows each direction in order. On the caller's side it reads a request head, then the
+body by `Content-Length` or chunked coding, then the next head, so keep-alive requests are each
+read. On the agent's side it matches the final response to the open request, skips interim `1xx`
+responses, and reads the body by length, by chunked coding, or until the agent closes, to find
+where the response ends. A `HEAD` request, a `204`, and a `304` have no body. We read a connection
+one request at a time: agent runtimes send one request per connection at a time, and matching
+pipelined responses would add state for no caller we serve.
+
+The reader is strict, because a request it frames differently from the agent's server would name
+the wrong request. It reads heads and chunk sizes with `httparse` and its strict defaults: a method
+and a header name must be tokens, a value must hold no control character but a tab, a folded line
+is refused, and the version must be `HTTP/1.1` or `HTTP/1.0`. The reader adds what `httparse`
+allows: every line must end with CRLF, a request target must be visible ASCII, a status must be at
+least 100, a response head may not start with an empty line, and a chunk-size line must start with
+a hex digit. Anything else stops the reading, and the bytes still pass.
+
+### Invocation ids
+
+When the reader has a request head, before the relay writes the head's last byte to the agent, it
+mints an id and opens it in the run's one registry of open invocations. The id is `inv-`, twelve
+hex digits of milliseconds since the epoch, and sixteen of a keyed hash of a counter, with a key the
+standard library draws from the operating system. The id closes when both the request and its
+response are read in full, or when the connection closes.
+
+As each decision is recorded, Box reads the registry. When exactly one invocation is open, the
+record carries `strands.box.invocation.id`. When several are open, the record names none: the
+stamp states what was open, not what caused the decision, and with several open it could only
+guess. A decision that no request caused, such as one a background task makes while one request is
+open, is still stamped with that request.
+
+The stamp is a hint, and the agent controls its timing. An agent can answer request A at once,
+wait for request B, and only then do A's work, which is stamped with B. An agent can also keep
+stamping off by holding an unread connection open (below). The stamp never decides anything and
+names no caller as the cause of a call. The agent's own telemetry cannot name an invocation,
+because the receiver strips every `strands.box.` attribute from an agent payload. Only the relay
+opens an invocation in a run.
+
+### Where the reading stops
+
+The reader stops, and the rest of the connection is relayed as bytes alone, when:
+
+| Event | Why |
+|---|---|
+| A `101` answers a request with `Upgrade`, or a `2xx` answers `CONNECT` | The bytes that follow belong to another protocol, which may carry requests of its own, such as HTTP/2 after `h2c` or HTTP inside a tunnel. |
+| An upgrade or `CONNECT` request is answered without one | The reader does not follow a refused upgrade. |
+| A request arrives before the open one was answered | The reader reads one request at a time. |
+| A final response answers an `Expect: 100-continue` request before any of its body arrived | The caller may send its next request in place of the body (RFC 9110), and no byte says which it did. |
+| A head is not HTTP/1.1 as the reader reads it, is over 64 KiB, or holds more than 128 headers | The bytes cannot be read as this reader reads them. |
+| A body is framed by both `Transfer-Encoding` and `Content-Length`, by two different lengths, or by a request coding other than chunked last | The agent's server and the reader could read the body differently, so the reader does not guess. |
+| A response arrives with no request waiting | The two directions no longer match. |
+
+Such a connection is unread: it can still carry requests the reader does not see. After an
+accepted switch the request that asked for it closes at the switch, and its `ingress.close` frame
+names the reason; otherwise the request open at that point closes with the connection. While any
+unread connection lives, the registry names no invocation for any connection, and no decision in
+the box carries one. Each unread connection writes an `ingress_unread` control record when it
+becomes unread and an `ingress_unread_closed` record when it closes, so a decision without an id
+can be told apart from one made while stamping was off. The first such connection, and then each
+power of two, also prints `B0705`.
+
+### The tap
+
+An extension granted `ingress` that sends `ingress/tap` receives a copy of what the reader read:
+each request head, each request body chunk without its coding, each final response head, and each
+close. The response body is not copied; an extension that needs a model's answer reads it from the
+`egress` tap. Each copy is a frame offered to a queue of at most 64 MiB that never waits on the
+extension; the relay's task renders the frame, body bytes in base64, before it writes them on. A full
+queue drops the frame, and the tap counts the dropped body bytes for their invocation and reports
+them as `ingress.lost` once its queue has room, even after that invocation closed. The copy holds
+every header the caller sent, `authorization` included, because Box authenticates no caller and an
+extension may need the caller's token to validate it. See
+[enterprise extension](../user/enterprise-extension.md#ingresstap) for the frames.
 
 ## Who can reach the agent
 

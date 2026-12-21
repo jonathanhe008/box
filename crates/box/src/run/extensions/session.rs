@@ -126,6 +126,11 @@ impl Peer {
         self.data.queue(frames)
     }
 
+    /// A new queue on the extension's fd 3 bounded by `frames` and `bytes`.
+    pub(crate) fn queue_bounded(&self, frames: usize, bytes: usize) -> FrameQueue {
+        self.data.queue_bounded(frames, bytes)
+    }
+
     /// Write what fd 3 holds for up to `grace`, then end it, blocking for at most twice `grace`.
     pub(crate) fn close_data(&self, grace: Duration) {
         self.data.close(grace);

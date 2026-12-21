@@ -2,7 +2,9 @@
 """acme-audit: a Strands Box extension that writes one audit line per decision.
 
 It speaks the extension protocol directly (docs/user/enterprise-extension.md), with nothing but the
-Python standard library: JSON-RPC 2.0 on stdin and stdout, and record frames on fd 3.
+Python standard library: JSON-RPC 2.0 on stdin and stdout, and record frames on fd 3. When the
+operator also grants `ingress`, it taps each inbound request of an HTTP-mode ingress and writes
+the invocation id Box gave it, which the decisions made in that request carry too.
 
 Box starts it from an [enterprise-extension.acme] table. It reads one setting, ACME_AUDIT_LOG, which the
 table's `pass-env` names; without it, the lines go to stderr, which Box repeats as B0902 lines.
@@ -52,14 +54,25 @@ def attributes(record):
 
 
 def audit_line(frame):
-    """The audit line for one frame: a decision's verdict, action, resource, and rule."""
+    """The audit line for one frame: a decision's verdict, action, resource, and rule, or the
+    invocation id Box gave an inbound request; None for a frame it does not audit."""
+    if "type" in frame:
+        if frame["type"] != "ingress.request":
+            return None
+        return (
+            f"acme-audit ingress invocation={frame['invocation']} "
+            f"method={frame['method']} path={frame['path']}"
+        )
     fields = attributes(frame["record"])
     if frame["record"].get("eventName") != "strands.box.policy.decision":
         return f"acme-audit control {fields.get('strands.box.control.operation')}"
     enforced = fields.get("strands.box.policy.enforced", True)
+    # The inbound request the decision was made in, when exactly one was open.
+    invocation = fields.get("strands.box.invocation.id")
     return (
         f"acme-audit seq={frame['seq']} lost={frame['lost']} "
-        f"verdict={fields.get('strands.box.policy.verdict')} enforced={str(enforced).lower()} "
+        + (f"invocation={invocation} " if invocation else "")
+        + f"verdict={fields.get('strands.box.policy.verdict')} enforced={str(enforced).lower()} "
         f"action={fields.get('strands.box.policy.action')} "
         f"resource={fields.get('strands.box.policy.resource')} "
         f"rule={fields.get('strands.box.policy.rule')}"
@@ -70,7 +83,9 @@ def copy_frames(log):
     """Write one audit line per fd 3 frame until Box ends fd 3."""
     with os.fdopen(3, "r", encoding="utf-8") as frames:
         for line in frames:
-            print(audit_line(json.loads(line)), file=log, flush=True)
+            audited = audit_line(json.loads(line))
+            if audited is not None:
+                print(audited, file=log, flush=True)
 
 
 def main():
@@ -79,11 +94,14 @@ def main():
     answer = request(
         1,
         "initialize",
-        {"protocolVersion": PROTOCOL_VERSION, "name": "acme", "capabilities": ["feed"]},
+        {"protocolVersion": PROTOCOL_VERSION, "name": "acme", "capabilities": ["feed", "ingress"]},
     )
     if "feed" not in answer["granted"]:
         sys.exit(f"acme-audit: the operator did not grant feed: {answer['refused']}")
     request(2, "feed/subscribe", {"id": "audit", "kinds": ["decision", "control"]})
+    # The ingress tap is optional: without the grant, the audit has no request lines.
+    if "ingress" in answer["granted"]:
+        request(3, "ingress/tap", {})
     copier = threading.Thread(target=copy_frames, args=(log,))
     copier.start()
     send({"method": "initialized"})

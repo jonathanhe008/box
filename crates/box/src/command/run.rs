@@ -688,6 +688,7 @@ async fn hosted(
         commands,
         collector,
         policy_decisions,
+        extensions.as_deref(),
         secrets,
         &locked.sources,
         locked.owned,

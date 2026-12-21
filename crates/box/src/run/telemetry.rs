@@ -1109,6 +1109,8 @@ fn mcp_resource(frame: &McpFrame<'_>) -> String {
 pub(crate) struct DecisionRecorder {
     collector: Option<Arc<Collector>>,
     decisions: Option<Arc<super::decisions::PolicyDecisionSender>>,
+    /// The inbound requests open now; a decision made while exactly one is open names it.
+    invocations: Option<Arc<ingress::Invocations>>,
     correlation: Option<telemetry::Correlation>,
     /// Whether this run has recorded a denial that was not enforced, shared by every copy.
     flipped: Arc<std::sync::atomic::AtomicBool>,
@@ -1117,14 +1119,17 @@ pub(crate) struct DecisionRecorder {
 }
 
 impl DecisionRecorder {
-    /// Bind effective decision recording to this box's collector and the caller's decision channel.
+    /// Bind effective decision recording to this box's collector, the caller's decision channel,
+    /// and the run's open invocations.
     pub(crate) fn over(
         collector: Arc<Collector>,
         decisions: Option<super::decisions::PolicyDecisionSender>,
+        invocations: Arc<ingress::Invocations>,
     ) -> Arc<Self> {
         Arc::new(Self {
             collector: Some(collector),
             decisions: decisions.map(Arc::new),
+            invocations: Some(invocations),
             correlation: None,
             flipped: Arc::default(),
             #[cfg(test)]
@@ -1136,6 +1141,7 @@ impl DecisionRecorder {
         Arc::new(Self {
             collector: self.collector.clone(),
             decisions: self.decisions.clone(),
+            invocations: self.invocations.clone(),
             correlation: Some(correlation),
             flipped: Arc::clone(&self.flipped),
             #[cfg(test)]
@@ -1163,6 +1169,10 @@ impl DecisionRecorder {
         // After the first denial Box let through, the run can drift from what enforcing would do.
         if !enforced && !self.flipped.swap(true, std::sync::atomic::Ordering::SeqCst) {
             record = record.first_flip();
+        }
+        // Only the ingress relay opens an invocation; nothing the agent sends names one.
+        if let Some(invocation) = self.invocations.as_ref().and_then(|open| open.only()) {
+            record = record.in_invocation(&invocation);
         }
         if let Some(decisions) = &self.decisions {
             decisions.send(&record);
@@ -1224,6 +1234,7 @@ impl DecisionRecorder {
         Arc::new(Self {
             collector: None,
             decisions: None,
+            invocations: None,
             correlation: None,
             flipped: Arc::default(),
             recorded: Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -1487,6 +1498,7 @@ mod tests {
         let recorder = DecisionRecorder {
             collector: None,
             decisions: Some(Arc::new(sender)),
+            invocations: None,
             flipped: Arc::default(),
             correlation: None,
             recorded: Arc::new(Mutex::new(Vec::new())),
@@ -1613,6 +1625,52 @@ mod tests {
             .0
     }
 
+    /// **A decision names the one open invocation, and names none while two are open**: the stamp
+    /// comes only from the ingress registry, read as the decision is recorded.
+    #[tokio::test]
+    async fn a_decision_names_the_invocation_only_while_exactly_one_is_open() {
+        let collector = Arc::new(
+            telemetry::open(telemetry::TelemetryConfig::for_box("demo")).expect("the collector"),
+        );
+        let stamps = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&stamps);
+        assert!(collector.observe_records(Arc::new(
+            move |record: &telemetry::ObservedRecord<'_>| {
+                if let Some(decision) = record.decision() {
+                    let stamp = decision.invocation().map(str::to_string);
+                    seen.lock().expect("the stamps").push(stamp);
+                }
+            }
+        )));
+        let invocations = Arc::new(ingress::Invocations::new());
+        let recorder =
+            DecisionRecorder::over(Arc::clone(&collector), None, Arc::clone(&invocations));
+        let deny = || {
+            EffectiveDecision::enforcement_deny(
+                r#"Box::Action::"net:connect""#,
+                "example.com:443",
+                "egress",
+                "refused",
+            )
+        };
+        recorder.record(deny());
+        let first = invocations.open_for_tests();
+        recorder
+            .for_request(telemetry::Correlation::current())
+            .record(deny());
+        let second = invocations.open_for_tests();
+        recorder.record(deny());
+        invocations.close_for_tests(&first);
+        recorder.record(deny());
+        invocations.close_for_tests(&second);
+        recorder.record(deny());
+        collector.drained().await;
+        assert_eq!(
+            *stamps.lock().expect("the stamps"),
+            [None, Some(first), None, Some(second), None]
+        );
+    }
+
     /// A denial log-only mode let through is recorded as the policy's denial, unenforced, and only
     /// the run's first one is its first flip, across every per-request copy of the recorder.
     #[test]
@@ -1621,6 +1679,7 @@ mod tests {
         let recorder = DecisionRecorder {
             collector: None,
             decisions: Some(Arc::new(sender)),
+            invocations: None,
             flipped: Arc::default(),
             correlation: None,
             recorded: Arc::new(Mutex::new(Vec::new())),
@@ -2570,7 +2629,11 @@ forbid(principal, action == Box::Action::"websocket:connect", resource);"#
             );
         }
         let collector = Arc::new(telemetry::open(config).expect("open the collector"));
-        let recorder = DecisionRecorder::over(Arc::clone(&collector), None);
+        let recorder = DecisionRecorder::over(
+            Arc::clone(&collector),
+            None,
+            Arc::new(ingress::Invocations::new()),
+        );
         (collector, recorder)
     }
 

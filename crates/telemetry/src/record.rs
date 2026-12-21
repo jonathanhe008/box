@@ -526,6 +526,8 @@ pub struct DecisionRecord {
     first_flip: bool,
     /// Each rule that would have denied the action in log-only mode, across all its legs and gates.
     would_deny: Vec<String>,
+    /// The one inbound request open when the decision was made, when exactly one was.
+    invocation: Option<String>,
     unix_nanos: u128,
 }
 
@@ -633,6 +635,19 @@ impl DecisionRecord {
         &self.would_deny
     }
 
+    /// State the one inbound request open when the decision was made, by the id Box authored.
+    #[must_use]
+    pub fn in_invocation(mut self, invocation: &str) -> Self {
+        self.invocation = Some(invocation.to_string());
+        self
+    }
+
+    /// The invocation this decision was made in, as `strands.box.invocation.id` states it.
+    #[must_use]
+    pub fn invocation(&self) -> Option<&str> {
+        self.invocation.as_deref()
+    }
+
     /// Name every policy that determined this decision. The first one governs, so it supplies
     /// `strands.box.policy.rule` and `strands.box.policy.description`.
     #[must_use]
@@ -735,6 +750,9 @@ impl DecisionRecord {
         if !self.would_deny.is_empty() {
             pairs.push((WOULD_DENY_IDS, text_list(self.would_deny.iter().cloned())));
         }
+        if let Some(invocation) = &self.invocation {
+            pairs.push((INVOCATION_ID, invocation.clone().into()));
+        }
 
         // The governing rule, under this product's own namespace.
         let governing = self.governing();
@@ -826,6 +844,7 @@ impl DecisionRecord {
             enforced: true,
             first_flip: false,
             would_deny: Vec::new(),
+            invocation: None,
             unix_nanos: SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map_or(0, |since| since.as_nanos()),
@@ -837,6 +856,8 @@ impl DecisionRecord {
 const DETERMINING_IDS: &str = "strands.box.policy.determining.ids";
 /// Each rule that would have denied an action log-only mode let through.
 const WOULD_DENY_IDS: &str = "strands.box.policy.would_deny.ids";
+/// The box-authored id of the one inbound request open when the decision was made.
+const INVOCATION_ID: &str = "strands.box.invocation.id";
 
 /// The rule that decided, by the identifier the operator authored.
 const RULE: &str = "strands.box.policy.rule";
@@ -926,6 +947,11 @@ pub enum ControlOperation {
     ExtensionStarted,
     /// An extension stopped, or did not finish its start.
     ExtensionStopped,
+    /// An HTTP-mode ingress connection became bytes alone, so no decision carries an invocation id
+    /// until it closes.
+    IngressUnread,
+    /// An ingress connection that was bytes alone closed.
+    IngressUnreadClosed,
 }
 
 impl ControlOperation {
@@ -943,6 +969,8 @@ impl ControlOperation {
             Self::SecretFetched => "secret_fetched",
             Self::ExtensionStarted => "extension_started",
             Self::ExtensionStopped => "extension_stopped",
+            Self::IngressUnread => "ingress_unread",
+            Self::IngressUnreadClosed => "ingress_unread_closed",
         }
     }
 }
@@ -1196,6 +1224,27 @@ mod tests {
             ]
         );
         assert_eq!(keys(&applied.not_enforced()).len(), 1);
+    }
+
+    /// A decision made in one invocation names it, and one made in none carries no such key.
+    #[test]
+    fn a_decision_in_an_invocation_names_it() {
+        let invocation = |record: &DecisionRecord| -> Vec<String> {
+            record
+                .attributes()
+                .into_iter()
+                .filter(|(key, _)| *key == "strands.box.invocation.id")
+                .map(|(_, value)| format!("{value:?}"))
+                .collect()
+        };
+        let outside = DecisionRecord::permit("Box::Action::\"http:request\"", "h", "r");
+        assert!(invocation(&outside).is_empty());
+        assert_eq!(outside.invocation(), None);
+        let inside = outside.in_invocation("inv-0123");
+        assert_eq!(inside.invocation(), Some("inv-0123"));
+        let named = invocation(&inside);
+        assert_eq!(named.len(), 1);
+        assert!(named[0].contains("inv-0123"), "{named:?}");
     }
 
     /// Every rule that would have denied the action is listed, in order, and a record that names
@@ -1503,6 +1552,8 @@ mod tests {
                 ControlOperation::SecretFetched,
                 ControlOperation::ExtensionStarted,
                 ControlOperation::ExtensionStopped,
+                ControlOperation::IngressUnread,
+                ControlOperation::IngressUnreadClosed,
             ]
             .map(ControlOperation::as_str),
             [
@@ -1516,6 +1567,8 @@ mod tests {
                 "secret_fetched",
                 "extension_started",
                 "extension_stopped",
+                "ingress_unread",
+                "ingress_unread_closed",
             ]
         );
     }

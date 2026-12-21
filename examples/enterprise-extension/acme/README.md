@@ -32,3 +32,9 @@ The sequence numbers depend on the control records before the first decision.
 - **The frames.** Each fd 3 line is `{"sub", "seq", "lost", "record"}`, and `record` is the
   OTLP/JSON log record Box stores, without its resource; `initialize` names the run. `lost` counts the frames a full queue dropped before this one.
   A slow extension loses frames; it never delays a decision.
+- **The ingress tap.** `acme-audit` also asks for `ingress`. This `box.toml` grants only `feed`,
+  so Box refuses it and the audit has no request lines. With `grant = ["feed", "ingress"]` and an
+  [HTTP-mode `[[agent.ingress]]`](../../../docs/user/config.md#http-mode), it sends `ingress/tap`
+  and writes `acme-audit ingress invocation=inv-... method=POST path=/invocations` for each
+  inbound request. A decision made while that request is the only one open carries the same
+  `invocation=` in its line.

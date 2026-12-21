@@ -221,6 +221,7 @@ is what you intended.
 | `B0702` | warning | Accepting a caller on a host listener failed, and the relay retries. | Read the reason in the text. See [`[[agent.ingress]]`](config.md#agentingress). |
 | `B0703` | warning | The agent's port did not answer a relayed caller. | Make the agent listen on its `workload_port` on `127.0.0.1` or `0.0.0.0`. See [`[[agent.ingress]]`](config.md#agentingress). |
 | `B0704` | error | An ingress listener could not be bound or relayed, so the box did not start or stopped. | Free the host address, or stop the process that already listens on the agent's port. See [`[[agent.ingress]]`](config.md#agentingress). |
+| `B0705` | warning | An HTTP ingress connection could not be read as HTTP/1.1, or switched protocols, so the rest of it is relayed as bytes alone, and until it closes no decision in the box carries an invocation id. | No action when the caller pipelines requests or speaks another protocol on purpose. Otherwise read the reason in the text. See [HTTP mode](config.md#http-mode). |
 
 <a id="b08"></a>
 

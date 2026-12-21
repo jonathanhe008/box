@@ -893,6 +893,9 @@ const MULTI_CREDENTIAL_RECORD_VERSION: u32 = 46;
 /// The record version of a record that declares an `[enterprise-extension.<name>]` table, so an older build
 /// refuses the box rather than resuming it without the host programs it was configured with.
 const EXTENSION_RECORD_VERSION: u32 = 47;
+/// The record version of a record whose agent reads an `[[agent.ingress]]` as HTTP, so an older
+/// build refuses the box rather than relaying it as bytes with no invocation ids.
+const HTTP_INGRESS_RECORD_VERSION: u32 = 48;
 
 /// Experimental mechanisms require explicit operator selection.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -994,8 +997,13 @@ fn record_version<'a>(
     multi_credential: bool,
     extensions: bool,
 ) -> u32 {
+    let http_ingress = agent_ingress(agent)
+        .iter()
+        .any(|entry| entry.protocol == ingress::Protocol::Http);
     let ingress = agent.is_some_and(|agent| !agent.ingress.is_empty());
-    if extensions {
+    if http_ingress {
+        HTTP_INGRESS_RECORD_VERSION
+    } else if extensions {
         EXTENSION_RECORD_VERSION
     } else if multi_credential {
         MULTI_CREDENTIAL_RECORD_VERSION
@@ -1371,6 +1379,7 @@ impl Record {
             RESOURCE_LIMITS_RECORD_VERSION,
             MULTI_CREDENTIAL_RECORD_VERSION,
             EXTENSION_RECORD_VERSION,
+            HTTP_INGRESS_RECORD_VERSION,
         ]
         .contains(&stamped.version)
         {
@@ -4008,10 +4017,53 @@ env = {}
         assert_eq!(pinned_record("").version, RECORD_VERSION);
     }
 
+    /// **An agent that reads an ingress as HTTP takes its own version above every other**, so a
+    /// build that relays only bytes refuses the record, and a `tcp` ingress keeps its version.
+    #[test]
+    fn an_http_ingress_requires_its_record_version() {
+        let body = |protocol: &str, extra: &str| {
+            format!(
+                "[experimental-features]\ningress = true\n[agent]\ncommand = [\"codex\"]\n\
+                 [[agent.ingress]]\nlisten = \"127.0.0.1:8080\"\nworkload_port = 8081\n\
+                 {protocol}{extra}"
+            )
+        };
+        let launch = format!("[enterprise-extension.audit]\n{}", extension::tests::LAUNCH);
+        let tcp = pinned_record(&body("", ""));
+        assert_eq!(
+            tcp.agent.as_ref().expect("an agent").ingress[0].protocol,
+            ingress::Protocol::Tcp
+        );
+        assert_eq!(tcp.version, INGRESS_RECORD_VERSION);
+        assert_eq!(
+            pinned_record(&body("protocol = \"tcp\"\n", &launch)).version,
+            EXTENSION_RECORD_VERSION
+        );
+        for extra in ["", launch.as_str()] {
+            let stored = pinned_record(&body("protocol = \"http\"\n", extra));
+            assert_eq!(stored.version, HTTP_INGRESS_RECORD_VERSION, "{extra}");
+            let text = stored.to_toml().unwrap();
+            assert_eq!(
+                Record::parse(&text, Path::new("record.toml"))
+                    .expect("this build reads its own record"),
+                stored
+            );
+            let mut forged = stored.clone();
+            forged.version = EXTENSION_RECORD_VERSION;
+            assert!(matches!(
+                Record::parse(&forged.to_toml().unwrap(), Path::new("record.toml")),
+                Err(ConfigError::RecordVersion {
+                    expected: HTTP_INGRESS_RECORD_VERSION,
+                    ..
+                })
+            ));
+        }
+    }
+
     /// A foreign version refuses, and the refusal names BOTH versions.
     #[test]
     fn a_record_from_another_format_is_refused() {
-        for found in [RECORD_VERSION - 1, EXTENSION_RECORD_VERSION + 1] {
+        for found in [RECORD_VERSION - 1, HTTP_INGRESS_RECORD_VERSION + 1] {
             let text = format!("version = {found}\n");
 
             let error = parsed_record(&text).expect_err("a foreign version must be refused");

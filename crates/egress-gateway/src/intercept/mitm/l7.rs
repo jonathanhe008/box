@@ -12,6 +12,7 @@ use crate::audit::RequestId;
 use super::body::ResponseBody;
 use super::connect::{ConnectRequest, parse_authority, same_host};
 use super::{BackendDial, SharedState, http1};
+use crate::ExchangeOutcome;
 use crate::audit::Decision as AuditDecision;
 use crate::audit::EgressDecision;
 use crate::boundary::{HeaderMap, InterceptedRequest, Target};
@@ -22,6 +23,7 @@ use crate::mcp::{
     McpTarget, McpTargetIdentity, canonicalize_mcp_frame, mcp_denial_response, normalize_path,
 };
 use crate::proxy::websocket::{self, Handshake};
+use crate::tap::Copied;
 
 /// Check the CONNECT binding of a request read in a TLS tunnel, then run [`run_l7_legs`].
 ///
@@ -230,6 +232,24 @@ async fn run_l7_legs(
             .as_bytes(),
         ));
     }
+    // Before any capability edits the request, so the copy holds what the workload sent and never
+    // a credential, signature, or backend token Box adds.
+    let tap = state.config.exchange_tap.as_deref();
+    let tapped = Copied::of(
+        tap,
+        &connect.host,
+        connect.port,
+        &req.headers,
+        &req.body,
+        streamed.is_some(),
+    )
+    .map(|copied| {
+        let path = match req.target.query.as_str() {
+            "" => workload_path.clone(),
+            query => format!("{workload_path}?{query}"),
+        };
+        (copied, path)
+    });
     let mut response_checks = match state.controls.apply_exchange_request(&mut req) {
         Ok(response_checks) => response_checks,
         Err(reason) => {
@@ -239,6 +259,8 @@ async fn run_l7_legs(
             ));
         }
     };
+    // A header a credential route edited leaves the copy, placeholder and all.
+    let tapped = tapped.map(|(copied, path)| (copied.without_edited(&req.headers), path));
 
     // A capability may annotate this allow — an advisory credential injection records that a secret
     // was attached against an absent or unrecognised placeholder. Journalled on the allow decision
@@ -460,12 +482,19 @@ async fn run_l7_legs(
         (None, Cow::Owned(body)) => Zeroizing::new(body).into(),
         (None, Cow::Borrowed(_)) => Zeroizing::new(std::mem::take(&mut req.body)).into(),
     };
+    // The tap sees the request once its effect is claimed, just before it is sent.
+    let mut observing = tap.zip(tapped).and_then(|(tap, (copied, path))| {
+        copied.start(tap, &connect.host, connect.port, &method, &path)
+    });
     let (outcome, response) = upstream
         .send(state, &method, prepared_request, forwarded_body, handshake)
         .await;
     let response = match response {
         Ok(response) => response,
         Err(error) => {
+            if let Some(observing) = observing {
+                observing.end(ExchangeOutcome::Failed);
+            }
             request_permit.record_outcome(outcome).map_err(|_| {
                 ProxyError::Io("recording upstream request outcome failed".to_string())
             })?;
@@ -485,6 +514,9 @@ async fn run_l7_legs(
     let controls = match response_checks.controls(head.status, &mut head.headers) {
         Ok(controls) => controls,
         Err(_) => {
+            if let Some(observing) = observing {
+                observing.end(ExchangeOutcome::Refused);
+            }
             return Ok(WorkloadResponse::refusal(
                 403,
                 b"response blocked by egress control",
@@ -495,6 +527,9 @@ async fn run_l7_legs(
         while let Some(frame) = body.frame().await {
             let frame = frame.map_err(|error| ProxyError::Io(format!("upstream body: {error}")))?;
             if frame.data_ref().is_some_and(|data| !data.is_empty()) {
+                if let Some(observing) = observing.take() {
+                    observing.end(ExchangeOutcome::Refused);
+                }
                 return Ok(WorkloadResponse::refusal(
                     403,
                     b"response blocked by egress control",
@@ -552,6 +587,12 @@ async fn run_l7_legs(
         Ok(permit) => permit,
         Err(error) => return Ok(interceptor_error(&error, None)),
     };
+    // Once the release is claimed, the tap sees the head the workload receives, then each chunk
+    // after redaction as it passes.
+    if let Some(mut observing) = observing {
+        observing.response(head.status, &head.headers);
+        body = body.tapped(observing);
+    }
     if relay.is_some() {
         head.headers.set("Upgrade", "websocket");
         head.headers.set("Connection", "Upgrade");

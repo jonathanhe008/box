@@ -25,6 +25,9 @@ pub(crate) const MAXIMUM_QUEUE_FRAMES: usize = 65_536;
 /// reading costs the box's trusted process a bounded amount.
 pub(crate) const CHANNEL_BYTES: usize = 8 * 1024 * 1024;
 
+/// The most bytes one queue may hold: the whole channel's bound.
+pub(crate) const MAXIMUM_QUEUE_BYTES: usize = CHANNEL_BYTES;
+
 /// What the writer thread receives.
 enum Item {
     /// One rendered frame and the queue whose bounds it counts against.
@@ -102,6 +105,12 @@ impl DataChannel {
     /// A new queue on this channel that holds at most `frames` frames, within the channel's
     /// [`CHANNEL_BYTES`].
     pub(crate) fn queue(&self, frames: usize) -> FrameQueue {
+        self.queue_bounded(frames, MAXIMUM_QUEUE_BYTES)
+    }
+
+    /// A new queue on this channel that holds at most `frames` frames and `bytes` bytes, each
+    /// within this channel's maximum.
+    pub(crate) fn queue_bounded(&self, frames: usize, bytes: usize) -> FrameQueue {
         let sender = self
             .items
             .lock()
@@ -111,6 +120,8 @@ impl DataChannel {
             inner: Mutex::new(sender),
             bounds: Arc::new(Bounds {
                 frames: frames.clamp(1, MAXIMUM_QUEUE_FRAMES),
+                bytes: bytes.clamp(1, MAXIMUM_QUEUE_BYTES),
+                own_bytes: AtomicUsize::new(0),
                 queued_frames: AtomicUsize::new(0),
                 queued_bytes: Arc::clone(&self.queued_bytes),
                 lost: AtomicU64::new(0),
@@ -161,6 +172,9 @@ fn write_frames(mut stream: UnixStream, items: &Receiver<Item>, done: &Sender<()
 #[derive(Debug)]
 struct Bounds {
     frames: usize,
+    /// The bytes this queue may hold, within the channel's bound.
+    bytes: usize,
+    own_bytes: AtomicUsize,
     queued_frames: AtomicUsize,
     /// The bytes of the whole channel, which every queue on it shares.
     queued_bytes: Arc<AtomicUsize>,
@@ -170,7 +184,9 @@ struct Bounds {
 impl Bounds {
     /// Take room for one frame of `length` bytes, or say there is none.
     fn take(&self, length: usize) -> bool {
-        if self.queued_frames.load(Ordering::Acquire) >= self.frames {
+        if self.queued_frames.load(Ordering::Acquire) >= self.frames
+            || self.own_bytes.load(Ordering::Acquire) + length > self.bytes
+        {
             return false;
         }
         let fits = self
@@ -183,6 +199,7 @@ impl Bounds {
             .is_ok();
         if fits {
             self.queued_frames.fetch_add(1, Ordering::AcqRel);
+            self.own_bytes.fetch_add(length, Ordering::AcqRel);
         }
         fits
     }
@@ -190,6 +207,7 @@ impl Bounds {
     /// Give back the room of one frame of `length` bytes.
     fn release(&self, length: usize) {
         self.queued_frames.fetch_sub(1, Ordering::AcqRel);
+        self.own_bytes.fetch_sub(length, Ordering::AcqRel);
         self.queued_bytes.fetch_sub(length, Ordering::AcqRel);
     }
 }
@@ -208,6 +226,16 @@ pub(crate) struct FrameQueue {
 impl FrameQueue {
     /// Queue the frame `render(seq, lost)` returns, without waiting; `false` when it was dropped.
     pub(crate) fn offer(&self, render: impl FnOnce(u64, u64) -> Vec<u8>) -> bool {
+        self.offer_sized(0, render)
+    }
+
+    /// [`offer`](Self::offer) a frame of at least `length` bytes, which a queue without room for
+    /// that many drops before rendering it.
+    pub(crate) fn offer_sized(
+        &self,
+        length: usize,
+        render: impl FnOnce(u64, u64) -> Vec<u8>,
+    ) -> bool {
         let drop_one = || {
             self.bounds.lost.fetch_add(1, Ordering::Relaxed);
             false
@@ -220,7 +248,9 @@ impl FrameQueue {
             return drop_one();
         };
         // A full queue renders nothing.
-        if self.bounds.queued_frames.load(Ordering::Acquire) >= self.bounds.frames {
+        if self.bounds.queued_frames.load(Ordering::Acquire) >= self.bounds.frames
+            || self.bounds.queued_bytes.load(Ordering::Acquire) + length > self.bounds.bytes
+        {
             return drop_one();
         }
         let bytes = render(seq, self.lost());
