@@ -528,8 +528,8 @@ destinations = ["cdn.example.com"]
   the program name alone, without its folder, and leaves out its environment fields. The agent
   then starts your server, and can't read the keys that entry held. Otherwise the entry stays as
   it was imported, keys included, and the `no automatic MCP declaration` line for the server says
-  so. One case differs: an entry whose `env` sets a variable that a [secret source](plugins.md)
-  passes to its program as a credential, or holds your value of one, loses its `env` too. It keeps
+  so. One case differs: an entry whose `env` sets a variable that a [plugin](plugins.md) or a
+  secret source of your profile passes to its program as a credential, or holds your value of one, loses its `env` too. It keeps
   its command, and the line for the server has no such note. An entry whose arguments hold your value of one loses its arguments, whether or not your table matches it, so the agent can't pass that value to a server. The same name alone is not enough. So keep the entry's program name and arguments the same
   as your table's, and after you change them, update the entry and follow the
   [refresh steps](troubleshooting.md#box-lists-an-mcp-server-but-my-agent-doesnt-show-it).

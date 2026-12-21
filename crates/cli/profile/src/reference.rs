@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use crate::error::Error;
 use crate::lang::{self, Inputs};
 use crate::mcp;
-use crate::plugin::SECRET_SOURCE;
+use crate::plugin::Kind;
 use crate::profile::Resolved;
 use crate::program::Writable;
 use crate::storage_files::Protected;
@@ -54,7 +54,9 @@ pub(crate) fn resolve(
     inputs: &Inputs<'_>,
     path: &Path,
 ) -> Result<Resolved, Error> {
-    let credentials = Credentials::of(&merged.table, &merged.sources);
+    let credentials = Credentials::of(&merged.table, &merged.sources).join(
+        Credentials::of_extensions(&merged.table, &merged.extensions),
+    );
     let additions = merged.mcp_packs.clone();
     let grant_sources = merged.mcp_grant_sources.clone();
     let (mut resolved, mcp_sources) = resolve_tools(merged, sources, inputs, path, &credentials)?;
@@ -314,6 +316,7 @@ fn resolve_tools(
         mcp_packs: _,
         mcp_grant_sources: _,
         sources: owners,
+        extensions,
     } = merged;
     refuse_hidden_dependencies(&table, &hidden_tools).map_err(invalid)?;
     let writable = Writable {
@@ -369,11 +372,15 @@ fn resolve_tools(
             Err(unresolved) if unresolved.absent => {
                 return Err(Error::NotOnHost {
                     path: path.to_path_buf(),
-                    reason: crate::plugin::shown(unresolved.reason, &owners),
+                    reason: crate::plugin::shown(unresolved.reason, &owners, &extensions),
                 });
             }
             Err(unresolved) => {
-                return Err(invalid(crate::plugin::shown(unresolved.reason, &owners)));
+                return Err(invalid(crate::plugin::shown(
+                    unresolved.reason,
+                    &owners,
+                    &extensions,
+                )));
             }
         }
     };
@@ -399,6 +406,7 @@ fn resolve_tools(
     resolved.inputs = expanded.inputs;
     resolved.policy = policy;
     resolved.source_owners = owners;
+    resolved.extension_owners = extensions;
     tools.dropped.extend(expanded.dropped);
     tool::installation_reads(&mut resolved, &mut tools, inputs, &*sources).map_err(invalid)?;
     let run = inputs.box_dir.parent().unwrap_or(inputs.box_dir);
@@ -499,14 +507,29 @@ impl Credentials {
     pub fn of(table: &toml::Table, owners: &BTreeMap<String, String>) -> Self {
         let mut routed = Vec::new();
         credential_variables(&toml::Value::Table(table.clone()), &mut routed);
+        Self {
+            routed,
+            ..Self::of_programs(table, Kind::SecretSource, owners)
+        }
+    }
+
+    /// The credentials and protected paths of the enterprise extension of `table`, whose plugin
+    /// `owners` names.
+    pub(crate) fn of_extensions(table: &toml::Table, owners: &BTreeMap<String, String>) -> Self {
+        Self::of_programs(table, Kind::EnterpriseExtension, owners)
+    }
+
+    /// Each `pass-secret-env`, `reads`, and `deny` entry of each host program of `kind` in
+    /// `table`, whose file `owners` names by the program's name.
+    fn of_programs(table: &toml::Table, kind: Kind, owners: &BTreeMap<String, String>) -> Self {
         let mut passed = Vec::new();
         let mut paths = Vec::new();
-        let sources = table.get(SECRET_SOURCE).and_then(toml::Value::as_table);
-        for (scheme, source) in sources.into_iter().flatten() {
-            let owner = owners.get(scheme).map_or(lang::THE_PROFILE, String::as_str);
-            let named = crate::plugin::source_name(scheme, owner);
+        let tables = table.get(kind.table()).and_then(toml::Value::as_table);
+        for (name, program) in tables.into_iter().flatten() {
+            let owner = owners.get(name).map_or(lang::THE_PROFILE, String::as_str);
+            let named = crate::plugin::source_name(name, owner);
             let strings = |key: &str| {
-                source
+                program
                     .get(key)
                     .and_then(toml::Value::as_array)
                     .into_iter()
@@ -527,22 +550,27 @@ impl Credentials {
             }
         }
         Self {
-            routed,
+            routed: Vec::new(),
             passed,
             paths,
         }
     }
 
-    /// The credentials of the file `owner`, whose table is `table`.
+    /// The credentials of the file `owner`, whose table is `table`, its host programs' included.
     pub fn of_file(table: &toml::Table, owner: &str) -> Self {
-        let owners = table
-            .get(SECRET_SOURCE)
-            .and_then(toml::Value::as_table)
-            .into_iter()
-            .flat_map(toml::Table::keys)
-            .map(|scheme| (scheme.clone(), owner.to_string()))
-            .collect();
-        Self::of(table, &owners)
+        let owners = |kind: Kind| -> BTreeMap<String, String> {
+            table
+                .get(kind.table())
+                .and_then(toml::Value::as_table)
+                .into_iter()
+                .flat_map(toml::Table::keys)
+                .map(|name| (name.clone(), owner.to_string()))
+                .collect()
+        };
+        Self::of(table, &owners(Kind::SecretSource)).join(Self::of_extensions(
+            table,
+            &owners(Kind::EnterpriseExtension),
+        ))
     }
 
     /// `self` with each credential of `other`.

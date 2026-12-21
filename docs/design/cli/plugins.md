@@ -1,10 +1,12 @@
 # Plugins
 
 A plugin declares a secret source: a host program that reads a secret for each reference in its
-scheme. Box Core runs it outside every sandbox, with the operator's rights. A pack holds data,
-and each program that a pack names runs in the box. So a plugin is its own kind of file, and only
-the profile lists one ([decisions.md](decisions.md#only-a-profile-lists-a-plugin)). The profile
-names each reference, and the agent holds a placeholder for it:
+scheme. Or it declares the box's enterprise extension: a host program that runs for the whole run
+([An enterprise extension](#an-enterprise-extension)). Box Core runs either outside every
+sandbox, with the operator's rights. A pack holds data, and each program that a pack names runs
+in the box. So a plugin is its own kind of file, and only the profile lists one
+([decisions.md](decisions.md#only-a-profile-lists-a-plugin)). The profile names each reference,
+and the agent holds a placeholder for it:
 
 ```toml
 plugins = ["@box/1password"]
@@ -66,8 +68,10 @@ copy of a Box Core rule ([decisions.md](decisions.md#box-runs-a-pinned-box-core-
 
 - `[plugin]` comes first. It holds the keys of `[pack]`: `name`, `version`, and `kind`, and
   `scheme`. A plugin can hold `[requires]`, which `lang::take_requires` checks as for a pack. Each shared key means what it means in `[pack]`, and
-  `lang::check_header` checks both headers. `kind = "secret-source"` is the one kind. `scheme` is a
-  string that is not empty.
+  `lang::check_header` checks both headers. `kind` is `"secret-source"` or
+  `"enterprise-extension"`, and `plugin::Kind` maps it to the Box Core table that the plugin
+  becomes. A secret source needs `scheme`, a string that is not empty, and an enterprise
+  extension holds none, because it reads no reference.
 - The file holds `[plugin]`, `[inputs]`, `[run]`, `[env]`, and `[protect]`. A
   `[secret-source.<scheme>]` table in a plugin stops the load, and the message names the keys of
   a plugin. A `[filesystem]` table stops the load too, and the message names `[protect] paths`.
@@ -75,14 +79,17 @@ copy of a Box Core rule ([decisions.md](decisions.md#box-runs-a-pinned-box-core-
   command`, and each placeholder in `[inputs]`, such as a `search` folder or a `default`, reads
   only the inputs of its own plugin and no program folder (`root` or `tool.<name>.root`), so no
   pack's input chooses the program.
-- `[run]` holds `command` and `output`, and `kind` decides that, as `[pack] kind` decides the keys
-  of a pack's `[run]`. `command` is a list of strings, so no element takes a `when`, and
-  `output` is a string. Element 0 of `command` is exactly
+- `[run]` holds `command` and `output` for a secret source, and `command` and `capabilities` for
+  an enterprise extension: `kind` decides that, as `[pack] kind` decides the keys of a pack's
+  `[run]`. `command` is a list of strings, so no element takes a `when`, `output` is a string,
+  and an enterprise extension needs `capabilities`, a list of literal strings, so the plugin
+  always states the most that Box Core may grant it and no input or profile widens it. Element 0
+  of `command` is exactly
   `${{ inputs.<name> }}`, for an input of the plugin with `type = "program"`. The
   [program search](profile-language.md#program-search) finds it, the checks of a `program` value
   apply to it, and `box` writes its real path. Each later element is a template field with the
   [bounds](profile-language.md#bounds) of a `command`. `{ref}` is literal text, which Box Core
-  fills in.
+  fills in for a secret source.
 - `[env]` names each host variable that the program gets. An entry is `{ from = "env:<NAME>" }`
   for the entry's own name, and nothing else: Box Core passes a
   variable under its own name, so a rename, a value, a `default`, and a `when` stop the load. A
@@ -97,7 +104,8 @@ copy of a Box Core rule ([decisions.md](decisions.md#box-runs-a-pinned-box-core-
   and a `*` in it is literal text that no step of `box` matches against a folder.
 
 `plugin::translated` then builds the layer that the merge reads. It removes `[run]`, `[env]`, and
-`[protect]`, and writes one `[secret-source.<scheme>]` table in Box Core's form:
+`[protect]`, and writes one table in Box Core's form, here a `[secret-source.<scheme>]` and in
+[An enterprise extension](#an-enterprise-extension) an `[enterprise-extension.<name>]`:
 
 | Plugin file | `[secret-source.<scheme>]` |
 | --- | --- |
@@ -159,6 +167,37 @@ of a profile is. `plugin::check_sources` checks it, and these checks cover both 
 - Every key of a profile's table other than `command` is literal and reaches `box.toml` as
   written. Box Core checks those keys.
 
+## An enterprise extension
+
+An enterprise extension plugin names a host program that Box Core starts before the workload and
+stops when the box stops ([Enterprise extension](../../user/enterprise-extension.md)). Box Core launches it as it
+launches a secret source, so the plugin file is the same but for its header and `[run]`
+([An enterprise extension](../../cli/plugins-reference.md#an-enterprise-extension) shows one).
+`plugin::translated` writes one `[enterprise-extension.<name>]` table, where `<name>` is the plugin's name
+without its scope (`plugin::extension_name`), so `@acme/audit` is `[enterprise-extension.audit]`. A scope
+names where a plugin is, not what Box Core calls it:
+
+| Plugin file | `[enterprise-extension.<name>]` |
+| --- | --- |
+| The plugin's name without its scope | The name of the table. |
+| `[run] command` | `command`. |
+| `[run] capabilities` | `grant`. |
+| An `[env]` entry, and one that `[protect] env` names | `pass-env`, and `pass-secret-env`. |
+| `[protect] paths` | `deny`, with `~` for `${{ home }}`. |
+| Nothing | `protocol = "box.extension.v1"`, and no `required`. |
+
+Box Core checks what the table may hold when the box starts, the form of the name included; when
+it refuses the table, `run::by_extension_plugin` names the plugin. A box runs one enterprise
+extension, so `plugin::declared` refuses a second extension plugin whatever its name, and
+`Merged::extensions` names the plugin. A scheme and an extension of one name are two tables, and
+both load. A pack and the profile declare no extension (`lang::check_kind`): the profile only
+lists the plugin. Every later step reads the translated table as it reads a source's:
+`reference::Credentials::of_extensions` holds each `pass-secret-env` variable and `deny` path,
+`plugin::shown` names each key of the table as the plugin's file holds it,
+`compile::refuse_reach` checks the program, its `#!` interpreters, and each path in `command` as
+it checks a source's, with no `{ref}` to complete, and `box profile show` prints an `extension`
+line.
+
 ## Plugins that `box` ships
 
 Each plugin is a folder in [`resources/plugins/`](../../../resources/plugins/) with a
@@ -181,6 +220,7 @@ declares one source, as the [file](#the-file) describes:
 | Only the profile lists a plugin, in `plugins`. | `lang::visit` refuses a plugin name in `packs`, `extend`, or `include` (`plugin::named_as_pack`), and names the list, and `plugin::load` refuses a pack name in `plugins`. `check_kind` refuses `plugins` in a pack, and `pack_layout` refuses a `pack.toml` that starts with `[plugin]`. |
 | Only a plugin or the profile declares a secret source. | `check_kind` refuses a `[secret-source.<scheme>]` table in a pack of each kind, before a tool pack becomes its tool table. |
 | One scheme has one declaration. | `plugin::declared` refuses two plugins, or a plugin and the profile, that declare one scheme, and names both. |
+| Only a plugin declares the enterprise extension, and a box runs one. | `check_kind` refuses an `[enterprise-extension.<name>]` table in a pack of each kind and in the profile, and `plugin::declared` refuses a second enterprise extension plugin. |
 | Only a plugin declares its inputs, and an input belongs to one plugin. | `plugin::refuse_foreign_inputs` refuses a pack, or a later plugin in `plugins`, that declares an input that a plugin declares, and names both. Otherwise its `from` would choose the program, because `from` comes before a `search` ([The value](profile-language.md#the-value)). `plugin::check` also refuses a placeholder in the plugin's `[inputs]` that names an input the plugin does not declare, so a pack's input cannot reach a `search` folder or a `default`. A pack can read a plugin's input. |
 | A profile file that runs by its path declares no source, lists no plugin that reads `${{ profile }}`, and sets no program input of a plugin and no input that the plugin lists no `values` for. | `plugin::refuse_path_profile_programs` refuses a `[secret-source.<scheme>]` in the file's own table, and an `[options]` value for an input that a listed plugin declares with `type = "program"`, or that is not a `bool` and has no `values`. A `pattern` limits the form of a value, not what it names: a folder that the program input's `default` or `search` reads, or an argument in `command`, such as a server address. So the check reads the declaration and walks no placeholder. `compile_run` calls it after the layers load and before the merge, when `Launcher::locate` read the profile by its path (`Loaded::by_path`), so `box run`, `box profile show`, and a policy reload refuse it the same way. The file can list a plugin, set the plugin's `bool` inputs and its inputs with `values`, and name a reference in a declared scheme. It also refuses a listed plugin whose `[inputs]` or `[run] command` reads `profile` or `profile.file`, because in such a file they name that file and its folder. A named profile keeps its checks: there the folder lies in `~/.strands/box`, where the program checks refuse a program and each file of a source. |
 | A source of the profile reads no input. | `plugin::check_sources` refuses an `inputs.*` placeholder in a `[secret-source.<scheme>]` of the profile. A profile declares no input, so each one comes from a pack or a plugin, which would then choose what the source runs. A built-in name, such as `${{ home }}`, is allowed, but not `root`, `tool.<name>.root`, or their parents, in a plugin's `[run] command` either, because a pack's input finds that program. |
@@ -190,7 +230,7 @@ declares one source, as the [file](#the-file) describes:
 
 The merge puts each plugin after the packs and before the profile. Each `[secret-source.<scheme>]`,
 translated from a plugin or written in the profile, reaches `box.toml` through
-`Resolved::secret_source`. A plugin's `[protect] paths` reach Box Core in `deny`, and a plugin's
+`Resolved::secret_source`, and the `[enterprise-extension.<name>]` through `Resolved::enterprise_extension`. A plugin's `[protect] paths` reach Box Core in `deny`, and a plugin's
 table holds no `reads`: Box Core gives the two lists one effect (no grant can reach a path in
 either, and each sandbox denies it), and `deny` states that effect and no more, where `reads` also
 states that the program reads the path. A source of the profile can hold both lists.
@@ -258,4 +298,4 @@ The plugin rows of the [safety rules](profile-language.md#safety-rules).
 | Risk | Rule |
 | --- | --- |
 | A pack chooses which secret the box reads | A pack declares no secret source, and writes no reference in a scheme that a plugin or the profile declares ([decisions.md](decisions.md#only-a-profile-lists-a-plugin)). |
-| A box plants a program for a later run | The `command` of a source, from a plugin or the profile, element 0, each `#!` interpreter that it starts, and each full path or path under `~` in it, such as the path of `-config=<path>`, is checked against each write grant, as written and through its links, whether or not something is there. So a source's program under a write grant stops the compile, whatever the `deny_write` lists say, and so does a folder in its `command` that lies under a write grant or holds one. Each of them in the workspace, the run's storage, or `~/.strands/box`, as written or real, stops the compile too, whatever the project access. A source's program in the project of another run is not checked: a box there can change it before this profile runs in another folder, and `limitations.md` says so. |
+| A box plants a program for a later run | The `command` of a source, from a plugin or the profile, or of an enterprise extension, element 0, each `#!` interpreter that it starts, and each full path or path under `~` in it, such as the path of `-config=<path>`, is checked against each write grant, as written and through its links, whether or not something is there. So a source's program under a write grant stops the compile, whatever the `deny_write` lists say, and so does a folder in its `command` that lies under a write grant or holds one. Each of them in the workspace, the run's storage, or `~/.strands/box`, as written or real, stops the compile too, whatever the project access. A source's program in the project of another run is not checked: a box there can change it before this profile runs in another folder, and `limitations.md` says so. |

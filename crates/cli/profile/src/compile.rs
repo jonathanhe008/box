@@ -11,6 +11,7 @@ use crate::host::{
 };
 use crate::lang::Storage;
 use crate::mcp::Servers;
+use crate::plugin::Kind;
 use crate::profile::{
     Filesystem, PROJECT_CONFIGURATION, Process, ProjectAccess, RECORDS, Resolved,
 };
@@ -141,6 +142,11 @@ struct EngineConfig<'a> {
         skip_serializing_if = "toml::Table::is_empty"
     )]
     secret_source: toml::Table,
+    #[serde(
+        rename = "enterprise-extension",
+        skip_serializing_if = "toml::Table::is_empty"
+    )]
+    enterprise_extension: toml::Table,
     #[serde(
         rename = "experimental-features",
         skip_serializing_if = "toml::Table::is_empty"
@@ -442,6 +448,7 @@ pub fn compile(run: &Run<'_>) -> Result<Compiled, Error> {
         gateway,
         telemetry,
         secret_source: profile.secret_source,
+        enterprise_extension: profile.enterprise_extension,
         experimental_features,
     };
     let tool_text = run.tool_rules.text();
@@ -1092,10 +1099,12 @@ fn inherit_path(mcp: &mut toml::Table, servers: &Servers, search_path: &OsStr) -
         .collect()
 }
 
-/// One contained process, or the program of a secret source, as the reach check reads it.
+/// One contained process, or a host program, as the reach check reads it.
 struct Reach {
     /// The table the process comes from, as `agent`, `tool.<name>`, or `mcp.<name>`.
     table: String,
+    /// The kind of host program, or `None` for a contained process.
+    host_program: Option<Kind>,
     command: Vec<String>,
     /// Each element of `command` that a reference completes, with that reference.
     completed: Vec<(String, String)>,
@@ -1114,6 +1123,7 @@ fn reaches(profile: &mut Resolved) -> Vec<Reach> {
         .processes()
         .map(|(table, process)| Reach {
             table,
+            host_program: None,
             command: process.command.clone(),
             completed: Vec::new(),
             arguments: Vec::new(),
@@ -1167,6 +1177,7 @@ fn reaches(profile: &mut Resolved) -> Vec<Reach> {
         }
         found.push(Reach {
             table: format!("mcp.{name}"),
+            host_program: None,
             command,
             completed: Vec::new(),
             arguments,
@@ -1185,7 +1196,7 @@ fn reaches(profile: &mut Resolved) -> Vec<Reach> {
             operator_path: true,
         });
     }
-    for (scheme, source) in &profile.secret_source {
+    for (kind, scheme, source) in host_programs(profile) {
         let mut command = with_flag_values(owned(source.get("command")));
         let interpreters: Vec<String> = command
             .first()
@@ -1195,10 +1206,11 @@ fn reaches(profile: &mut Resolved) -> Vec<Reach> {
             .filter_map(|path| path.to_str().map(str::to_string))
             .collect();
         command.extend(interpreters);
-        let completed = completed_by(profile, scheme, source);
+        let completed = completed_by(profile, kind, scheme, source);
         command.extend(completed.iter().map(|(path, _)| path.clone()));
         found.push(Reach {
-            table: format!("secret-source.{scheme}"),
+            table: format!("{}.{scheme}", kind.table()),
+            host_program: Some(kind),
             command,
             completed,
             arguments: Vec::new(),
@@ -1211,6 +1223,17 @@ fn reaches(profile: &mut Resolved) -> Vec<Reach> {
         });
     }
     found
+}
+
+/// Each host program that Box Core runs outside every sandbox, as `(its kind, its name, its
+/// table)`.
+fn host_programs(profile: &Resolved) -> impl Iterator<Item = (Kind, &String, &toml::Value)> {
+    [
+        (Kind::SecretSource, &profile.secret_source),
+        (Kind::EnterpriseExtension, &profile.enterprise_extension),
+    ]
+    .into_iter()
+    .flat_map(|(kind, tables)| tables.iter().map(move |(name, table)| (kind, name, table)))
 }
 
 /// `command`, and after it the value of each `<flag>=<value>` element whose value is a full path
@@ -1292,8 +1315,16 @@ fn without_parent_steps(path: &str) -> String {
 }
 
 /// The paths that the references of `profile` complete in the `command` of its secret source
-/// `source`, whose scheme is `scheme` ([`completed_paths`]).
-fn completed_by(profile: &Resolved, scheme: &str, source: &toml::Value) -> Vec<(String, String)> {
+/// `source`, whose scheme is `scheme` ([`completed_paths`]), and none for another kind.
+fn completed_by(
+    profile: &Resolved,
+    kind: Kind,
+    scheme: &str,
+    source: &toml::Value,
+) -> Vec<(String, String)> {
+    if kind != Kind::SecretSource {
+        return Vec::new();
+    }
     let references =
         crate::plugin::reference_names(&profile.egress, &profile.mcp, &profile.telemetry);
     let command = strings_in(source.get("command"));
@@ -1479,7 +1510,8 @@ fn refuse_reach(profile: &Resolved, run: &Run<'_>) -> Result<(), Error> {
             .into_iter()
             .chain(reach.operator_path.then_some(run.search_path))
             .flat_map(std::env::split_paths);
-        let source = reach.table.starts_with("secret-source.");
+        let host_program = reach.host_program;
+        let source = host_program.is_some();
         let programs = reach
             .command
             .iter()
@@ -1522,9 +1554,10 @@ fn refuse_reach(profile: &Resolved, run: &Run<'_>) -> Result<(), Error> {
                         .map(|owner| (grant, owner))
                 });
             if let Some((grant, owner)) = writer
-                && source
+                && let Some(kind) = host_program
             {
-                return Err(Error::SourceProgramUnderWrite {
+                return Err(Error::HostProgramUnderWrite {
+                    kind: kind.name(),
                     holds: !within(&program, grant),
                     reference: reach
                         .completed
@@ -1574,7 +1607,12 @@ fn refuse_reach(profile: &Resolved, run: &Run<'_>) -> Result<(), Error> {
             },
         )?;
     }
-    for (scheme, source) in &profile.secret_source {
+    for (kind, scheme, source) in host_programs(&profile) {
+        let owner = match kind {
+            Kind::EnterpriseExtension => profile.extension_owners.get(scheme),
+            Kind::SecretSource => profile.source_owners.get(scheme),
+        };
+        let noun = kind.noun();
         let command = with_flag_values(
             strings_in(source.get("command"))
                 .into_iter()
@@ -1586,51 +1624,46 @@ fn refuse_reach(profile: &Resolved, run: &Run<'_>) -> Result<(), Error> {
             .map(|program| source_interpreters(Path::new(program)))
             .transpose()
             .map_err(|reason| Error::Profile {
-                path: PathBuf::from(crate::plugin::command_name(
-                    scheme,
-                    profile.source_owners.get(scheme),
-                )),
+                path: PathBuf::from(crate::plugin::command_name(scheme, owner)),
                 line: None,
-                reason: format!("its program {reason}; a secret source runs outside every sandbox"),
+                reason: format!("its program {reason}; {noun} runs outside every sandbox"),
             })?
             .unwrap_or_default();
-        let files =
-            command
-                .into_iter()
-                .enumerate()
-                .map(|(index, file)| {
-                    let what = if index == 0 {
-                        "its program"
-                    } else {
-                        "its file"
-                    };
-                    (what, expand_home(run.home, Path::new(&file)), None)
-                })
-                .chain(
-                    interpreters
-                        .into_iter()
-                        .map(|interpreter| ("its interpreter", interpreter, None)),
-                )
-                .chain(completed_by(&profile, scheme, source).into_iter().map(
-                    |(file, reference)| {
+        let files = command
+            .into_iter()
+            .enumerate()
+            .map(|(index, file)| {
+                let what = if index == 0 {
+                    "its program"
+                } else {
+                    "its file"
+                };
+                (what, expand_home(run.home, Path::new(&file)), None)
+            })
+            .chain(
+                interpreters
+                    .into_iter()
+                    .map(|interpreter| ("its interpreter", interpreter, None)),
+            )
+            .chain(
+                completed_by(&profile, kind, scheme, source)
+                    .into_iter()
+                    .map(|(file, reference)| {
                         let file = expand_home(run.home, Path::new(&file));
                         ("its file", file, Some(reference))
-                    },
-                ))
-                .filter(|(_, file, _)| file.is_absolute());
+                    }),
+            )
+            .filter(|(_, file, _)| file.is_absolute());
         for (what, file, reference) in files {
             let refused = |reason: String| Error::Profile {
-                path: PathBuf::from(crate::plugin::command_name(
-                    scheme,
-                    profile.source_owners.get(scheme),
-                )),
+                path: PathBuf::from(crate::plugin::command_name(scheme, owner)),
                 line: None,
                 reason,
             };
             if let Some(root) = writable_root(&file, &profile, run) {
                 return Err(refused(format!(
-                    "{what} {}{} lies in {root}, which a box can write; a secret source runs \
-                     outside every sandbox",
+                    "{what} {}{} lies in {root}, which a box can write; {noun} runs outside \
+                     every sandbox",
                     file.display(),
                     crate::error::completed(reference.as_deref())
                 )));
