@@ -67,7 +67,8 @@ pub use observe::DecisionObserver;
 pub use outcome::{Delivery, FsResult, McpReply, Outcome, PendingToolResponse};
 pub use path::{ApprovedPath, PathRefusal, PathResolver, reported_under};
 pub use policy::{
-    ENGINE_ID, EffectivePolicy, Policy, PolicyEngine, SELF_DEFENDED_FILES, SchemaStage,
+    ENGINE_ID, EffectivePolicy, ForbidSource, Policy, PolicyEngine, SELF_DEFENDED_FILES,
+    SchemaStage,
 };
 pub use request::{FsAccess, FsOperation, Principal, Request, RequestId};
 pub use schema::GovernedBox;

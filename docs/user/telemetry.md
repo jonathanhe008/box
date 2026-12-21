@@ -215,6 +215,7 @@ log record's `event_name` field is `strands.box.policy.decision`, and the scope 
 |---|---|
 | The decision | `strands.box.policy.action`, `.resource`, `.verdict`, `.cause`, `.reason` on a denial, and `.principal` |
 | The governing rule | `strands.box.policy.rule`, `.description`, `.category`, and `.determining.ids`, which lists every policy that determined the decision |
+| The rule's source | `strands.box.policy.origin`, `.origin_version`, and `.origin_digest`, when the governing rule came from an [extension's policy source](enterprise-extension.md#policy-sources) |
 | Correlation | `strands.box.request.id` on an egress decision, `jsonrpc.request.id` on an MCP request, and `strands.box.trace.parent_span_id` on the log record |
 | What it was about | `server.address` and `server.port` on a network decision, `http.request.method` on a request, `file.path` on an `fs:*` decision, and `process.command`, `process.command_args`, and `process.working_directory` on a shell decision |
 
@@ -341,7 +342,9 @@ A control-plane record states one change to the authority this box holds. The sc
 | `strands.box.control.reason` | why a refusal happened |
 | `strands.box.control.detail` | further text the operation carries |
 | `strands.box.control.enforcement` | on `policy_installed`, how the policy's verdicts apply: `enforce` or `log_only` |
-| `strands.box.control.digest` | on `policy_installed`, the SHA-256 of each policy source's text, as `sha256:` and lowercase hex, comma-separated in the order the subject names the sources. Absent when no authored policy is installed. On `extension_started`, the SHA-256 of the extension's program file |
+| `strands.box.control.digest` | on `policy_installed`, the SHA-256 of each policy source's text, as `sha256:` and lowercase hex, comma-separated in the order the subject names the sources. Absent when no policy source is composed. On `extension_started`, the SHA-256 of the extension's program file |
+| `strands.box.control.origin` | on a `policy_installed` or `policy_refused` record an extension's `policy/set` or `policy/remove` caused, the source that changed, as `<extension>/<name>` |
+| `strands.box.control.origin_version` | with `strands.box.control.origin`, the version `policy/set` gave it. Absent on a removal |
 
 A `workload_started` record states that the box finished its setup and the workload is running inside
 its containment. The box writes `box_started` before it records `policy_installed` and builds the sandbox, and

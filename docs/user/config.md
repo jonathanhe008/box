@@ -1682,7 +1682,7 @@ workload.
 | `required` | boolean | Whether a failed start refuses the box. `true` by default. |
 
 The name is a lowercase letter, then at most 31 lowercase letters, digits, `_`, or `-`. A `grant`
-entry is `feed`.
+entry is `feed` or `policy`.
 
 The program starts from `/` with an environment Box composes: the operator's `HOME`, the `PATH`
 `/usr/bin:/bin`, and each variable a pass list names. It inherits nothing else from

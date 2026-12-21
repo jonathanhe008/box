@@ -58,13 +58,13 @@ When the extension stops reading, its queues fill and Box drops frames. The work
 2. The extension sends the request `initialize`:
 
    ```json
-   {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"capabilities":["feed","policy"]}}
+   {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"capabilities":["feed","policy","example"]}}
    ```
 
    Box answers with what it grants, what it refuses and why, and the box:
 
    ```json
-   {"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"granted":["feed"],"refused":[{"capability":"policy","reason":"not supported by this box"}],"box":{"id":"box-3f9c0a1b2c3d4e5f","name":"audit-demo","run":"5b8e0c3d9a7f41e2b6c4d8a0f1e3b5c7","version":"0.1.0"}}}
+   {"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"granted":["feed","policy"],"refused":[{"capability":"example","reason":"not supported by this box"}],"box":{"id":"box-3f9c0a1b2c3d4e5f","name":"audit-demo","run":"5b8e0c3d9a7f41e2b6c4d8a0f1e3b5c7","version":"0.1.0"}}}
    ```
 
    `box.run` is the `strands.box.run.id` that every stored and exported record of this run
@@ -84,7 +84,7 @@ two reasons:
 
 | Reason | When |
 |---|---|
-| `not supported by this box` | This build has no module for the capability. This build supports `feed` alone, so any other name gets this reason. |
+| `not supported by this box` | This build has no module for the capability. This build supports `feed` and `policy`, so any other name gets this reason. |
 | `not granted by the operator` | The table's `grant` list leaves the capability out. |
 
 <a id="startup-and-the-deadline"></a>
@@ -116,7 +116,7 @@ strands-box: warning[B0901]: [enterprise-extension.audit] did not start, and the
 A started extension gets one line:
 
 ```text
-strands-box: note[B0217]: [enterprise-extension.audit] started; granted: feed; refused: policy (not supported by this box)
+strands-box: note[B0217]: [enterprise-extension.audit] started; granted: feed, policy; refused: approval (not supported by this box)
 ```
 
 ## Methods
@@ -151,6 +151,49 @@ An extension holds at most 16 subscriptions. An unknown parameter or `filter` ke
 
 A subscription receives every decision and control record the box makes, whatever its
 `[telemetry]` targets accept. MCP tool-call and unmatched-route records are not in the feed.
+
+<a id="policy-sources"></a>
+
+### `policy/set` and `policy/remove`
+
+Capability `policy`. An extension sets named policy sources that hold only `forbid` rules, beside
+the operator's policy. Use it to push deny rules to many boxes at runtime: fleet-wide, per
+organization, or per agent.
+
+- **Forbid-only.** A source can deny what the operator's policy permits. It never permits anything.
+- **Replaced whole.** Each `policy/set` replaces the named source in one reload. A refused reload
+  leaves the previous set serving.
+- **Named on each decision.** A decision whose governing rule came from a source carries that
+  source's name, version, and digest. When several rules determine a decision, only the governing
+  rule's source is named.
+- **Outranked by the operator.** The operator's policy wins every `@id` it states: a source that
+  claims one is refused, and an operator reload that starts using one leaves that source out, with a
+  `policy_refused` record that names it.
+- **Outlives its extension.** A source stays in force when the extension that set it stops.
+
+```json
+{"jsonrpc":"2.0","id":3,"method":"policy/set","params":{"name":"fleet","version":"2026-12-18.3","text":"@id(\"fleet.no-paste\")\nforbid (principal, action == Box::Action::\"net:connect\", resource)\nwhen { context.input.host like \"*.paste.example\" };"}}
+```
+
+| Parameter | Type | Meaning |
+|---|---|---|
+| `name` | string | The source, 1 to 64 ASCII letters, digits, `_`, `-`, or `.`. Records name it `<extension>/<name>`. |
+| `version` | string | 1 to 128 bytes the distributor chooses. Box records it and reads nothing into it. |
+| `text` | string | The source's rules, in the policy language, not empty. The extension's sources hold at most 64 KiB of text together. |
+
+The answer is `{"digest":"sha256:<hex>"}`, the SHA-256 of `text`. `policy/remove {"name": …}`
+removes a source the extension set, and answers `{}`. A source is refused with `-33002` when its
+rules don't load, it holds a `permit`, or it gives a rule an `@id` another rule has; `data.findings`
+holds the reason. Each source is macro-expanded on its own, so its `def`s reach only its own rules.
+While an operator rule still waits for a tool schema, a source composes beside the rules that
+serve, and a source rule that names a tool whose schema has not arrived is refused. An extension
+holds at most 8 sources and makes at most 8 changes in any 60 seconds; a change past either bound is
+refused with `-32602` before any reload. A deny-all
+`forbid (principal, action, resource);` stops every action the box decides.
+
+In [log-only mode](policy.md#log-only-mode) a source's denials are recorded and let through, as the
+operator's are. A source never counts as an installed policy, so log-only mode never turns a box
+with no operator policy into one that allows.
 
 ## Frames
 
@@ -209,6 +252,13 @@ Box writes two [control-plane records](telemetry.md) for each extension:
 A detail or a reason that ends with `<n> feed frames were lost` counts the frames that the
 extension's queues dropped.
 
+Each `policy/set` and `policy/remove` writes a `policy_installed` or `policy_refused` record, and
+`strands.box.control.origin` and `.origin_version` name the source that changed. A
+`policy_installed` subject and digest list every source now composed, the operator's first. A
+`policy_refused` subject lists the sources it refused to compose, and its reason says why. A decision a
+source's rule determined carries `strands.box.policy.origin`, `.origin_version`, and
+`.origin_digest`.
+
 ## Errors
 
 | Code | Meaning |
@@ -217,4 +267,6 @@ extension's queues dropped.
 | `-32600` | The message is not a JSON-RPC 2.0 request, holds a carriage return before its end, or comes out of order. |
 | `-32601` | No capability of this box has the method. |
 | `-32602` | The parameters are refused. The message names the fault. |
+| `-32603` | Box could not serve the request, for example because its policy state is unavailable. |
 | `-33001` | The method belongs to a capability that `initialize` did not grant. |
+| `-33002` | The policy source was refused. `data.findings` holds one `{"message"}` that says why. |

@@ -17,12 +17,13 @@ use crate::error::ConfigError;
 pub(crate) const PROTOCOL: &str = "box.extension.v1";
 
 /// Each capability the extension protocol defines, in the order the protocol lists them.
-pub(crate) const CAPABILITIES: [&str; 1] = ["feed"];
+pub(crate) const CAPABILITIES: [&str; 2] = ["feed", "policy"];
 
 /// What a granted capability lets the program do, as the startup line discloses it.
 pub(crate) fn disclosed(capability: &str) -> &'static str {
     match capability {
         "feed" => "copies of the decision and control records it subscribes to",
+        "policy" => "deny policy it pushes, which stays in force after it stops",
         _ => "an unknown capability",
     }
 }

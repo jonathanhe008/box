@@ -95,6 +95,8 @@ pub struct PolicyAttribution {
     pub annotation_id: Option<String>,
     /// Authored `@description`, including an empty value when present.
     pub description: Option<String>,
+    /// The forbid source the policy came from, or `None` for the operator's own policy.
+    pub source: Option<std::sync::Arc<crate::ForbidSource>>,
 }
 
 impl std::fmt::Debug for Decision {

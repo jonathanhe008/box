@@ -477,6 +477,8 @@ impl McpToolCall {
 pub struct DeterminingPolicy {
     id: String,
     description: Option<String>,
+    /// The forbid source the policy came from: its name, version, and digest.
+    source: Option<[String; 3]>,
 }
 
 impl DeterminingPolicy {
@@ -486,6 +488,7 @@ impl DeterminingPolicy {
         Self {
             id: bounded(id),
             description: None,
+            source: None,
         }
     }
 
@@ -493,6 +496,14 @@ impl DeterminingPolicy {
     #[must_use]
     pub fn described(mut self, description: Option<&str>) -> Self {
         self.description = description.map(bounded);
+        self
+    }
+
+    /// Name the forbid source the policy came from, by its `name`, `version`, and `digest`, which
+    /// reach `strands.box.policy.origin`, `.origin_version`, and `.origin_digest`.
+    #[must_use]
+    pub fn from_source(mut self, name: &str, version: &str, digest: &str) -> Self {
+        self.source = Some([bounded(name), bounded(version), bounded(digest)]);
         self
     }
 }
@@ -735,6 +746,11 @@ impl DecisionRecord {
         {
             pairs.push((DESCRIPTION, description.to_string().into()));
         }
+        if let Some([name, version, digest]) = governing.and_then(|policy| policy.source.as_ref()) {
+            pairs.push((SOURCE, name.clone().into()));
+            pairs.push((SOURCE_VERSION, version.clone().into()));
+            pairs.push((SOURCE_DIGEST, digest.clone().into()));
+        }
 
         // What the decision was about. An `fs:*` resource **is** the approved path, so it is copied
         // unchanged; every other lane states its own subject. The box's own namespace is what
@@ -830,6 +846,13 @@ const CATEGORY: &str = "strands.box.policy.category";
 
 /// The authored note on why that rule exists.
 const DESCRIPTION: &str = "strands.box.policy.description";
+
+/// The forbid source of the governing rule, when an extension set it.
+const SOURCE: &str = "strands.box.policy.origin";
+/// The version that source's distributor gave it.
+const SOURCE_VERSION: &str = "strands.box.policy.origin_version";
+/// The SHA-256 of that source's text.
+const SOURCE_DIGEST: &str = "strands.box.policy.origin_digest";
 
 /// One OTLP array attribute, so a consumer reads a list rather than parsing one string.
 fn text_list(values: impl IntoIterator<Item = String>) -> AnyValue {
@@ -1009,6 +1032,8 @@ pub struct ControlRecord {
     enforcement: Option<&'static str>,
     /// The digest of each installed policy source, on a `policy_installed` record.
     digest: Option<String>,
+    /// The forbid source a policy change set or removed, and its version.
+    source: Option<(String, Option<String>)>,
 }
 
 impl ControlRecord {
@@ -1050,6 +1075,14 @@ impl ControlRecord {
         self
     }
 
+    /// Name the forbid source a policy change set, with its `version`, or removed, with none,
+    /// which reach `strands.box.control.origin` and `strands.box.control.origin_version`.
+    #[must_use]
+    pub fn sourced(mut self, name: &str, version: Option<&str>) -> Self {
+        self.source = Some((bounded(name), version.map(bounded)));
+        self
+    }
+
     /// The signal this record arrives on. Every control-plane record shares one.
     #[must_use]
     pub(crate) fn signal(&self) -> Signal {
@@ -1084,6 +1117,12 @@ impl ControlRecord {
         if let Some(digest) = &self.digest {
             pairs.push(("strands.box.control.digest", digest.clone()));
         }
+        if let Some((name, version)) = &self.source {
+            pairs.push(("strands.box.control.origin", name.clone()));
+            if let Some(version) = version {
+                pairs.push(("strands.box.control.origin_version", version.clone()));
+            }
+        }
         pairs
     }
 
@@ -1112,6 +1151,7 @@ impl ControlRecord {
             detail,
             enforcement: None,
             digest: None,
+            source: None,
             unix_nanos: SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map_or(0, |since| since.as_nanos()),
@@ -1226,6 +1266,73 @@ mod tests {
                 .attributes()
                 .iter()
                 .all(|(key, _)| *key != "strands.box.control.digest")
+        );
+    }
+
+    /// **A policy change names the forbid source it set, and its version; a removal names no
+    /// version.**
+    #[test]
+    fn a_sourced_control_record_names_the_source_and_its_version() {
+        let set = ControlRecord::completed(ControlOperation::PolicyInstalled, "policy.dw")
+            .sourced("acme/fleet", Some("7"))
+            .attributes();
+        assert!(set.contains(&("strands.box.control.origin", "acme/fleet".to_string())));
+        assert!(set.contains(&("strands.box.control.origin_version", "7".to_string())));
+        let removed = ControlRecord::completed(ControlOperation::PolicyInstalled, "policy.dw")
+            .sourced("acme/fleet", None)
+            .attributes();
+        assert!(removed.contains(&("strands.box.control.origin", "acme/fleet".to_string())));
+        assert!(
+            removed
+                .iter()
+                .all(|(key, _)| *key != "strands.box.control.origin_version")
+        );
+    }
+
+    /// **A decision names the source of its governing rule only**: another determining rule's
+    /// source is not stated, and a decision no authored rule reached names none.
+    #[test]
+    fn a_decision_names_the_source_of_its_governing_rule_only() {
+        let fleet =
+            DeterminingPolicy::new("fleet.no-paste").from_source("acme/fleet", "7", "sha256:abc");
+        let governed = DecisionRecord::deny(
+            r#"Box::Action::"net:connect""#,
+            "paste.example",
+            "r1",
+            "forbidden",
+        )
+        .caused_by(DecisionCause::Forbidden)
+        .determined_by([fleet.clone(), DeterminingPolicy::new("operator")])
+        .attributes();
+        assert_eq!(text_of(&governed, SOURCE).as_deref(), Some("acme/fleet"));
+        assert_eq!(text_of(&governed, SOURCE_VERSION).as_deref(), Some("7"));
+        assert_eq!(
+            text_of(&governed, SOURCE_DIGEST).as_deref(),
+            Some("sha256:abc")
+        );
+        let second = DecisionRecord::deny(
+            r#"Box::Action::"net:connect""#,
+            "paste.example",
+            "r1",
+            "forbidden",
+        )
+        .caused_by(DecisionCause::Forbidden)
+        .determined_by([DeterminingPolicy::new("operator"), fleet.clone()])
+        .attributes();
+        assert_eq!(text_of(&second, SOURCE), None, "only the governing rule's");
+        let unmatched = DecisionRecord::deny(
+            r#"Box::Action::"net:connect""#,
+            "paste.example",
+            "r1",
+            "forbidden",
+        )
+        .caused_by(DecisionCause::NoMatch)
+        .determined_by([fleet])
+        .attributes();
+        assert_eq!(
+            text_of(&unmatched, SOURCE),
+            None,
+            "no authored rule decided"
         );
     }
 

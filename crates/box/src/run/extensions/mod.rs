@@ -12,6 +12,7 @@
 pub(crate) mod capability;
 pub(crate) mod data;
 pub(crate) mod feed;
+pub(crate) mod policy_sources;
 pub(crate) mod programs;
 pub(crate) mod session;
 
@@ -47,6 +48,7 @@ pub(crate) type ControlSink = Arc<dyn Fn(ControlRecord) + Send + Sync>;
 pub(crate) struct ExtensionHub {
     registry: Arc<Registry>,
     feed: Arc<feed::Feed>,
+    policy: Arc<policy_sources::PolicyDoor>,
     controls: ControlSink,
     sessions: Mutex<Vec<Arc<Session>>>,
     /// The task that watches each started extension, which a stop awaits.
@@ -60,7 +62,11 @@ impl ExtensionHub {
     /// control records to `controls`.
     pub(crate) fn new(id: &str, name: &str, run: &str, controls: ControlSink) -> Arc<Self> {
         let feed = Arc::new(feed::Feed::default());
-        let capabilities: Vec<Arc<dyn Capability>> = vec![Arc::clone(&feed) as Arc<dyn Capability>];
+        let policy = Arc::new(policy_sources::PolicyDoor::default());
+        let capabilities: Vec<Arc<dyn Capability>> = vec![
+            Arc::clone(&feed) as Arc<dyn Capability>,
+            Arc::clone(&policy) as Arc<dyn Capability>,
+        ];
         Arc::new(Self {
             registry: Arc::new(Registry {
                 box_info: json!({
@@ -72,6 +78,7 @@ impl ExtensionHub {
                 capabilities,
             }),
             feed,
+            policy,
             controls,
             sessions: Mutex::new(Vec::new()),
             watchers: Mutex::new(Vec::new()),
@@ -109,6 +116,16 @@ impl ExtensionHub {
             .into());
         }
         Ok(Some(hub))
+    }
+
+    /// Serve the `policy` capability over `sources` from now on.
+    pub(crate) fn attach_policy(&self, sources: policy_sources::PolicySources) {
+        self.policy.attach(sources);
+    }
+
+    /// Stop serving the `policy` capability, so the engine closes with the run that opened it.
+    pub(crate) fn detach_policy(&self) {
+        self.policy.detach();
     }
 
     /// Queue the notification `method` to each running extension without waiting; answer how
