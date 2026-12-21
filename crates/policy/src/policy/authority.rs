@@ -590,6 +590,14 @@ impl Authority {
         self.decide_as_authored(governed, principal, request)
     }
 
+    /// The name of each installed log-only rule.
+    pub(super) fn log_only_rules(&self) -> Vec<String> {
+        self.live
+            .lock()
+            .map(|live| live.engine.log_only_rules())
+            .unwrap_or_default()
+    }
+
     /// Whether log-only mode applies to `live`: it is on, and an authored policy is installed, so
     /// an absent policy still denies by default.
     fn lets_denials_through(&self, live: &LiveAuthority) -> bool {
@@ -806,20 +814,31 @@ impl Authority {
             (Decision::no_match(), None)
         };
         let decision = match decision {
-            // No per-tool rule matched: ride the coarse `mcp:call` allow rather than default-denying.
+            // No per-tool rule matched: ride the coarse `mcp:call` allow rather than default-denying,
+            // naming any log-only `forbid` that would have denied it.
             Decision::Deny {
                 reason: crate::DenyReason::NoMatch,
+                attribution,
                 ..
-            } => Decision::Allow {
-                rule: crate::RuleId::default_deny(),
-                attribution: Vec::new(),
-                resource: String::new(),
-                would_deny: None,
+            } => match attribution.first().map(|witness| witness.rule.clone()) {
+                Some(rule) => Decision::Allow {
+                    rule,
+                    attribution,
+                    resource: String::new(),
+                    would_deny: Some(crate::DenyReason::Forbidden),
+                },
+                None => Decision::Allow {
+                    rule: crate::RuleId::default_deny(),
+                    attribution: Vec::new(),
+                    resource: String::new(),
+                    would_deny: None,
+                },
             },
-            // An explicit `forbid`, an internal fault, or an allow — enforce as decided, unless
-            // log-only mode lets a recorded `forbid` through.
-            other => other.unenforced_when(self.lets_denials_through(live), pending.is_some()),
+            other => other,
         };
+        // An explicit `forbid`, an internal fault, or an allow — enforce as decided, unless
+        // log-only mode lets a recorded `forbid` through.
+        let decision = decision.unenforced_when(self.lets_denials_through(live), pending.is_some());
         // Only a call that goes on to the server owes a response.
         let pending = pending.filter(|_| decision.is_allow());
         (decision, pending)
