@@ -15,7 +15,7 @@ operators inspecting egress decisions.
 
 ## Public Interface
 
-The crate root is the complete public API — 38 names, 32 unconditional and 6
+The crate root is the complete public API — 44 names, 37 unconditional and 7
 behind the `tls-intercept` feature:
 
 | Area | Items |
@@ -27,8 +27,9 @@ behind the `tls-intercept` feature:
 | Effect lifecycle | `EffectAttempt`, `EffectInterceptor`, `EffectOutcome`, `EffectPermit`, `McpFrame`, `McpListReply`, `McpSource`, `ReplyObserver` |
 | Remote MCP | `McpTarget`, `McpTargetIdentity`, `canonicalize_mcp_frame`, `mcp_denial_response`, `refuse_duplicate_mcp_keys` |
 | Audit seam | `Emitter`, `StubEmitter` |
+| Protocol view | `ProtocolView`, `RequestParts`, `HttpProtocol`, `BodyState`, `JsonEnvelope` |
 | Errors | `PROXY_ORIGIN_HEADER`, `PROXY_ORIGIN_VALUE`, `ProxyError`, `Result` |
-| Default adapter | `BackendDial`, `HostRoots`, `MitmConfig`, `MitmHandle`, `MitmInterceptor`, `ResponseLimits` |
+| Default adapter | `BackendDial`, `BodyDigestKey`, `HostRoots`, `MitmConfig`, `MitmHandle`, `MitmInterceptor`, `ResponseLimits` |
 
 `AuditDecision` is the one renamed export: the item is `audit::Decision`.
 
@@ -65,13 +66,23 @@ kinds, and the proxy presents each one immediately before its effect:
 | Attempt | Fields | Reported when |
 |---|---|---|
 | `EffectAttempt::Connect` | `host`, `port`, `address`, `http_visibility` | before one upstream socket opens, once per pinned address |
-| `EffectAttempt::HttpRequest` | `host`, `port`, `method`, `path`, `body_bytes`, `intercepted`, `mcp`, `mcp_source`, `websocket` | after the request is serialized, before it is written |
+| `EffectAttempt::HttpRequest` | `host`, `port`, `method`, `path`, `body_bytes`, `intercepted`, `mcp`, `mcp_source`, `websocket`, `protocol` | after the request is serialized, before it is written |
 | `EffectAttempt::ResponseRelease` | `host`, `port`, `method`, `path`, `status` | after header controls and required catalog capture, before the workload receives bytes |
 
 HTTP routing fields carry no credential header or body content. `path` excludes the
 query string and is the path the workload sent, captured before any credential
 edit. `HttpRequest::body_bytes` is the complete request body length. Response release requires
 no upfront body length.
+
+`HttpRequest::protocol` is the request's `ProtocolView`, built before any capability edits the
+request, and `None` only for a WebSocket handshake. `ProtocolView::classify` reads the service and
+operation from `X-Amz-Target`, a Smithy RPC CBOR path, an `Action`, and, on a destination that
+`MitmConfig::envelopes` matches, the members its `JsonEnvelope` names in a JSON object body. Its
+`BodyState` says whether the body reads in that protocol's format. The gateway adds the
+HMAC-SHA-256 of a named call's body under `MitmConfig::body_digest_key` (a `BodyDigestKey`, whose
+`Debug` prints no key byte). A view whose `ambiguity` is set names two calls, and the gateway
+refuses it with 400 before any effect; [the refused calls](../../docs/user/policy/actions.md#refused-calls)
+list each case. An envelope destination's body never streams.
 
 For an MCP request, `HttpRequest::mcp_source` identifies the HTTP method, upstream scheme, host, port,
 and the forwarded path and query after credential edits and any backend prefix. Backend routing and
@@ -244,7 +255,7 @@ fn start() -> egress_gateway::Result<MitmHandle> {
 
 `EffectAttempt` is `#[non_exhaustive]`, so an implementation needs a wildcard arm.
 
-`MitmConfig` has thirteen fields:
+`MitmConfig` has fifteen fields:
 
 | Field | Type | Default |
 |---|---|---|
@@ -261,6 +272,8 @@ fn start() -> egress_gateway::Result<MitmHandle> {
 | `mcp_servers` | `Vec<(String, String)>` | empty |
 | `backends` | `Vec<(DestinationPattern, BackendDial)>` | empty |
 | `upgrade_http` | `Vec<String>` | empty |
+| `envelopes` | `Vec<(DestinationPattern, JsonEnvelope)>` | empty |
+| `body_digest_key` | `Option<BodyDigestKey>` | `None` (no body is digested) |
 
 `unix_socket_path` selects the transport. `None` binds a localhost `TcpListener`
 at `bind_addr`; `Some(path)` binds only a `UnixListener`, at mode `0600`, and

@@ -1386,6 +1386,18 @@ requests out. The current reference for this table is
 | `secret.param` | string | The query-parameter name. Required by, and only valid for, `placement = "query_param"`. |
 | `secret.inject` | string | `phantom` (default) or `always`. `phantom` attaches the real secret only to a request that presents the box's placeholder, and rejects any other. `always` attaches the real secret to every request to the destinations, with or without a placeholder, and the decision record carries an advisory note. Valid only for an `env://` route, a route in a declared scheme, or a credsd token. |
 | `secret.phantom_prefix` | string | The literal prefix of the minted placeholder, before its random suffix. Defaults to `strands_box_`. Set it, such as `sk-ant-`, so a harness that checks its key format accepts the placeholder. At most 64 characters from `A-Z`, `a-z`, `0-9`, `-`, `_`, `.`, `~`. Valid only for an `env://` route, a route in a declared scheme, or a credsd token. |
+| `envelope.operation` | string | The top-level member of each JSON object body to the destinations whose string value names the operation, so `http:request` reads it as `operation` with `protocol = "json-envelope"`. Required in an `[egress.<name>.envelope]` table. See [Name the call of a JSON envelope](egress.md#name-the-call-of-a-json-envelope). |
+| `envelope.service` | string | The member whose string value names the service. |
+| `envelope.input` | string | The member that holds the operation's input. |
+
+<a id="the-body-digest-key"></a>
+
+Each box keeps a body digest key at `private/body-digest.key`: 32 random bytes as 64 hex
+characters, mode `0600`, drawn on the box's first run and kept for every later one. Records state
+a named call's body as its HMAC-SHA-256 under this key, so one box digests one body alike on every
+run. The key is never in a record or a tap. Deleting it draws a new key on the next run, after which
+a body's digest no longer matches the one earlier records state. A key file that is not 64 hex
+characters is refused at start, and the error names the file.
 
 The example takes every default: the key lands in the `Authorization` header with a `Bearer `
 prefix, and only a request that carries the placeholder gets it.
@@ -1400,9 +1412,9 @@ not the spelling the gateway matches a connection against: <reason> ``. A backen
 be a host that another entry re-routes, or a remote MCP server's host. See
 [destinations](egress.md#destinations).
 
-An entry needs a `secret` or a backend. One with neither is refused: `an entry with no secret
-declares only a destination, which policy already decides; give it a secret, add a backend, or set
-protocol = "mcp" for a remote MCP server`. `protocol` on this table takes `http` alone; declare a
+An entry needs a `secret`, a backend, or an `envelope`. One with none is refused: `an entry with no
+secret declares only a destination, which policy already decides; give it a secret, add a backend,
+declare an envelope, or set protocol = "mcp" for a remote MCP server`. `protocol` on this table takes `http` alone; declare a
 remote MCP server as `[mcp.<name>]` with `type = "http"`, which the next section describes.
 
 An `aws://` route signs inside the box, so it takes no `header`, `prefix`, `placement`, `param`,

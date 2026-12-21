@@ -973,6 +973,9 @@ impl HostedBox {
                 upstream_host_roots: true,
                 // The reserved name of the surrounding OS's loopback, dialed with no DNS lookup.
                 dns_overrides: host_loopback_overrides(),
+                // The routes whose JSON bodies name their call in declared members.
+                envelopes: record.envelope_routes()?,
+                body_digest_key: Some(root.body_digest_key()?),
                 ..MitmConfig::default()
             },
             capabilities,

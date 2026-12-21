@@ -148,6 +148,9 @@ pub enum EffectAttempt<'a> {
         mcp_source: Option<McpSource<'a>>,
         /// Whether this is a WebSocket handshake, which `websocket:connect` decides.
         websocket: bool,
+        /// The service and operation the request names, read as the workload sent it, before any
+        /// credential was attached; `None` for a WebSocket handshake.
+        protocol: Option<&'a crate::ProtocolView>,
     },
     /// Returning one serialized, governed HTTP response to the workload.
     ResponseRelease {

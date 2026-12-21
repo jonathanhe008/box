@@ -190,6 +190,25 @@ HTTP and intercepted HTTPS: `/report?` reaches the origin as `/report?`, while `
 own query. Credential edits can add or remove query parameters. Removing the last parameter from
 an originally nonempty query still removes the delimiter.
 
+Policy also sees which call the request makes, because AWS JSON, Smithy RPC CBOR, AWS Query, and
+JSON envelope services send every operation to one host and path. Before any capability edits the
+request, the gateway reads each place a server could find the operation: `X-Amz-Target`, a
+`Smithy-Protocol` path, an `Action` in a form body or the query, and, only on a route that declares
+an `[egress.<name>.envelope]`, the declared members of a JSON object body. It never reads an
+envelope anywhere else, and keeps only names: a service by its shape name, an operation that is an
+identifier or a shape id. Any other text names nothing, so no body value reaches policy or a record.
+
+Reading is bounded so it fits the decision's budget. The gateway checks a body's format up to
+64 KiB, in one pass that builds no value, and reads a call name from a body up to 1 MiB. A body it
+can't read names no call from its body, and policy decides it by `body_state`. Records add the
+HMAC-SHA-256 of a named call's body under a key the box keeps private, so a reader can tell alike
+bodies apart without testing a guessed one.
+
+The gateway refuses with 400, before any decision, only a request that names two calls, because a
+server could run the one policy didn't judge. A route that declares an envelope also refuses a body
+it can't read, since there the body alone names the call, and holds that body whole.
+[The refused calls](../user/policy/actions.md#refused-calls) list each case.
+
 After `http:request` permits the request, the gateway opens TLS to the server. It verifies the
 server's certificate against a compiled-in set of public root certificates and the roots the host
 trusts, then forwards the request. Each connection carries one request.

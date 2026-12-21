@@ -40,7 +40,8 @@ impl Internal {
                 | LayoutError::Remove { .. }
                 | LayoutError::ReadDirectory { .. }
                 | LayoutError::Create { .. }
-                | LayoutError::NotADirectory { .. } => Code::B0122.into(),
+                | LayoutError::NotADirectory { .. }
+                | LayoutError::BodyDigestKey { .. } => Code::B0122.into(),
                 LayoutError::NotThisBox { .. } => Code::B0105.into(),
             },
             Self::Daemon(error) => match error {
@@ -640,6 +641,9 @@ pub(crate) enum LayoutError {
 
     #[error("box path is not a directory: {path}")]
     NotADirectory { path: PathBuf },
+
+    #[error("body digest key {path}: {reason}")]
+    BodyDigestKey { path: PathBuf, reason: String },
 }
 
 /// What a run found where this box's durable history belongs.

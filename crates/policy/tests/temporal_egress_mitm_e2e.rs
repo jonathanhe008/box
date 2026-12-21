@@ -271,6 +271,7 @@ fn streamed_http_and_mcp_history_waits_for_upstream_termination() {
                 intercepted: true,
                 mcp_source: None,
                 websocket: false,
+                protocol: None,
                 mcp: None,
             })
         };

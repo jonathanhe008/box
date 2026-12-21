@@ -16,6 +16,7 @@ mod effect;
 mod error;
 mod intercept;
 mod mcp;
+mod protocol;
 #[cfg(feature = "tls-intercept")]
 mod proxy;
 mod seams;
@@ -37,9 +38,10 @@ pub use mcp::{
     McpTarget, McpTargetIdentity, canonicalize_mcp_frame, canonicalize_resource_uri,
     mcp_denial_response, refuse_duplicate_mcp_keys,
 };
+pub use protocol::{BodyState, HttpProtocol, JsonEnvelope, ProtocolView, RequestParts};
 pub use seams::{Emitter, StubEmitter};
 
 #[cfg(feature = "tls-intercept")]
 pub use intercept::{
-    BackendDial, HostRoots, MitmConfig, MitmHandle, MitmInterceptor, ResponseLimits,
+    BackendDial, BodyDigestKey, HostRoots, MitmConfig, MitmHandle, MitmInterceptor, ResponseLimits,
 };

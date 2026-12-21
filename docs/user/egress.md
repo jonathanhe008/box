@@ -63,12 +63,15 @@ when { context.input.host == "api.github.com" };
 | Key | Type | Default | Meaning |
 |---|---|---|---|
 | `destinations` | string array | required | The destinations the credential goes to. See [Destinations](#destinations). |
-| `secret.ref` | string | required, unless the entry declares a backend | Where the credential comes from: `env://NAME`, `aws://PROFILE`, a bare `aws://` for the default credential chain, `credsd://NAME` for a credential in the credentials daemon, or a reference in a declared scheme. See [Credential sources](#credential-sources). |
+| `secret.ref` | string | required, unless the entry declares a backend or an envelope | Where the credential comes from: `env://NAME`, `aws://PROFILE`, a bare `aws://` for the default credential chain, `credsd://NAME` for a credential in the credentials daemon, or a reference in a declared scheme. See [Credential sources](#credential-sources). |
 | `secret.type` | string | `aws`, with a warning | For `credsd://` only: the kind of credential that credsd serves under that name. `aws` signs each request with SigV4. `token` attaches an access token, as an `env://` route attaches its variable. Other schemes refuse the key, because the scheme sets the type. A later release requires the key. |
 | `secret.env` | string or string array | `NAME` for `env://NAME` | The variable that holds the placeholder in the workload, or a list of variables that each hold the same placeholder. Required for a reference in a declared scheme. For `env://NAME` it is optional: one name must equal `NAME`, and a list must include `NAME`. Box reads only `NAME` from its own environment. Optional for a credsd token. Refused for `aws://` and a credsd AWS route. |
 | `secret.required` | boolean | `true` | For `env://`, a declared scheme, and a credsd token: whether a request to the destinations must carry the placeholder. `true` refuses a request without it. `false` sends that request on without this credential. A request that carries another value where the placeholder goes is refused either way. Refused beside `inject = "always"`. |
 | `credential.<id>` | table | none | One credential of a route that attaches several. Each takes the keys of `secret`. See [Several credentials on one route](#several-credentials-on-one-route). |
 | `backends` | table array | none | A destination to re-route this entry's requests to. At most one. See [Backends](#backends). |
+| `envelope.operation` | string | none | The top-level body member whose string value names the operation of each JSON object request to the destinations. Declaring it makes the route an envelope route. See [Name the call of a JSON envelope](#name-the-call-of-a-json-envelope). |
+| `envelope.service` | string | none | The member whose string value names the service. |
+| `envelope.input` | string | none | The member that holds the operation's input, an object or an array. |
 | `secret.placement` | string | `header` | For `env://`, a declared scheme, and a credsd token: where the credential goes. `header`, `basic_auth`, or `query_param`. |
 | `secret.header` | string | `Authorization` | For `env://`, a declared scheme, and a credsd token, with `placement = "header"`: the header name. |
 | `secret.prefix` | string | `Bearer ` on `Authorization`, empty on any other header | For `env://`, a declared scheme, and a credsd token, with `placement = "header"`: the text before the credential. |
@@ -511,6 +514,58 @@ scheme, a port, a path, a `*` wildcard, or an IP address when the configuration 
 The match ignores case and a trailing dot, and names one host: listing `static.rust-lang.org` does
 not upgrade `rust-lang.org`.
 
+## Name the call of a JSON envelope
+
+Some services take every call as `POST /` with a JSON body that names it, such as
+`{"Operation": "CancelOrder", "Service": "Orders", "Input": {...}}`, or JSON-RPC's `method` and
+`params`. Policy reads AWS protocols' operations from their headers, path, or `Action`
+([the `http:request` fields](policy/actions.md#network)), but nothing in such a request outside its
+body names the call. Declare which body members carry it on the route:
+
+```toml
+[egress.orders]
+destinations = ["orders.acme.example"]
+
+[egress.orders.envelope]
+operation = "Operation"
+service   = "Service"
+input     = "Input"
+
+[egress.tasks]
+destinations = ["tasks.acme.example/rpc"]
+
+[egress.tasks.envelope]
+operation = "method"
+input     = "params"
+```
+
+A request to a destination of an envelope route whose body is a JSON object is `protocol =
+"json-envelope"`, with `service` and `operation` from those members. A route needs no `secret` to
+declare an envelope. Box reads an envelope only on its own route, never on a request to any other
+destination, however its body looks. A rule then names the operation:
+
+```cedar
+@id("orders.no-cancel")
+forbid (principal, action == Box::Action::"http:request", resource)
+when {
+  context.input.host == "orders.acme.example" &&
+  context.input has operation && context.input.operation == "CancelOrder"
+};
+```
+
+A member is matched by its exact name, as a JSON reader decodes it, and the other members of the
+body are skipped unread. The operation and service must be names
+([how Box reads names](policy/actions.md#network)): a body whose operation member is missing or no
+name has no `operation`, and its `body_state` is `malformed`. So is one whose service member is no
+name, or whose input member is neither an object nor an array (JSON-RPC passes `params` either way).
+A rule on an envelope route also refuses `malformed` and `too_large`, or permits the operations it
+allows, so a body Box can't read can't pass a `forbid`.
+
+An envelope route refuses with `400` a body it can't read, a JSON-RPC batch (a JSON array) included,
+and a body that names its call two ways. [The refused calls](policy/actions.md#refused-calls) list
+each case. The gateway holds an envelope route's body whole, so a body over the 16 MiB read limit
+is refused with `400`, where another route would stream it.
+
 ## Clients that ignore the proxy credentials
 
 The gateway serves only a request that presents the run's token, and answers any other with
@@ -570,6 +625,7 @@ itself was not measured.
 | A destination host or a `backends.url` host is longer than DNS allows | Write a host whose labels hold at most 63 bytes, and whose name holds at most 253. |
 | A `backends.url` host is a host that another entry re-routes, or a remote MCP server's host | Point the backend at a host that no other entry re-routes and that serves no declared MCP server. |
 | Two routes, or two entries in one route, match the same destination | Narrow one of them, for example by path or port. |
+| An `envelope` names no `operation`, names an empty member, a member with a control character, or one member under two keys, or holds a key other than `operation`, `service`, and `input` | Name each member the body carries, once. |
 | A route names an http MCP server's host | Put the credential on the `[mcp.<name>]` table. |
 | An entry declares more than one backend | Keep one backend. Routing across several is not yet available. |
 | A `backends.url` has a query, fragment, no host, or a scheme other than `http`/`https` | Name the backend as `scheme://host[:port][/prefix]`. A path prefix is allowed; a query or fragment is not. |
@@ -632,9 +688,15 @@ A request the gateway refuses while the box runs gets an HTTP 403 with the heade
 A request inside a `CONNECT` that the gateway can't read gets an HTTP 400 with the same header. The
 body says why, such as `intercept error: malformed Connection header`. Nothing reaches the server.
 
+A request that names two calls gets an HTTP 400 `ambiguous protocol framing`, with the same
+header, before policy decides it, and nothing reaches the server.
+[The refused calls](policy/actions.md#refused-calls) list the cases. The record names the reason,
+such as `protocol framing refused: the request names its operation more than one way`.
+
 A request body over 16 MiB (16777216 bytes) reaches the server only when it declares its
 `Content-Length`, and only to a destination that has no credential route, is not an MCP server,
-and is not re-routed to a backend. The gateway forwards such a body as the workload sends it, and
+declares no [envelope](#name-the-call-of-a-json-envelope), and is not re-routed to a backend.
+The gateway forwards such a body as the workload sends it, and
 `http:request` judges the declared length as `body_bytes`. Any other body over the limit reaches no
 server, and gets a 400 unless an earlier refusal applies: a plain `http://` request to a
 credential route gets the 403 `credential not permitted on a plaintext request` first. A body with a

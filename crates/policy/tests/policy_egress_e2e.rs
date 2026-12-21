@@ -255,6 +255,7 @@ fn request_attempt(port: u16, body_bytes: usize) -> EffectAttempt<'static> {
         intercepted: true,
         mcp_source: None,
         websocket: false,
+        protocol: None,
         mcp: None,
     }
 }
@@ -285,6 +286,7 @@ fn mcp_request_attempt(
         intercepted: false,
         mcp_source: None,
         websocket: false,
+        protocol: None,
         mcp: Some(McpFrame::ToolCall {
             server,
             tool,
@@ -544,6 +546,7 @@ fn request_to_host(host: &'static str) -> EffectAttempt<'static> {
         intercepted: true,
         mcp_source: None,
         websocket: false,
+        protocol: None,
         mcp: None,
     }
 }

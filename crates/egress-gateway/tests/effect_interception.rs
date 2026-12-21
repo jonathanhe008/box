@@ -85,6 +85,7 @@ impl AttemptSnapshot {
                 websocket: _,
                 mcp: _,
                 mcp_source: _,
+                protocol: _,
             } => Self::HttpRequest {
                 host: (*host).to_string(),
                 port: *port,
@@ -2603,6 +2604,28 @@ fn attempts_carry_the_pre_mutation_path_for_a_path_spliced_credential() {
 
 #[test]
 fn attempt_schema_never_carries_body_or_header_content() {
+    // The view of an envelope keeps the names it identifies, and no header or other body value.
+    let headers = egress_gateway::HeaderMap::from_pairs([(
+        "Authorization".to_string(),
+        "Bearer the-secret-value".to_string(),
+    )]);
+    let body =
+        br#"{"Operation":"CancelOrder","Input":{"card":"the-secret-value"},"note":"body content"}"#;
+    let view = egress_gateway::ProtocolView::classify(
+        egress_gateway::RequestParts {
+            path: "/",
+            query: "token=the-secret-value",
+            headers: &headers,
+            body,
+            unread_body: false,
+        },
+        Some(&egress_gateway::JsonEnvelope {
+            operation: "Operation".to_string(),
+            service: None,
+            input: Some("Input".to_string()),
+        }),
+    );
+    assert_eq!(view.operation(), Some("CancelOrder"));
     let attempt = EffectAttempt::HttpRequest {
         host: "api.example",
         port: 443,
@@ -2613,6 +2636,7 @@ fn attempt_schema_never_carries_body_or_header_content() {
         websocket: false,
         mcp: None,
         mcp_source: None,
+        protocol: Some(&view),
     };
 
     let rendered = format!("{attempt:?}").to_ascii_lowercase();
@@ -2641,6 +2665,7 @@ fn attempt_schema_never_carries_body_or_header_content() {
                 endpoint: [7; 32],
                 session: Some("the-secret-value"),
             }),
+            protocol: None,
         };
         let rendered = format!("{attempt:?}").to_ascii_lowercase();
         assert!(

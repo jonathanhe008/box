@@ -3018,6 +3018,135 @@ fn reserved_name_reaches_permitted_port_with_secret() {
     );
 }
 
+/// A plain-HTTP service on the operator's loopback that records the body of each request.
+struct BodyService {
+    port: u16,
+    bodies: Arc<Mutex<Vec<String>>>,
+}
+
+impl BodyService {
+    fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback service");
+        let port = listener.local_addr().expect("service addr").port();
+        let bodies = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&bodies);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let mut head = Vec::new();
+                let mut byte = [0u8; 1];
+                while !head.ends_with(b"\r\n\r\n") && stream.read(&mut byte).unwrap_or(0) == 1 {
+                    head.push(byte[0]);
+                }
+                // The gateway dials a plain-HTTP upstream before it decides the request, so a
+                // refused request leaves a connection that closes with no bytes.
+                if head.is_empty() {
+                    continue;
+                }
+                let head = String::from_utf8_lossy(&head).to_ascii_lowercase();
+                let length: usize = head
+                    .lines()
+                    .find_map(|line| line.strip_prefix("content-length:"))
+                    .and_then(|value| value.trim().parse().ok())
+                    .unwrap_or(0);
+                let mut body = vec![0u8; length];
+                let _ = stream.read_exact(&mut body);
+                recorded
+                    .lock()
+                    .expect("service lock")
+                    .push(String::from_utf8_lossy(&body).into_owned());
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                );
+            }
+        });
+        Self { port, bodies }
+    }
+}
+
+/// A workload script that POSTs `body` as JSON to the loopback service through the gateway, with
+/// no `X-Amz-Target`, and prints `label=` and the status line.
+fn json_post_to_host_loopback(port: u16, label: &str, body: &str) -> String {
+    format!(
+        r#"{gateway_client}
+exec 3<>"/dev/tcp/$gateway_host/$gateway_port"
+printf 'POST http://host.box.internal:{port}/ HTTP/1.1\r\nHost: host.box.internal:{port}\r\n%sContent-Type: application/json\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n%s' "$proxy_authorization" '{body}' >&3
+IFS= read -r status <&3; printf '{label}=%s\n' "${{status%$'\r'}}"
+exec 3<&-"#,
+        gateway_client = fixture::BASH_GATEWAY_CLIENT,
+        length = body.len()
+    )
+}
+
+/// **A declared envelope lets a rule refuse one operation of a service that names its call only
+/// in its JSON body**, in a real box: the forbidden operation is refused on the same host and path
+/// that its sibling reaches, and only on the route that declares the envelope.
+#[test]
+fn a_declared_envelope_refuses_one_operation_by_name() {
+    if !fixture::namespace_launcher_is_usable() {
+        return;
+    }
+    let service = BodyService::start();
+    // A second service on the same host, whose route declares no envelope.
+    let plain = BodyService::start();
+    let policy = format!(
+        "{}\n\
+         permit(principal, action == Box::Action::\"net:connect\", resource)\n\
+         when {{ context.input.host == \"host.box.internal\" && context.input.port == {plain} }};\n\
+         permit(principal, action == Box::Action::\"http:request\", resource)\n\
+         when {{ context.input.host == \"host.box.internal\" && context.input.port == {plain} }};\n\
+         @id(\"orders.no-cancel\")\n\
+         forbid (principal, action == Box::Action::\"http:request\", resource)\n\
+         when {{ context.input has operation && context.input.operation == \"CancelOrder\" }};\n",
+        permit_egress_to("host.box.internal", service.port),
+        plain = plain.port
+    );
+    let box_ = Request::with_config(
+        "json-envelope",
+        &policy,
+        &format!(
+            "[egress.orders]\ndestinations = [\"host.box.internal:{}\"]\n\
+             [egress.orders.envelope]\noperation = \"Operation\"\nservice = \"Service\"\n\
+             input = \"Input\"\n",
+            service.port
+        ),
+    )
+    .expect();
+    let call = |operation: &str| {
+        format!(
+            r#"{{"Operation":"com.example#{operation}","Service":"com.example#Orders","Input":{{"orderId":"ORD-1"}}}}"#
+        )
+    };
+
+    let output = workload(
+        &box_,
+        &[
+            json_post_to_host_loopback(service.port, "GetOrder", &call("GetOrder")),
+            json_post_to_host_loopback(service.port, "CancelOrder", &call("CancelOrder")),
+            json_post_to_host_loopback(plain.port, "Undeclared", &call("CancelOrder")),
+        ]
+        .join("\n"),
+    );
+    assert_ran(&output);
+    assert_eq!(
+        stdout(&output),
+        "GetOrder=HTTP/1.1 200 OK\nCancelOrder=HTTP/1.1 403 Forbidden\n\
+         Undeclared=HTTP/1.1 200 OK",
+        "the forbidden operation is refused on the same host and path, and only where an \
+         envelope is declared: {output:?}"
+    );
+    assert_eq!(
+        *service.bodies.lock().expect("service lock"),
+        [call("GetOrder")],
+        "only the permitted call reaches the service"
+    );
+    assert_eq!(
+        *plain.bodies.lock().expect("service lock"),
+        [call("CancelOrder")],
+        "a body on a route with no envelope is never read as one"
+    );
+}
+
 /// A secret on `host.box.internal` with no port is refused before the box starts, because the
 /// plain request would carry the real secret to whatever process holds the port.
 #[test]
