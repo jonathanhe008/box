@@ -303,6 +303,17 @@ hand-off returns without waiting on the extension, so a slow extension drops fra
 a response. The copy is base64-encoded on the gateway's task as it is handed off, a cost the
 exchange pays whether or not the extension reads.
 
+An extension granted `context` declares the headers the box owns on its routes before the workload
+starts, and sets their values ([context items](../user/enterprise-extension.md#contextset)). The gateway asks
+its `ContextCapability` once per request, after the tap's copy, with the target the workload named
+and any backend. Its strips and sets join the credentials' edits in one fold, applied before the
+credentials compute a signature, so an `aws://` signature covers the context headers, a header both
+edit refuses the request as two credentials do, and each value is a `credentials::Secret` with its
+own response scrubber. The capability reads a snapshot and never waits on an extension. A value
+rides only TLS, or to `host.box.internal` when each matching route names it exactly with a port, as
+a credential does, and never to a backend a route re-routes to. A context edit never authorizes:
+policy decides the request as it would without it, and reads no header.
+
 One absolute upstream deadline covers request transmission and response receipt, with a default of
 300 seconds. Chunks do not reset it. A later timeout or framing error closes the unfinished response,
 so the workload can receive a processed prefix followed by an error. Box records the request outcome

@@ -1,14 +1,17 @@
 //! The HTTP/1.1 watcher of one relayed connection: it reads the bytes the relay carries, opens an
-//! invocation per request, and tells the tap what it read, and it never changes a byte.
+//! invocation per request, and tells the tap what it read; only a watcher that withholds headers
+//! changes a byte.
 //!
 //! | Item | Role |
 //! |---|---|
 //! | [`Watcher`] | one connection's request and response streams, and its open request |
+//! | [`Forward`] | what the relay writes for the caller's bytes a withholding watcher read |
 //! | `Framing` | how one body ends: a length, chunked coding, or the connection's close |
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::config::Withhold;
 use crate::invocation::Invocations;
 use crate::tap::Tap;
 
@@ -24,6 +27,32 @@ const MAXIMUM_LINE_BYTES: usize = 4 * 1024;
 /// Connections whose reading stopped on bytes the watcher could not read, across the process; a
 /// message names the first, then each power of two.
 static FALLBACKS: AtomicU64 = AtomicU64::new(0);
+
+/// Connections that withheld headers and were closed because their reading stopped, across the
+/// process; a message names the first, then each power of two.
+static CLOSED_WITHHOLDING: AtomicU64 = AtomicU64::new(0);
+
+/// What the relay writes for the caller's bytes it just read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Forward {
+    /// The bytes as they were read.
+    Same,
+    /// What the watcher put in the relay's buffer in their place, which may be nothing yet.
+    Rewritten,
+    /// Nothing: the relay ends the connection.
+    Close,
+}
+
+/// Why a connection's reading stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fallback {
+    /// A head or body the watcher could not read, which a message names.
+    Unreadable,
+    /// The agent accepted an upgrade or a `CONNECT`, so what follows is another protocol's.
+    Upgraded,
+    /// An upgrade or `CONNECT` the agent refused.
+    Refused,
+}
 
 /// How one body ends.
 #[derive(Debug, PartialEq, Eq)]
@@ -76,6 +105,8 @@ enum Chunk {
 struct Chunked {
     at: Chunk,
     line: Vec<u8>,
+    /// Whether a trailer line is refused rather than passed unread, as a withholding watcher must.
+    refuse_trailers: bool,
 }
 
 impl Chunked {
@@ -83,6 +114,7 @@ impl Chunked {
         Self {
             at: Chunk::Size,
             line: Vec::new(),
+            refuse_trailers: false,
         }
     }
 
@@ -97,6 +129,13 @@ impl Chunked {
                 Chunk::Size | Chunk::Trailer => {
                     let Some(end) = bytes[index..].iter().position(|&byte| byte == b'\n') else {
                         self.line.extend_from_slice(&bytes[index..]);
+                        // No byte of a trailer field passes, even one the next read would refuse.
+                        if self.at == Chunk::Trailer
+                            && self.refuse_trailers
+                            && !b"\r".starts_with(&self.line)
+                        {
+                            return Err("a chunked request carries a trailer field".to_string());
+                        }
                         if self.line.len() > MAXIMUM_LINE_BYTES {
                             return Err("a chunk-size or trailer line is over 4 KiB".to_string());
                         }
@@ -114,6 +153,9 @@ impl Chunked {
                     if self.at == Chunk::Trailer {
                         if line.is_empty() {
                             return Ok(Some(index));
+                        }
+                        if self.refuse_trailers {
+                            return Err("a chunked request carries a trailer field".to_string());
                         }
                         continue;
                     }
@@ -332,6 +374,44 @@ impl Reading {
     }
 }
 
+/// `head`, a whole request head as the caller sent it, without each header line whose name
+/// `withheld` holds, ASCII case ignored. The empty lines before the request line, the request line,
+/// and every other line pass byte for byte. [`parse_head`] refuses a folded line, a space before a
+/// colon, and a name that is not a token, so each header is one line that starts with its name and
+/// a colon.
+fn without_lines(head: &[u8], withheld: &[String]) -> Vec<u8> {
+    let blank = |line: &[u8]| line == b"\r\n";
+    let mut kept = Vec::with_capacity(head.len());
+    let mut lines = head.split_inclusive(|&byte| byte == b'\n');
+    for line in lines.by_ref() {
+        kept.extend_from_slice(line);
+        if !blank(line) {
+            break;
+        }
+    }
+    for line in lines {
+        let name = line.split(|&byte| byte == b':').next().unwrap_or_default();
+        let dropped = !blank(line)
+            && withheld
+                .iter()
+                .any(|withheld| withheld.as_bytes().eq_ignore_ascii_case(name));
+        if !dropped {
+            kept.extend_from_slice(line);
+        }
+    }
+    kept
+}
+
+/// A request head split from the headers withheld from it.
+struct Split {
+    /// The head the agent reads.
+    head: Head,
+    /// Each withheld header's name and value.
+    inbound: Vec<(String, String)>,
+    /// The head's bytes without the withheld lines, when any were withheld.
+    rewritten: Option<Vec<u8>>,
+}
+
 /// What a request asks of its connection beyond one exchange.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Asks {
@@ -363,6 +443,9 @@ enum State {
     },
     /// Bytes alone: the connection was upgraded, tunnelled, or could not be read as HTTP.
     Bytes,
+    /// The caller's next byte ends the connection: a watcher that withholds headers can no longer
+    /// read the caller's bytes, or waits for the agent to answer an upgrade.
+    Refused,
 }
 
 /// One connection's HTTP/1.1 reading.
@@ -377,11 +460,19 @@ pub(crate) struct Watcher {
     bytes_because: Option<String>,
     /// Whether this connection counts in the registry as one whose requests no id can name.
     unknown: bool,
+    /// The headers withheld from each request head, and who receives them; `None` withholds none.
+    withhold: Option<Arc<Withhold>>,
 }
 
 impl Watcher {
-    /// The watcher of one connection relayed to the agent's `port`.
-    pub(crate) fn new(port: u16, invocations: Arc<Invocations>, tap: Option<Arc<dyn Tap>>) -> Self {
+    /// The watcher of one connection relayed to the agent's `port`, which withholds the headers
+    /// `withhold` names, if any.
+    pub(crate) fn new(
+        port: u16,
+        invocations: Arc<Invocations>,
+        tap: Option<Arc<dyn Tap>>,
+        withhold: Option<Arc<Withhold>>,
+    ) -> Self {
         Self {
             port,
             invocations,
@@ -391,27 +482,76 @@ impl Watcher {
             exchange: None,
             bytes_because: None,
             unknown: false,
+            withhold,
         }
     }
 
-    /// Read `bytes` the caller sent, before the relay writes them to the agent.
+    /// Read `bytes` the caller sent, before the relay writes them to the agent unchanged.
+    #[cfg(test)]
     pub(crate) fn requested(&mut self, bytes: &[u8]) {
+        assert!(self.withhold.is_none(), "a withholding watcher rewrites");
+        self.read_request(bytes, None);
+    }
+
+    /// Read `bytes` the caller sent, and say what the relay writes to the agent in their place.
+    ///
+    /// A watcher that withholds nothing answers [`Forward::Same`]. One that withholds headers puts
+    /// what the agent may read into `out`, a head only once it is whole and without its withheld
+    /// lines, and answers [`Forward::Rewritten`], or [`Forward::Close`] once the caller's bytes can
+    /// no longer be read.
+    pub(crate) fn forward(&mut self, bytes: &[u8], out: &mut Vec<u8>) -> Forward {
+        if self.withhold.is_none() {
+            self.read_request(bytes, None);
+            return Forward::Same;
+        }
+        if self.read_request(bytes, Some(out)) {
+            Forward::Rewritten
+        } else {
+            out.clear();
+            Forward::Close
+        }
+    }
+
+    /// Read `bytes` the caller sent, copying what the agent may read into `out` when it is given;
+    /// `false` when the connection must end.
+    fn read_request(&mut self, bytes: &[u8], mut out: Option<&mut Vec<u8>>) -> bool {
         let mut carried;
         let mut bytes = bytes;
         while !bytes.is_empty() {
             match std::mem::replace(&mut self.request, State::Bytes) {
-                State::Bytes => return,
+                State::Bytes => {
+                    if let Some(out) = out {
+                        out.extend_from_slice(bytes);
+                    }
+                    return true;
+                }
+                State::Refused => {
+                    self.request = State::Refused;
+                    self.closing("the caller sent bytes the box could not read as HTTP/1.1");
+                    return false;
+                }
                 State::Head(mut reading) => match reading.read(bytes, true) {
-                    Err(reason) => return self.relay_bytes(reason),
+                    Err(reason) => return self.stop_reading(reason),
                     Ok(None) => {
                         self.request = State::Head(reading);
-                        return;
+                        return true;
                     }
                     Ok(Some((length, head))) => {
                         carried = reading.buffer.split_off(length);
                         bytes = &carried;
-                        if let Err(reason) = self.begin(&head) {
-                            return self.relay_bytes(reason);
+                        let Split {
+                            head,
+                            inbound,
+                            rewritten,
+                        } = match self.withheld_from(head, &reading.buffer) {
+                            Ok(split) => split,
+                            Err(reason) => return self.stop_reading(reason),
+                        };
+                        if let Err(reason) = self.begin(&head, &inbound) {
+                            return self.stop_reading(reason);
+                        }
+                        if let Some(out) = out.as_deref_mut() {
+                            out.extend_from_slice(rewritten.as_deref().unwrap_or(&reading.buffer));
                         }
                     }
                 },
@@ -430,16 +570,22 @@ impl Watcher {
                         offset += payload.len() as u64;
                     });
                     match read {
-                        Err(reason) => return self.relay_bytes(reason),
+                        Err(reason) => return self.stop_reading(reason),
                         Ok(None) => {
+                            if let Some(out) = out {
+                                out.extend_from_slice(bytes);
+                            }
                             self.request = State::Body {
                                 invocation,
                                 framing,
                                 offset,
                             };
-                            return;
+                            return true;
                         }
                         Ok(Some(used)) => {
+                            if let Some(out) = out.as_deref_mut() {
+                                out.extend_from_slice(&bytes[..used]);
+                            }
                             bytes = &bytes[used..];
                             self.request_done();
                         }
@@ -447,6 +593,83 @@ impl Watcher {
                 }
             }
         }
+        true
+    }
+
+    /// Stop reading the caller's bytes as HTTP for `reason`, a head or body the watcher could not
+    /// read; `false` when the connection must end because the watcher withholds headers.
+    fn stop_reading(&mut self, reason: String) -> bool {
+        let withholding = self.withhold.is_some();
+        if withholding {
+            self.closing(&reason);
+        }
+        self.relay_bytes(reason, Fallback::Unreadable);
+        !withholding
+    }
+
+    /// Say, at the first and then at each power of two, that a connection that withholds headers
+    /// is closed for `reason`.
+    fn closing(&self, reason: &str) {
+        let count = CLOSED_WITHHOLDING.fetch_add(1, Ordering::Relaxed) + 1;
+        if count.is_power_of_two() {
+            diagnostics::diag!(
+                B0706,
+                "[ingress] a connection to the agent's port {} is closed, because it withholds \
+                 request headers and {reason} ({count} such connections so far)",
+                self.port
+            );
+        }
+    }
+
+    /// `head` without the headers this watcher withholds, their values, and the bytes of `raw`,
+    /// the head as the caller sent it, without their lines; no bytes when nothing was withheld. A
+    /// withheld header sent twice refuses the head.
+    fn withheld_from(&self, mut head: Head, raw: &[u8]) -> Result<Split, String> {
+        let unsplit = |head| Split {
+            head,
+            inbound: Vec::new(),
+            rewritten: None,
+        };
+        let Some(withhold) = &self.withhold else {
+            return Ok(unsplit(head));
+        };
+        let (removed, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut head.headers)
+            .into_iter()
+            .partition(|(name, _)| withhold.names.contains(name));
+        head.headers = kept;
+        if removed.is_empty() {
+            return Ok(unsplit(head));
+        }
+        let rewritten = without_lines(raw, &withhold.names);
+        // The rewritten head must read as the same request less exactly the withheld headers, or a
+        // value could reach the agent through a spelling this watcher did not see.
+        match Reading::default().read(&rewritten, true) {
+            Ok(Some((length, reread)))
+                if length == rewritten.len()
+                    && reread.method == head.method
+                    && reread.path == head.path
+                    && reread.headers == head.headers => {}
+            _ => {
+                return Err(
+                    "a request head could not be rewritten without its withheld headers".into(),
+                );
+            }
+        }
+        let mut inbound: Vec<(String, String)> = Vec::with_capacity(removed.len());
+        for (name, value) in removed {
+            // A token header has one value, and joining two would hand on one that is neither.
+            if inbound.iter().any(|(held, _)| *held == name) {
+                return Err(format!(
+                    "the withheld header `{name}` was sent more than once"
+                ));
+            }
+            inbound.push((name, value));
+        }
+        Ok(Split {
+            head,
+            inbound,
+            rewritten: Some(rewritten),
+        })
     }
 
     /// Read `bytes` the agent sent, before the relay writes them to the caller.
@@ -455,9 +678,9 @@ impl Watcher {
         let mut bytes = bytes;
         while !bytes.is_empty() {
             match std::mem::replace(&mut self.response, State::Bytes) {
-                State::Bytes => return,
+                State::Bytes | State::Refused => return,
                 State::Head(mut reading) => match reading.read(bytes, false) {
-                    Err(reason) => return self.relay_bytes(reason),
+                    Err(reason) => return self.relay_bytes(reason, Fallback::Unreadable),
                     Ok(None) => {
                         self.response = State::Head(reading);
                         return;
@@ -466,7 +689,7 @@ impl Watcher {
                         carried = reading.buffer.split_off(length);
                         bytes = &carried;
                         if let Err(reason) = self.answer(&head) {
-                            return self.relay_bytes(reason);
+                            return self.relay_bytes(reason, Fallback::Unreadable);
                         }
                     }
                 },
@@ -475,7 +698,7 @@ impl Watcher {
                     mut framing,
                     offset,
                 } => match framing.feed(bytes, &mut |_| {}) {
-                    Err(reason) => return self.relay_bytes(reason),
+                    Err(reason) => return self.relay_bytes(reason, Fallback::Unreadable),
                     Ok(None) => {
                         self.response = State::Body {
                             invocation,
@@ -506,12 +729,12 @@ impl Watcher {
         }
     }
 
-    /// Open an invocation for the request `head`, and read its body next.
-    fn begin(&mut self, head: &Head) -> Result<(), String> {
+    /// Open an invocation for the request `head`, hand the receiver `inbound`, the values withheld
+    /// from it, and read its body next.
+    fn begin(&mut self, head: &Head, inbound: &[(String, String)]) -> Result<(), String> {
         if self.exchange.is_some() {
             return Err("a request was sent before the one before it was answered".to_string());
         }
-        let invocation = self.invocations.begin();
         let asks = if head.method.eq_ignore_ascii_case("CONNECT") {
             Asks::Tunnel
         } else if head.values("upgrade").next().is_some()
@@ -524,6 +747,24 @@ impl Watcher {
         } else {
             Asks::Nothing
         };
+        // What follows an accepted tunnel or an upgrade other than a WebSocket can carry more
+        // requests, such as HTTP/2 after `h2c`, whose headers this watcher could not withhold.
+        if self.withhold.is_some()
+            && (asks == Asks::Tunnel
+                || (asks == Asks::Upgrade && head.tokens("upgrade") != ["websocket"]))
+        {
+            return Err(
+                "a CONNECT, or an upgrade to a protocol other than WebSocket, was sent".into(),
+            );
+        }
+        let invocation = self.invocations.begin();
+        // The values reach their receiver before the tap hears of the request, and the tap reads
+        // only the headers the agent reads.
+        if let Some(withhold) = &self.withhold
+            && !inbound.is_empty()
+        {
+            withhold.to.withheld(&invocation, inbound);
+        }
         if let Some(tap) = &self.tap {
             tap.request(&invocation, &head.method, &head.path, &head.headers);
         }
@@ -540,7 +781,11 @@ impl Watcher {
         });
         match head.framing(Framing::Length(0))? {
             Framing::Length(0) => self.request_done(),
-            framing => {
+            mut framing => {
+                // A trailer field could carry a withheld header past the head.
+                if let Framing::Chunked(chunked) = &mut framing {
+                    chunked.refuse_trailers = self.withhold.is_some();
+                }
                 self.request = State::Body {
                     invocation,
                     framing,
@@ -581,7 +826,7 @@ impl Watcher {
         if let Some(reason) = switched {
             // The other protocol may carry requests of its own, so the one that asked for it
             // ends here and names none of them.
-            self.relay_bytes(reason.to_string());
+            self.relay_bytes(reason.to_string(), Fallback::Upgraded);
             if let Some(exchange) = self.exchange.take() {
                 self.close(&exchange.invocation);
             }
@@ -592,6 +837,7 @@ impl Watcher {
                 // The requests that follow are this protocol's again, but the watcher stopped.
                 self.relay_bytes(
                     "an upgrade or CONNECT request was answered without one".to_string(),
+                    Fallback::Refused,
                 );
                 return Ok(());
             }
@@ -612,6 +858,7 @@ impl Watcher {
             self.relay_bytes(
                 "a final response answered an `Expect: 100-continue` request before its body"
                     .to_string(),
+                Fallback::Unreadable,
             );
             return Ok(());
         }
@@ -635,11 +882,14 @@ impl Watcher {
 
     /// The open request was read in full; what follows an upgrade or `CONNECT` request is the
     /// other protocol's, or the next request once it is refused, so it ends the request's reading.
+    /// A watcher that withholds headers refuses those bytes until the agent accepts the upgrade.
     fn request_done(&mut self) {
         if let Some(exchange) = &mut self.exchange {
             exchange.request_done = true;
             self.request = if exchange.asks == Asks::Nothing {
                 State::Head(Reading::default())
+            } else if self.withhold.is_some() {
+                State::Refused
             } else {
                 State::Bytes
             };
@@ -668,17 +918,27 @@ impl Watcher {
 
     fn close(&self, invocation: &str) {
         self.invocations.end(invocation);
+        if let Some(withhold) = &self.withhold {
+            withhold.to.closed(invocation);
+        }
         if let Some(tap) = &self.tap {
             tap.close(invocation, self.bytes_because.as_deref());
         }
     }
 
     /// Relay the rest of the connection as bytes alone, for `reason`; its requests can't be named,
-    /// so no decision in the box is stamped while it lives.
-    fn relay_bytes(&mut self, reason: String) {
-        self.request = State::Bytes;
+    /// so no decision in the box is stamped while it lives. A watcher that withholds headers
+    /// refuses the caller's further bytes instead, which ends the connection, except after an
+    /// upgrade the agent accepted.
+    fn relay_bytes(&mut self, reason: String, fallback: Fallback) {
+        let refused = self.withhold.is_some() && fallback != Fallback::Upgraded;
+        self.request = if refused {
+            State::Refused
+        } else {
+            State::Bytes
+        };
         self.response = State::Bytes;
-        if !self.unknown {
+        if !refused && !self.unknown {
             self.unknown = true;
             self.invocations.unread(self.port, Some(&reason));
             let count = FALLBACKS.fetch_add(1, Ordering::Relaxed) + 1;

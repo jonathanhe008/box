@@ -77,6 +77,13 @@ impl Invocations {
         }
     }
 
+    /// Whether `id` is open now.
+    pub fn is_open(&self, id: &str) -> bool {
+        self.open
+            .lock()
+            .is_ok_and(|open| open.ids.iter().any(|held| held == id))
+    }
+
     /// Mint an id and hold it open: `inv-`, 12 hex digits of milliseconds since the epoch, then 16
     /// of a keyed hash of a counter, so ids sort by time and never repeat in a run.
     pub(crate) fn begin(&self) -> String {
@@ -154,7 +161,9 @@ mod tests {
         assert_eq!(invocations.only(), Some(first.clone()));
         let second = invocations.begin();
         assert_eq!(invocations.only(), None, "two are open");
+        assert!(invocations.is_open(&first) && invocations.is_open(&second));
         invocations.end(&first);
+        assert!(!invocations.is_open(&first));
         assert_eq!(invocations.only(), Some(second.clone()));
         invocations.end(&second);
         invocations.end(&second);

@@ -9,7 +9,7 @@ use super::RequestMode;
 use crate::boundary::{InterceptedRequest, InterceptedResponse, Mutation, Target};
 
 /// The `accept-encoding` every credentialed request carries.
-const IDENTITY_ENCODING: &str = "identity";
+pub(super) const IDENTITY_ENCODING: &str = "identity";
 
 /// The credential-injection capability.
 pub struct CredentialCapability {

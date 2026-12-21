@@ -712,6 +712,9 @@ pub(crate) struct HostedBox {
     /// The extensions' ingress tap, when this run has extensions.
     ingress_tap: Option<Arc<dyn ingress::Tap>>,
 
+    /// Where an HTTP ingress hands the headers it withholds from the agent.
+    withheld: Arc<dyn ingress::Withheld>,
+
     /// What this run's boundary reads. Plain data, so its position carries nothing.
     attachment: Attachment,
 
@@ -870,6 +873,17 @@ impl HostedBox {
             move |port, reason| collector.control(unread_connection(port, reason))
         }));
         let ingress_tap = extensions.map(super::extensions::ExtensionHub::ingress_tap);
+        // Where an ingress hands the headers it withholds: the extensions granted `context`, or,
+        // with no extension, one record of each name and its digest.
+        let withheld = extensions.map_or_else(
+            || {
+                super::extensions::context::record_withheld(
+                    &collector,
+                    super::extensions::context::KeyedDigest::new(),
+                )
+            },
+            super::extensions::ExtensionHub::withheld,
+        );
         let recorder = telemetry::DecisionRecorder::over(
             Arc::clone(&collector),
             policy_decisions,
@@ -985,6 +999,8 @@ impl HostedBox {
                 dns_overrides: host_loopback_overrides(),
                 // The extensions' egress tap, on the hosts they asked for.
                 exchange_tap: extensions.map(|hub| hub.exchange_tap(Arc::clone(&invocations))),
+                // The headers the extension's context items set on their routes.
+                context: extensions.map(|hub| hub.context(Arc::clone(&invocations))),
                 ..MitmConfig::default()
             },
             capabilities,
@@ -1177,6 +1193,7 @@ impl HostedBox {
             _collector: collector,
             invocations,
             ingress_tap,
+            withheld,
             attachment,
             approved,
             _record: published,
@@ -1185,17 +1202,21 @@ impl HostedBox {
     }
 
     /// `config`, reading each connection as HTTP when `http` says so: its requests open
-    /// invocations in this run's registry, and the extensions' ingress tap sees them.
+    /// invocations in this run's registry, and the extensions' ingress tap sees them. The headers
+    /// `withhold` names are removed from each request head, and their values handed on.
     pub(crate) fn ingress_config(
         &self,
         config: ingress::IngressConfig,
         http: bool,
+        withhold: Vec<String>,
     ) -> ingress::IngressConfig {
-        if http {
+        let config = if http {
             config.http(Arc::clone(&self.invocations), self.ingress_tap.clone())
         } else {
             config
-        }
+        };
+        // A list without HTTP mode refuses the relay's start; the configuration refuses it first.
+        config.withhold(withhold, Arc::clone(&self.withheld))
     }
 
     /// Open the authority for this box, over its own stored text and nothing else.

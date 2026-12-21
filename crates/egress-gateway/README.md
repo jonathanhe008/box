@@ -15,13 +15,14 @@ operators inspecting egress decisions.
 
 ## Public Interface
 
-The crate root is the complete public API — 42 names, 36 unconditional and 6
+The crate root is the complete public API — 46 names, 39 unconditional and 7
 behind the `tls-intercept` feature:
 
 | Area | Items |
 |---|---|
 | Audit values | `AuditDecision`, `EgressDecision`, `RequestId` |
 | Boundary values | `HeaderMap`, `InterceptedRequest`, `InterceptedResponse`, `Mutation`, `MutationTarget`, `Target` |
+| Context headers | `ContextCapability`, `ContextEdits`, `KeyedDigest`, `refused_context_header` |
 | Credential mutators | `CapabilitySet`, `CredentialCapability` |
 | Host spelling | `is_bindable_host`, `normalize_host` |
 | Effect lifecycle | `EffectAttempt`, `EffectInterceptor`, `EffectOutcome`, `EffectPermit`, `McpFrame`, `McpListReply`, `McpSource`, `ReplyObserver` |
@@ -33,8 +34,8 @@ behind the `tls-intercept` feature:
 
 `AuditDecision` is the one renamed export: the item is `audit::Decision`.
 
-The default adapter items are available with the default-on `tls-intercept`
-feature.
+The default adapter items and `KeyedDigest` are available with the default-on
+`tls-intercept` feature.
 
 ## Authorization
 
@@ -245,7 +246,7 @@ fn start() -> egress_gateway::Result<MitmHandle> {
 
 `EffectAttempt` is `#[non_exhaustive]`, so an implementation needs a wildcard arm.
 
-`MitmConfig` has fourteen fields:
+`MitmConfig` has fifteen fields:
 
 | Field | Type | Default |
 |---|---|---|
@@ -263,6 +264,7 @@ fn start() -> egress_gateway::Result<MitmHandle> {
 | `backends` | `Vec<(DestinationPattern, BackendDial)>` | empty |
 | `upgrade_http` | `Vec<String>` | empty |
 | `exchange_tap` | `Option<Arc<dyn ExchangeTap>>` | `None` |
+| `context` | `Option<Arc<dyn ContextCapability>>` | `None` |
 
 `unix_socket_path` selects the transport. `None` binds a localhost `TcpListener`
 at `bind_addr`; `Some(path)` binds only a `UnixListener`, at mode `0600`, and
@@ -310,6 +312,16 @@ as the workload sent it, before any capability edit, without `authorization`,
 capability edits, and with at most 1 MiB of body, once its effect is claimed; then, once the response's release is claimed, an
 `ExchangeObserver` gets the response head, each body chunk after redaction, and the
 `ExchangeOutcome`. Every call must return without waiting.
+
+`context` is asked once per request, after the `exchange_tap` copy, with the target the workload
+named and the backend a route re-routes it to. `ContextCapability::on_request` returns
+`ContextEdits`: header strips, header sets whose values are `credentials::Secret`s, the routes that
+matched, and a note for the allow decision; or the reason the request is refused, which answers
+`403` and becomes the decision's reason. The edits pass the credentials' fold before their
+signature, so a header both edit refuses the request, and each set value is scrubbed from the
+response. The gateway refuses an edit of a name `refused_context_header` reserves, a set on a
+re-routed request, and a set on a plaintext leg unless it goes to `host.box.internal` and every
+matching route names that host exactly, with a port. A context edit never authorizes.
 
 `dns_overrides` maps a host to one address with no DNS lookup; policy decides the host before the
 map and the mapped address after it. A credential-matched plain `http://` request is refused,

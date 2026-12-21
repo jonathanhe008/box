@@ -12,6 +12,7 @@ mod boundary;
 mod capability;
 #[cfg(feature = "tls-intercept")]
 mod client;
+mod context;
 mod effect;
 mod error;
 mod intercept;
@@ -28,6 +29,9 @@ pub use boundary::{
     HeaderMap, InterceptedRequest, InterceptedResponse, Mutation, MutationTarget, Target,
 };
 pub use capability::{CapabilitySet, CredentialCapability, is_bindable_host, normalize_host};
+#[cfg(feature = "tls-intercept")]
+pub use context::KeyedDigest;
+pub use context::{ContextCapability, ContextEdits, refused_context_header};
 pub use effect::{
     EffectAttempt, EffectInterceptor, EffectOutcome, EffectPermit, McpFrame, McpListReply,
     McpSource, ReplyObserver,

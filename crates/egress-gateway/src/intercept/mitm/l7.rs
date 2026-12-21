@@ -114,6 +114,16 @@ fn backend_host_header(dial: &BackendDial) -> String {
     }
 }
 
+/// Whether `route` names the reserved loopback host exactly, with an explicit port.
+fn names_host_loopback_with_a_port(route: &credentials::DestinationPattern) -> bool {
+    let written = route.as_written();
+    let authority = written.split('/').next().unwrap_or_default();
+    authority
+        .strip_prefix(super::HOST_LOOPBACK_NAME)
+        .and_then(|rest| rest.strip_prefix(':'))
+        .is_some_and(|port| !port.is_empty())
+}
+
 /// Run the request and response legs, and return the response for the workload. `revalidate`
 /// re-checks the CONNECT binding after the credential edit; plain HTTP passes a no-op.
 #[allow(clippy::too_many_arguments)]
@@ -250,7 +260,59 @@ async fn run_l7_legs(
         };
         (copied, path)
     });
-    let mut response_checks = match state.controls.apply_exchange_request(&mut req) {
+    // The box's context headers, read after the tap's copy, so no copy holds a value, and applied
+    // with the credentials' edits, before the credentials compute a signature over them.
+    let rerouted = backend.map(|dial| {
+        let mut target = Target::new(dial.host.as_str(), dial.port);
+        target.path = format!("{}{}", dial.path_prefix, req.target.path);
+        target
+    });
+    let context = match state.config.context.as_deref() {
+        None => None,
+        Some(context) => {
+            match crate::context::context_edits(context, &req.target, rerouted.as_ref()) {
+                Ok(checked) => Some(checked),
+                Err(reason) => {
+                    return Ok(refuse(
+                        &reason,
+                        WorkloadResponse::refusal(403, b"blocked by egress context"),
+                    ));
+                }
+            }
+        }
+    };
+    if let Some(checked) = context.as_ref().filter(|checked| checked.sets_any()) {
+        // A re-route sends the request to a party the context route does not name. The capability
+        // is told of the backend and refuses first; this holds whatever a capability answers.
+        if backend.is_some() {
+            return Ok(refuse(
+                "context refused: the destination is re-routed to a backend, and a context value \
+                 goes only to the destination its route names",
+                WorkloadResponse::refusal(403, b"context not permitted on a re-routed request"),
+            ));
+        }
+        // A value rides only TLS. The one exception is the credentials': the reserved loopback
+        // name, mapped to loopback, when each matching route names it exactly, with a port
+        // (docs/design/decisions.md#a-secret-rides-only-tls).
+        let stays_on_host_loopback = state.is_mapped_host_loopback(&connect.host, backend)
+            && !checked.routes.is_empty()
+            && checked.routes.iter().all(names_host_loopback_with_a_port);
+        if !upstream_tls && !stays_on_host_loopback {
+            return Ok(refuse(
+                "context refused: a context header would leave on a plaintext request; a context \
+                 value must ride TLS",
+                WorkloadResponse::refusal(403, b"context not permitted on a plaintext request"),
+            ));
+        }
+    }
+    let context_note = context.as_ref().and_then(|checked| checked.note.clone());
+    let applied = match context {
+        Some(checked) => state
+            .controls
+            .apply_exchange_request_with_context(&mut req, checked),
+        None => state.controls.apply_exchange_request(&mut req),
+    };
+    let mut response_checks = match applied {
         Ok(response_checks) => response_checks,
         Err(reason) => {
             return Ok(refuse(
@@ -263,9 +325,14 @@ async fn run_l7_legs(
     let tapped = tapped.map(|(copied, path)| (copied.without_edited(&req.headers), path));
 
     // A capability may annotate this allow — an advisory credential injection records that a secret
-    // was attached against an absent or unrecognised placeholder. Journalled on the allow decision
-    // below, so the injection is reconstructable (destination, reason, and requester correlation).
-    let allow_reason = req.advisory_note.take().unwrap_or_default();
+    // was attached against an absent or unrecognised placeholder, and a context header names the
+    // item it came from. Journalled on the allow decision below, so the injection is
+    // reconstructable (destination, reason, and requester correlation).
+    let allow_reason = [req.advisory_note.take(), context_note]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join("; ");
 
     // Serialize the fully mutated request before claiming its effect permit.
     // The target the upstream receives. A backend may prepend a path prefix, so the agent's
@@ -1108,6 +1175,31 @@ fn validate_request_binding(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// **A context value rides plaintext only on a route that names the host loopback exactly,
+    /// with a port**: no wildcard, no portless route, and no other host.
+    #[test]
+    fn only_an_exact_host_loopback_route_with_a_port_takes_plaintext() {
+        let route = |text: &str| credentials::DestinationPattern::parse(text).unwrap();
+        assert!(names_host_loopback_with_a_port(&route(
+            "host.box.internal:8080"
+        )));
+        assert!(names_host_loopback_with_a_port(&route(
+            "host.box.internal:8080/v1/"
+        )));
+        for refused in [
+            "host.box.internal",
+            "host.box.internal/v1/",
+            "*.box.internal:8080",
+            "other.box.internal:8080",
+            "host.box.internal.example:8080",
+        ] {
+            assert!(
+                !names_host_loopback_with_a_port(&route(refused)),
+                "{refused}"
+            );
+        }
+    }
 
     #[test]
     fn catalog_endpoint_identity_separates_scheme_authority_path_and_query() {

@@ -347,13 +347,13 @@ A control-plane record states one change to the authority this box holds. The sc
 
 | Key | Value |
 |---|---|
-| `strands.box.control.operation` | `policy_installed`, `policy_refused`, `schema_installed`, `discovery_complete`, `box_started`, `workload_started`, `box_stopped`, `secret_fetched`, `extension_started`, `extension_stopped`, `ingress_unread`, or `ingress_unread_closed` |
+| `strands.box.control.operation` | `policy_installed`, `policy_refused`, `schema_installed`, `discovery_complete`, `box_started`, `workload_started`, `box_stopped`, `secret_fetched`, `extension_started`, `extension_stopped`, `ingress_unread`, `ingress_unread_closed`, `context_set`, `context_cleared`, or `context_withheld` |
 | `strands.box.control.outcome` | `ok`, or `refused` |
 | `strands.box.control.subject` | what the operation was about |
 | `strands.box.control.reason` | why a refusal happened |
 | `strands.box.control.detail` | further text the operation carries |
 | `strands.box.control.enforcement` | on `policy_installed`, how the policy's verdicts apply: `enforce` or `log_only` |
-| `strands.box.control.digest` | on `policy_installed`, the SHA-256 of each policy source's text, as `sha256:` and lowercase hex, comma-separated in the order the subject names the sources. Absent when no policy source is composed. On `extension_started`, the SHA-256 of the extension's program file |
+| `strands.box.control.digest` | on `policy_installed`, the SHA-256 of each policy source's text, as `sha256:` and lowercase hex, comma-separated in the order the subject names the sources. Absent when no policy source is composed. On `extension_started`, the SHA-256 of the extension's program file. On `context_set`, the [keyed digest](enterprise-extension.md#context-records) of the item's value, `hmac-sha256:` and lowercase hex, and on `context_withheld`, of each withheld value, in the order the detail names the headers |
 | `strands.box.control.origin` | on a `policy_installed` or `policy_refused` record an extension's `policy/set` or `policy/remove` caused, the source that changed, as `<extension>/<name>` |
 | `strands.box.control.origin_version` | with `strands.box.control.origin`, the version `policy/set` gave it. Absent on a removal |
 
@@ -401,6 +401,13 @@ port, such as `port 8080`, and the detail is the reason, such as
 `the connection was upgraded`. An `ingress_unread_closed` record, with the same subject, states
 that one such connection closed. Stamping is off while more `ingress_unread` than
 `ingress_unread_closed` records are open.
+
+A `context_set` record states one [context item](enterprise-extension.md#contextset) an extension declared
+or set, or one Box refused: its id as the subject, the digest of a value, and a detail with its
+header, routes, invocation, expiry, requirement, provenance, and extension. A `context_cleared` record
+states one item cleared. A `context_withheld` record states the headers an
+[ingress withheld](config.md#withhold) from one request, with the invocation as the subject. No
+context record carries a value.
 
 ## Reading a records file
 
