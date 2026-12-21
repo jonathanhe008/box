@@ -4,7 +4,7 @@
 //! | Promise | Test |
 //! |---|---|
 //! | A denied action reaches the extension's fd 3 as a decision frame | `an_extension_receives_each_decision_with_its_fields` |
-//! | `initialize` grants `feed`, `policy`, `ingress`, and `egress`, and refuses every other capability by name | `an_extension_receives_each_decision_with_its_fields` |
+//! | `initialize` grants `feed`, `policy`, `ingress`, `egress`, and `context`, and refuses every other capability by name | `an_extension_receives_each_decision_with_its_fields` |
 //! | An HTTP ingress relays bytes exactly, names each request, taps it, and stamps a decision only while one request is open | `an_http_ingress_names_each_request_and_taps_it_byte_for_byte` |
 //! | A stalled tap reader loses ingress bytes, counts them, and never slows the relay | `a_stalled_tap_reader_loses_ingress_bytes_and_never_slows_the_relay` |
 //! | A required extension that never sends `initialized` refuses the box, and no workload starts | `a_required_extension_that_never_sends_initialized_starts_no_workload` |
@@ -17,6 +17,7 @@
 //! | A forbid source denies, and each decision names its source, version, and digest | `an_extension_source_denies_and_each_decision_names_it` |
 //! | A forbid source outlives the extension that set it | `a_stopped_extensions_source_stays_in_force` |
 //! | A `permit` in a source is refused | `a_permit_in_an_extension_source_is_refused` |
+//! | A withheld inbound header never reaches the agent, reaches the route an extension sets it on for its invocation, and no value is written anywhere | `a_withheld_inbound_header_reaches_its_route_and_never_the_agent` |
 //!
 //! The suite writes its own `box.toml` rather than the fixture's, because the fixture's creating run
 //! runs `true(1)`, which some build images ship as a script.
@@ -1141,6 +1142,17 @@ fn http_box(
     keys: &str,
     env: &[(&str, &str)],
 ) -> (Probed, std::net::TcpStream, Running, u16) {
+    http_box_with(command, policy, keys, env, "")
+}
+
+/// [`http_box`], with `ingress` added to its `[[agent.ingress]]` entry.
+fn http_box_with(
+    command: &[&str],
+    policy: &str,
+    keys: &str,
+    env: &[(&str, &str)],
+    ingress: &str,
+) -> (Probed, std::net::TcpStream, Running, u16) {
     let port = WORKLOAD_PORT.to_string();
     ready_on_free_port(|listen| {
         let probed = Probed::running(
@@ -1150,7 +1162,7 @@ fn http_box(
             &format!(
                 "{keys}\n\n[experimental-features]\ningress = true\n\n[[agent.ingress]]\n\
                  listen = \"127.0.0.1:{listen}\"\nworkload_port = {WORKLOAD_PORT}\n\
-                 protocol = \"http\"\n"
+                 protocol = \"http\"\n{ingress}"
             ),
             env,
         );
@@ -1937,4 +1949,318 @@ fn an_http_ingress_stamps_decisions_with_no_extension() {
         ],
         "{text}"
     );
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// Context: a withheld inbound header, set by an extension on an egress route.
+// ═══════════════════════════════════════════════════════════════════════════════
+
+/// A plain-HTTP service on the operator's loopback that answers `200` and keeps each request head
+/// it receives. Answers its port and the heads.
+fn head_service() -> (u16, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    use std::io::{Read as _, Write as _};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind the service");
+    let port = listener.local_addr().expect("an address").port();
+    let heads = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let recorded = std::sync::Arc::clone(&heads);
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") && stream.read(&mut byte).unwrap_or(0) == 1 {
+                head.push(byte[0]);
+            }
+            if !head.is_empty() {
+                recorded
+                    .lock()
+                    .expect("the heads")
+                    .push(String::from_utf8_lossy(&head).into_owned());
+            }
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        }
+    });
+    (port, heads)
+}
+
+/// Each value of header `name` in the request `head`, in order.
+fn head_values(head: &str, name: &str) -> Vec<String> {
+    head.lines()
+        .filter_map(|line| line.split_once(':'))
+        .filter(|(held, _)| held.trim().eq_ignore_ascii_case(name))
+        .map(|(_, value)| value.trim().to_string())
+        .collect()
+}
+
+/// Every file under `directory`, recursively.
+fn files_under(directory: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(directory).into_iter().flatten().flatten() {
+        let path = entry.path();
+        match entry.file_type() {
+            Ok(kind) if kind.is_dir() => found.extend(files_under(&path)),
+            Ok(kind) if kind.is_file() => found.push(path),
+            _ => {}
+        }
+    }
+    found
+}
+
+/// **A withheld inbound header never reaches the agent, and reaches the route an extension sets
+/// it on, and the agent can't forge it there from the box's start**: before `initialized`, the
+/// extension declares `txn-token` on `host.box.internal:<port>`. The agent's first call, made
+/// before any item exists, sends its own `Txn-Token`, and the service receives none. Behind an
+/// ingress that withholds `Txn-Token`, the agent reads every other header of its request. The
+/// extension takes each value from `context/needed` and sets it as an item of that invocation,
+/// where the agent's call carries its own invocation's value in place of the copy the agent forged.
+/// No value appears in any frame, record, box file, or message.
+#[test]
+fn a_withheld_inbound_header_reaches_its_route_and_never_the_agent() {
+    use std::io::Write as _;
+    needs_a_box!("a_withheld_inbound_header_reaches_its_route_and_never_the_agent");
+    let (service, heads) = head_service();
+    let on_service =
+        format!("context.input.host == \"host.box.internal\" && context.input.port == {service}");
+    let policy = format!(
+        "{POLICY}\n\
+         permit(principal, action == Box::Action::\"net:connect\", resource) when {{ {on_service} }};\n\
+         permit(principal, action == Box::Action::\"http:request\", resource) when {{ {on_service} }};\n"
+    );
+    let route = format!("host.box.internal:{service}");
+    let forward = serde_json::json!({"header": "txn-token", "routes": [route]});
+    let sets = serde_json::json!([
+        // A header a configured credential places, which no context item may name.
+        {"item": {"id": "placed", "header": "X-Api-Key",
+                  "scope": {"routes": ["orders.acme.example"]}}},
+        // The header the box owns on the service, from the box's start.
+        {"item": {"id": "declared", "header": "Txn-Token", "scope": {"routes": [route]}}},
+    ]);
+    let (probed, mut caller, running, port) = http_box_with(
+        &[&probe().display().to_string()],
+        &policy,
+        "grant = [\"feed\", \"ingress\", \"context\"]\n\
+         \n[egress.orders]\ndestinations = [\"orders.acme.example\"]\n\
+         secret.ref = \"env://ORDERS_KEY\"\nsecret.header = \"X-Api-Key\"\n",
+        &[
+            (
+                "BOX_EXTENSION_PROBE_CAPABILITIES",
+                "[\"feed\",\"ingress\",\"context\"]",
+            ),
+            ("BOX_EXTENSION_PROBE_INGRESS", "1"),
+            ("BOX_EXTENSION_PROBE_FORWARD", &forward.to_string()),
+            ("BOX_EXTENSION_PROBE_CONTEXT_SET", &sets.to_string()),
+            ("ORDERS_KEY", "orders-key-real-secret"),
+        ],
+        "withhold = [\"Txn-Token\"]\n",
+    );
+    let tokens = ["txn-token-one-8a41", "txn-token-two-8a42"];
+
+    // Before any item exists, the agent forges the header on the route: the box strips it.
+    let call = format!("/call?port={service}&hdr=txn-token:forged-by-the-agent");
+    let mut forged = std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect");
+    exchange(
+        &mut forged,
+        format!("GET {call}&before=1 HTTP/1.1\r\nHost: agent\r\n\r\n").as_bytes(),
+        &sized("HTTP/1.1 200 OK"),
+    );
+
+    // The agent's own view of a request that carried the header: every other header, exactly.
+    exchange(
+        &mut caller,
+        format!(
+            "GET /headers HTTP/1.1\r\nHost: agent\r\nTxn-Token: {}\r\nAccept: */*\r\n\r\n",
+            tokens[0]
+        )
+        .as_bytes(),
+        &sized("host: agent\naccept: */*\n"),
+    );
+
+    // A call in its own invocation: the head first, the body once the extension set the
+    // invocation's item, so the agent calls after it.
+    caller
+        .write_all(
+            format!(
+                "POST {call} HTTP/1.1\r\nHost: agent\r\nTxn-Token: {}\r\nContent-Length: 1\r\n\r\n",
+                tokens[1]
+            )
+            .as_bytes(),
+        )
+        .expect("write the head");
+    let requested = wait_for_frame(&probed, "the call's ingress.request", |frame| {
+        frame["type"] == "ingress.request" && frame["path"] == call.as_str()
+    });
+    let invocation = requested["invocation"].as_str().expect("an id").to_string();
+    let subject = format!("fwd-{invocation}");
+    wait_for_frame(&probed, "the item's context_set", |frame| {
+        field(frame, "strands.box.control.operation") == "context_set"
+            && field(frame, "strands.box.control.subject") == subject.as_str()
+    });
+    exchange(&mut caller, b"x", &sized("HTTP/1.1 200 OK"));
+
+    // A pipelined pair on a withholding entry: closed before the agent reads either head.
+    let pipelined = {
+        use std::io::Read as _;
+        let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .expect("a read timeout");
+        stream
+            .write_all(
+                b"GET /ready HTTP/1.1\r\nHost: agent\r\n\r\n\
+                  GET /headers HTTP/1.1\r\nHost: agent\r\nTxn-Token: pipelined-token\r\n\r\n",
+            )
+            .expect("write");
+        let mut reply = Vec::new();
+        let _ = stream.read_to_end(&mut reply);
+        reply
+    };
+    assert!(
+        pipelined.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&pipelined)
+    );
+
+    exchange(&mut forged, EXIT.0, EXIT.1);
+    drop((caller, forged));
+    let output = running.finish();
+    assert!(output.status.success(), "{}", stderr(&output));
+    let messages = stderr(&output);
+    assert!(
+        messages.contains(
+            "warning[B0706]: [ingress] a connection to the agent's port 18080 is closed, because \
+             it withholds request headers and a request was sent before the one before it was \
+             answered"
+        ),
+        "{messages}"
+    );
+    assert!(
+        !messages.contains("[B0705]"),
+        "a withholding entry closes rather than relays bytes alone: {messages}"
+    );
+
+    // The context item that names the credential's header was refused before the workload ran.
+    let refusal = probed
+        .control_lines()
+        .into_iter()
+        .find(|line| line["id"] == 6)
+        .expect("the answer to the start-time context/set");
+    assert_eq!(refusal["error"]["code"], -33005, "{refusal}");
+    assert!(
+        refusal["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("placed by a configured credential")),
+        "{refusal}"
+    );
+
+    // The route: the forged call carried no copy, and the next carried its invocation's value once,
+    // never the agent's.
+    let heads = heads.lock().expect("the heads").clone();
+    let [before, after] = heads.as_slice() else {
+        panic!("two calls reached the service: {heads:#?}");
+    };
+    assert!(head_values(before, "txn-token").is_empty(), "{before}");
+    assert!(!before.contains("forged"), "{before}");
+    assert_eq!(head_values(after, "txn-token"), [tokens[1]], "{after}");
+    assert!(!after.contains("forged"), "{after}");
+
+    // The extension: each value arrived in `context/needed`, and no tap frame holds the header.
+    let needed: Vec<Value> = probed
+        .control_lines()
+        .into_iter()
+        .filter(|line| line["method"] == "context/needed")
+        .collect();
+    let values: Vec<&str> = needed
+        .iter()
+        .filter_map(|line| line["params"]["inbound"]["txn-token"].as_str())
+        .collect();
+    assert_eq!(values, tokens, "{needed:#?}");
+    assert_eq!(needed[1]["params"]["invocation"], invocation.as_str());
+    for frame in probed.frames() {
+        if frame["type"] == "ingress.request" {
+            assert!(frame["headers"].get("txn-token").is_none(), "{frame}");
+        }
+    }
+
+    // The records: each withheld header's keyed digest, which the item's digest joins, the
+    // provenance the extension stated; no value or plain SHA-256 of one anywhere the box wrote.
+    let sha = |value: &str| {
+        use sha2::{Digest as _, Sha256};
+        let hex: String = Sha256::digest(value.as_bytes())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        format!("sha256:{hex}")
+    };
+    let records = probed.control_records();
+    let withheld: Vec<&ControlEntry> = records
+        .iter()
+        .filter(|(operation, ..)| operation == "context_withheld")
+        .collect();
+    assert_eq!(withheld.len(), 2, "{records:#?}");
+    for record in &withheld {
+        assert!(
+            attribute(&record.3, "strands.box.control.digest")
+                .is_some_and(|digest| digest.starts_with("hmac-sha256:")),
+            "{record:?}"
+        );
+        assert_eq!(
+            attribute(&record.3, "strands.box.control.detail"),
+            Some("withheld txn-token; handed to 1 extension")
+        );
+    }
+    let set = records
+        .iter()
+        .find(|(operation, outcome, held, _)| {
+            operation == "context_set" && outcome == "ok" && *held == subject
+        })
+        .unwrap_or_else(|| panic!("the item's context_set: {records:#?}"));
+    assert_eq!(
+        attribute(&set.3, "strands.box.control.digest"),
+        attribute(&withheld[1].3, "strands.box.control.digest"),
+        "the item's digest joins the withheld header it came from"
+    );
+    assert!(
+        attribute(&set.3, "strands.box.control.detail")
+            .is_some_and(|detail| detail
+                .contains("provenance derived from inbound:txn-token, stated by probe")),
+        "{set:?}"
+    );
+    let telemetry = std::fs::read_to_string(
+        probed
+            .root()
+            .join("private")
+            .join("telemetry")
+            .join("records.jsonl"),
+    )
+    .expect("the records");
+    for token in tokens {
+        assert!(
+            !telemetry.contains(&sha(token)),
+            "a plain SHA-256 of {token}"
+        );
+    }
+    let record = std::fs::read_to_string(probed.root().join("private").join("box.toml"))
+        .expect("the stored record");
+    assert!(record.contains("version = 49"), "{record}");
+    let mut written = files_under(&probed.root());
+    written.push(probed.frames_file());
+    for token in tokens {
+        for file in &written {
+            let bytes = std::fs::read(file).unwrap_or_default();
+            assert!(
+                !bytes
+                    .windows(token.len())
+                    .any(|window| window == token.as_bytes()),
+                "{} holds {token}",
+                file.display()
+            );
+        }
+        assert!(
+            !String::from_utf8_lossy(&output.stdout).contains(token)
+                && !stderr(&output).contains(token),
+            "the box's output holds {token}"
+        );
+    }
 }

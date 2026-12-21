@@ -926,6 +926,7 @@ const BOX_NAMESPACE: &str = "Box";
 
 /// One change to the authority a box holds, rather than one decision taken under it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ControlOperation {
     /// The box installed its authored policy.
     PolicyInstalled,
@@ -952,6 +953,13 @@ pub enum ControlOperation {
     IngressUnread,
     /// An ingress connection that was bytes alone closed.
     IngressUnreadClosed,
+    /// An extension set a context item, a header the box sets on egress routes, or the box
+    /// refused one.
+    ContextSet,
+    /// An extension cleared a context item.
+    ContextCleared,
+    /// An HTTP ingress withheld request headers from the agent.
+    ContextWithheld,
 }
 
 impl ControlOperation {
@@ -971,6 +979,9 @@ impl ControlOperation {
             Self::ExtensionStopped => "extension_stopped",
             Self::IngressUnread => "ingress_unread",
             Self::IngressUnreadClosed => "ingress_unread_closed",
+            Self::ContextSet => "context_set",
+            Self::ContextCleared => "context_cleared",
+            Self::ContextWithheld => "context_withheld",
         }
     }
 }
@@ -1554,6 +1565,9 @@ mod tests {
                 ControlOperation::ExtensionStopped,
                 ControlOperation::IngressUnread,
                 ControlOperation::IngressUnreadClosed,
+                ControlOperation::ContextSet,
+                ControlOperation::ContextCleared,
+                ControlOperation::ContextWithheld,
             ]
             .map(ControlOperation::as_str),
             [
@@ -1569,6 +1583,9 @@ mod tests {
                 "extension_stopped",
                 "ingress_unread",
                 "ingress_unread_closed",
+                "context_set",
+                "context_cleared",
+                "context_withheld",
             ]
         );
     }

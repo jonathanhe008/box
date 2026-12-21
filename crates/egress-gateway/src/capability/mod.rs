@@ -222,6 +222,7 @@ impl CapabilitySet {
         body_bytes: usize,
         intercepted: bool,
         websocket: bool,
+        context: Option<crate::context::Checked>,
         check_policy: impl FnOnce(crate::HttpPathContext<'_>) -> std::io::Result<()>,
     ) -> std::result::Result<ExchangeResponse, String> {
         let compared = request.target.compared();
@@ -246,7 +247,10 @@ impl CapabilitySet {
             })
             .map_err(|reason| format!("{reason}, which holds {spelling}"))?;
         }
-        self.apply_exchange_request(request)
+        match context {
+            Some(context) => self.apply_exchange_request_with_context(request, context),
+            None => self.apply_exchange_request(request),
+        }
     }
 
     /// Whether any credential matches `destination`, that is, whether a secret would be attached.
@@ -292,7 +296,7 @@ impl CapabilitySet {
         &self,
         req: &mut InterceptedRequest,
     ) -> std::result::Result<(), String> {
-        self.apply_request_edits(req, RequestMode::Unpaired)
+        self.apply_request_edits(req, RequestMode::Unpaired, Vec::new())
             .map(|_| ())
     }
 
@@ -302,13 +306,39 @@ impl CapabilitySet {
         &self,
         req: &mut InterceptedRequest,
     ) -> std::result::Result<ExchangeResponse, String> {
-        self.apply_request_edits(req, RequestMode::Paired)
+        self.apply_request_edits(req, RequestMode::Paired, Vec::new())
     }
 
+    /// Apply `context`'s edits, then the credentials' over the edited request, so a signature
+    /// covers the context headers. Both pass one fold, so a context header a credential also edits
+    /// refuses the request, and each context value is scrubbed from the response as a credential is.
+    #[cfg(feature = "tls-intercept")]
+    pub(crate) fn apply_exchange_request_with_context(
+        &self,
+        req: &mut InterceptedRequest,
+        context: crate::context::Checked,
+    ) -> std::result::Result<ExchangeResponse, String> {
+        for mutation in &context.mutations {
+            mutation.clone().apply(&mut req.headers, &mut req.target);
+        }
+        let mut response = self.apply_request_edits(req, RequestMode::Paired, context.mutations)?;
+        if !context.redactors.is_empty() {
+            // The scrub reads the response as plain bytes, as a credential's does. A credential on
+            // the same request forces the same value, so this is outside the fold.
+            req.headers
+                .set("accept-encoding", credential::IDENTITY_ENCODING);
+            response.extend(context.redactors);
+        }
+        Ok(response)
+    }
+
+    /// Apply the edits of each matching credential, folded after `applied`, the edits already made
+    /// to `req`, so an edit of a header both touch collides.
     fn apply_request_edits<'s>(
         &'s self,
         req: &mut InterceptedRequest,
         mode: RequestMode,
+        applied: Vec<Mutation>,
     ) -> std::result::Result<ExchangeResponse, String> {
         let mut response = ExchangeResponse::Unmatched;
         let mut advisory: Vec<String> = Vec::new();
@@ -360,7 +390,10 @@ impl CapabilitySet {
                 .collect();
             outcomes.extend(signatures);
         }
-        let edits = fold_by_pattern(outcomes)?;
+        // The context edits already made fold with the credentials', so a header both edit
+        // collides.
+        let already = applied.len();
+        let credential_edits = fold_by_pattern(outcomes)?;
         if let Some(route) = whole {
             response.expect_whole();
             // Read before the edits remove them.
@@ -375,7 +408,10 @@ impl CapabilitySet {
                 PRINTED_NOTICES.with(|printed| printed.borrow_mut().push(line));
             }
         }
-        for mutation in edits {
+        for mutation in fold(vec![Ok(applied), Ok(credential_edits)])?
+            .into_iter()
+            .skip(already)
+        {
             mutation.apply(&mut req.headers, &mut req.target);
         }
         if !advisory.is_empty() {
@@ -773,14 +809,14 @@ mod tests {
         headers.append("Authorization", placeholder.clone());
         let mut req = request("labels.example", headers);
         req.target.path = "/labels/blue%2Fgreen".into();
-        set.prepare_http_request(&mut req, 0, true, false, |context| {
+        set.prepare_http_request(&mut req, 0, true, false, None, |context| {
             assert_eq!(context.host, "labels.example");
             Err(std::io::ErrorKind::PermissionDenied.into())
         })
         .err()
         .expect("policy requires a plain path");
         assert_eq!(req.headers.get("Authorization"), Some(placeholder.as_str()));
-        set.prepare_http_request(&mut req, 0, true, false, |_| Ok(()))
+        set.prepare_http_request(&mut req, 0, true, false, None, |_| Ok(()))
             .expect("host-wide access");
         assert_eq!(
             req.headers.get("Authorization"),
@@ -790,7 +826,7 @@ mod tests {
         req.headers.set("Authorization", placeholder);
         req.target.path = "/labels/blue".into();
         req.target.query = "label=blue%2Fgreen".into();
-        set.prepare_http_request(&mut req, 0, true, false, |_| panic!("ordinary path"))
+        set.prepare_http_request(&mut req, 0, true, false, None, |_| panic!("ordinary path"))
             .unwrap();
         assert_eq!(
             req.headers.get("Authorization"),
@@ -816,7 +852,7 @@ mod tests {
                 req.target.port = port;
                 req.target.path = "/labels//blue".into();
                 assert_eq!(
-                    set.prepare_http_request(&mut req, 0, true, false, |_| Ok(()))
+                    set.prepare_http_request(&mut req, 0, true, false, None, |_| Ok(()))
                         .is_err(),
                     restricted,
                     "{route} on {host}:{port}"
@@ -830,7 +866,7 @@ mod tests {
                 .set("Authorization", format!("Bearer {}", phantoms[0]));
             req.target.path = "/labels//blue".into();
             CapabilitySet::new(credentials)
-                .prepare_http_request(&mut req, 0, true, false, |_| Ok(()))
+                .prepare_http_request(&mut req, 0, true, false, None, |_| Ok(()))
                 .unwrap();
             assert_eq!(
                 req.headers.get("Authorization"),
@@ -859,7 +895,7 @@ mod tests {
         let mut req = request("labels.example", HeaderMap::new());
         req.target.path = "/labels//blue".into();
         let reason = set
-            .prepare_http_request(&mut req, 0, true, false, |_| Ok(()))
+            .prepare_http_request(&mut req, 0, true, false, None, |_| Ok(()))
             .err()
             .expect("vault checks its binding");
         assert!(reason.contains("credential selection depends on the request path"));
