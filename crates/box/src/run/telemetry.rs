@@ -103,6 +103,8 @@ pub(crate) struct EffectiveDecision {
     enforced: bool,
     /// Each rule log-only mode let through across the attempt's legs and gates.
     would_deny: Vec<String>,
+    /// The call an HTTP request this decision is about makes.
+    http: Option<telemetry::HttpRequestFields>,
 }
 
 /// What determined an effective decision.
@@ -198,6 +200,7 @@ impl EffectiveDecision {
                 attribution: decision.attribution().to_vec(),
                 enforced: false,
                 would_deny: would_deny_ids([decision]),
+                http: None,
             },
             Decision::Allow { rule, .. } => Self {
                 correlation: telemetry::Correlation::current(),
@@ -211,6 +214,7 @@ impl EffectiveDecision {
                 attribution: decision.attribution().to_vec(),
                 enforced: true,
                 would_deny: Vec::new(),
+                http: None,
             },
             Decision::Deny { reason, rule, .. } => Self {
                 correlation: telemetry::Correlation::current(),
@@ -224,6 +228,7 @@ impl EffectiveDecision {
                 attribution: decision.attribution().to_vec(),
                 enforced: true,
                 would_deny: Vec::new(),
+                http: None,
             },
         }
     }
@@ -246,6 +251,7 @@ impl EffectiveDecision {
             attribution: Vec::new(),
             enforced: true,
             would_deny: Vec::new(),
+            http: None,
         }
     }
 
@@ -268,6 +274,7 @@ impl EffectiveDecision {
             attribution: Vec::new(),
             enforced: true,
             would_deny: Vec::new(),
+            http: None,
         }
     }
 
@@ -355,7 +362,20 @@ impl EffectiveDecision {
             attribution: Vec::new(),
             enforced: true,
             would_deny: Vec::new(),
+            http: self.http,
         }
+    }
+
+    /// State the call the HTTP request this decision is about makes.
+    fn with_http(mut self, view: &egress_gateway::ProtocolView) -> Self {
+        let fields =
+            telemetry::HttpRequestFields::new(view.protocol().as_str(), view.body_state().as_str())
+                .naming(view.service(), view.operation());
+        self.http = Some(match view.body_digest() {
+            Some(digest) => fields.with_body_digest(digest),
+            None => fields,
+        });
+        self
     }
 
     fn into_record(self) -> DecisionRecord {
@@ -385,6 +405,10 @@ impl EffectiveDecision {
             record
         } else {
             record.with_would_deny(self.would_deny)
+        };
+        let record = match self.http {
+            Some(http) => record.with_http(http),
+            None => record,
         };
         record
             .correlated(self.correlation)
@@ -706,6 +730,13 @@ impl EgressEffectInterceptor for EgressDecisionInterceptor {
                 mcp: Some(frame), ..
             } => remote_mcp_decision(frame, refusal, &observations),
             _ => ordinary_egress_decision(&identity, refusal, &observations),
+        };
+        let effective = match effect {
+            EgressEffectAttempt::HttpRequest {
+                protocol: Some(view),
+                ..
+            } => effective.with_http(view),
+            _ => effective,
         };
         // Copy a call's arguments only when some target takes tool-call records, so a box whose
         // targets take none does no work for them on the enforcement path.
@@ -1965,6 +1996,7 @@ mod tests {
                 body_bytes: 0,
                 intercepted: true,
                 websocket: false,
+                protocol: None,
                 mcp: None,
                 mcp_source: None,
             })
@@ -2056,6 +2088,7 @@ mod tests {
                 body_bytes: 0,
                 intercepted: true,
                 websocket: false,
+                protocol: None,
                 mcp: None,
                 mcp_source: None,
             })
@@ -2079,6 +2112,7 @@ mod tests {
                 body_bytes: 0,
                 intercepted: true,
                 websocket: true,
+                protocol: None,
                 mcp: None,
                 mcp_source: None,
             })
@@ -2129,6 +2163,159 @@ mod tests {
         assert_eq!(action, r#"Box::Action::"websocket:connect""#);
         assert_eq!(resource, "api.example.com:443/v1/realtime");
         assert_eq!(verdict, EffectiveVerdict::Deny);
+        assert!(
+            recorded.iter().all(|record| record.http.is_none()),
+            "a request with no view states no call"
+        );
+    }
+
+    /// **A rule refuses one operation of a JSON envelope, and the record states the call** while
+    /// another operation on the same host and path passes. The body is what an in-process tool
+    /// sends: `Operation`, `Service`, and `Input`, and no `X-Amz-Target`.
+    #[test]
+    fn an_envelope_operation_is_decided_by_name_and_its_record_states_the_call() {
+        let history = tempfile::tempdir().expect("history directory");
+        let policy = PolicyEngine::open(
+            vec![Policy {
+                origin: PathBuf::from("orders.cedar"),
+                text: r#"
+                    @id("orders")
+                    permit(principal, action == Box::Action::"http:request", resource)
+                    when { context.input.host == "orders.acme.example" };
+                    @id("no-cancel")
+                    forbid(principal, action == Box::Action::"http:request", resource)
+                    when { context.input has service && context.input has operation
+                        && context.input.service == "Orders"
+                        && context.input.operation == "CancelOrder" };
+                "#
+                .to_string(),
+            }],
+            &history.path().join("dogwood.redb"),
+        )
+        .expect("policy opens")
+        .observed_by(Arc::new(PolicyDecisionObserver));
+        let recorder = DecisionRecorder::discarding();
+        let interceptor = EgressDecisionInterceptor::over(
+            EgressPolicyInterceptor::into_handle(
+                Arc::new(policy),
+                Principal::agent(),
+                GovernedBox::assigned("test-box"),
+            ),
+            Arc::clone(&recorder),
+        );
+        let emitter = EgressDecisionRecorder::over(Arc::clone(&recorder));
+        let envelope = egress_gateway::JsonEnvelope {
+            operation: "Operation".to_string(),
+            service: Some("Service".to_string()),
+            input: Some("Input".to_string()),
+        };
+        let headers = egress_gateway::HeaderMap::from_pairs([(
+            "Content-Type".to_string(),
+            "application/json".to_string(),
+        )]);
+        let send = |id: &str, operation: &str, allowed: bool| {
+            let body = format!(
+                r#"{{"Operation":"{operation}","Service":"com.example#Orders","Input":{{"orderId":"ORD-1"}}}}"#
+            );
+            let view = egress_gateway::ProtocolView::classify(
+                egress_gateway::RequestParts {
+                    path: "/",
+                    query: "",
+                    headers: &headers,
+                    body: body.as_bytes(),
+                    unread_body: false,
+                },
+                Some(&envelope),
+            );
+            let result = interceptor.intercept(&EgressEffectAttempt::HttpRequest {
+                host: "orders.acme.example",
+                port: 443,
+                method: "POST",
+                path: "/",
+                body_bytes: body.len(),
+                intercepted: true,
+                websocket: false,
+                protocol: Some(&view),
+                mcp: None,
+                mcp_source: None,
+            });
+            assert_eq!(result.is_ok(), allowed, "{operation}");
+            if let Ok(permit) = result {
+                permit.mark_indeterminate();
+            }
+            emitter.emit(EgressDecision {
+                host: "orders.acme.example".to_string(),
+                port: 443,
+                method: "POST".to_string(),
+                path: "/".to_string(),
+                decision: if allowed {
+                    AuditDecision::Allow
+                } else {
+                    AuditDecision::Deny
+                },
+                reason: String::new(),
+                correlation: RequestId::new(id),
+            });
+        };
+        send("cancel", "com.example#CancelOrder", false);
+        send("get", "com.example#GetOrder", true);
+        // Free text in the operation member names no call, so it reaches no record.
+        send("free", "BODYVALUE-SECRETISH-4242 any text", true);
+
+        let recorded = recorder.recorded();
+        assert_eq!(recorded.len(), 3);
+        let free = recorded[2]
+            .http
+            .as_ref()
+            .expect("the record states the view");
+        assert_eq!(free.operation(), None);
+        assert_eq!(free.body_state(), "malformed");
+        assert!(
+            !format!("{recorded:?}").contains("BODYVALUE"),
+            "no body text reaches a record"
+        );
+        let (action, _, _, verdict, _) = recorded[0].parts();
+        assert_eq!(action, r#"Box::Action::"http:request""#);
+        assert_eq!(verdict, EffectiveVerdict::Deny);
+        assert_eq!(recorded[0].cause(), DecisionCause::Forbidden);
+        assert_eq!(
+            recorded[0].attribution()[0].annotation_id.as_deref(),
+            Some("no-cancel")
+        );
+        let http = recorded[0]
+            .http
+            .as_ref()
+            .expect("the record states the call");
+        assert_eq!(http.protocol(), "json-envelope");
+        assert_eq!(http.service(), Some("Orders"));
+        assert_eq!(http.operation(), Some("CancelOrder"));
+        assert_eq!(http.body_state(), "parsed");
+        assert!(
+            !format!("{recorded:?}").contains("ORD-1"),
+            "no body value reaches a record"
+        );
+
+        let (_, _, _, verdict, _) = recorded[1].parts();
+        assert_eq!(verdict, EffectiveVerdict::Permit);
+        assert_eq!(
+            recorded[1].attribution()[0].annotation_id.as_deref(),
+            Some("orders")
+        );
+        let http = recorded[1]
+            .http
+            .as_ref()
+            .expect("the record states the call");
+        assert_eq!(http.operation(), Some("GetOrder"));
+
+        // The stored record states the call, and so does a permit an enforcement gate relabels.
+        for effective in [
+            recorded[0].clone(),
+            recorded[1].clone().into_enforcement_permit("test-gate"),
+        ] {
+            let expected = effective.http.clone();
+            assert!(expected.is_some());
+            assert_eq!(effective.into_record().http(), expected.as_ref());
+        }
     }
 
     /// **In log-only mode the gateway sends a request the policy denies, and the record keeps the
@@ -2168,6 +2355,7 @@ mod tests {
                 body_bytes: 0,
                 intercepted: true,
                 websocket: false,
+                protocol: None,
                 mcp: None,
                 mcp_source: None,
             })
@@ -2236,6 +2424,7 @@ forbid(principal, action == Box::Action::"websocket:connect", resource);"#
                 body_bytes: 0,
                 intercepted: true,
                 websocket: true,
+                protocol: None,
                 mcp: None,
                 mcp_source: None,
             })
@@ -2336,6 +2525,7 @@ forbid(principal, action == Box::Action::"websocket:connect", resource);"#
             intercepted: true,
             mcp_source: None,
             websocket: false,
+            protocol: None,
             mcp: None,
         };
         let emitted = |host: &str, port, method: &str, path: &str| EgressDecision {
@@ -2881,6 +3071,7 @@ forbid(principal, action == Box::Action::"websocket:connect", resource);"#
                 session: None,
             }),
             websocket: false,
+            protocol: None,
             mcp: Some(McpFrame::ToolCall {
                 server: "demo",
                 tool,

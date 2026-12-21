@@ -1206,6 +1206,7 @@ permit(principal == Box::Agent::"self", action == Box::Action::"http:request", r
                 body_bytes: 10,
                 intercepted: true,
                 websocket: false,
+                view: crate::HttpView::UNKNOWN,
             },
         ]
     }

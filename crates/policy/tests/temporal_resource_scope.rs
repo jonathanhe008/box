@@ -61,6 +61,7 @@ fn request() -> Request<'static> {
         body_bytes: 60,
         intercepted: true,
         websocket: false,
+        view: policy::HttpView::UNKNOWN,
     }
 }
 
@@ -74,6 +75,7 @@ fn delivered() -> Outcome<'static> {
         status: Some(200),
         intercepted: true,
         websocket: false,
+        view: policy::HttpView::UNKNOWN,
     }
 }
 

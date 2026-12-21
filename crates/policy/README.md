@@ -18,7 +18,7 @@ enforcement point.
 
 ## Public Interface
 
-A standalone build of this package exports **65 names with `--all-features`, and 58 by default.**
+A standalone build of this package exports **68 names with `--all-features`, and 61 by default.**
 Every build exports the two history timer types. Box enables the three adapter features,
 which add seven names.
 
@@ -32,6 +32,7 @@ which add seven names.
 | `Principal` | Integration metadata for the fixed `Box::Agent::"self"` identity. |
 | `GovernedBox` | Integration metadata for the box that owns the authority. |
 | `Request`, `FsAccess`, `FsOperation` | Typed authorization request. |
+| `HttpView` | The protocol, service, operation, and body state an HTTP request names, as `http:request` reads them. |
 | `RequestId` | Opaque identifier returned for a recorded request and carried into its outcome. |
 | `ApprovedPath`, `PathResolver`, `PathRefusal` | The resolved path a `Request::Fs` demands, the only public minter of one, and why a mint fails. |
 | `Decision`, `DenyReason`, `RuleId` | Authorization verdict and determining rule. |
@@ -408,7 +409,9 @@ A `when temporal { … }` rule reads the history of completed effects. Submit ea
 one with `PolicyEngine::record` after the effect happens, using the token from its allowed decision:
 
 ```rust
-use policy::{Delivery, GovernedBox, Outcome, PolicyEngine, PolicyError, Principal, RequestId};
+use policy::{
+    Delivery, GovernedBox, HttpView, Outcome, PolicyEngine, PolicyError, Principal, RequestId,
+};
 
 fn submit(policy: &PolicyEngine, request_id: &RequestId) -> Result<(), PolicyError> {
     policy.record(
@@ -424,6 +427,7 @@ fn submit(policy: &PolicyEngine, request_id: &RequestId) -> Result<(), PolicyErr
             status: Some(200),
             intercepted: true,
             websocket: false,
+            view: HttpView::UNKNOWN,
         },
     )
 }
@@ -439,7 +443,7 @@ Other facts in those events remain available until normal history pruning remove
 |---|---|
 | `Connect` | `host`, `port`, `address`, `connected` |
 | `Unresolved` | `host`, `port`, always as a `net:connect` response with `output.connected` false |
-| `Http` | `host`, `port`, `method`, `path`, `delivery`, `status`, `intercepted`, `websocket` |
+| `Http` | `host`, `port`, `method`, `path`, `delivery`, `status`, `intercepted`, `websocket`, and the request's `view` (`protocol`, `service`, `operation`, `body_state`) |
 | `ShellRun` | `command`, `program`, `args`, `cwd`, `status` |
 | `ShellSpawn` | the same, plus `program_path` |
 | `Fs` | `path`, `operation`, `result` |

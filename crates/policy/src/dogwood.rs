@@ -2672,6 +2672,7 @@ fn request_fields(request: &Request<'_>) -> Vec<(&'static str, Value)> {
             body_bytes,
             intercepted,
             websocket,
+            view,
         } => http_fields(
             host,
             *port,
@@ -2679,6 +2680,7 @@ fn request_fields(request: &Request<'_>) -> Vec<(&'static str, Value)> {
             path,
             (!websocket).then(|| clamp(*body_bytes)),
             *intercepted,
+            (!websocket).then_some(view),
         ),
         Request::McpCall {
             server,
@@ -2808,6 +2810,7 @@ fn outcome_fields(outcome: &Outcome<'_>) -> Vec<(&'static str, Value)> {
             delivery,
             intercepted,
             websocket,
+            view,
             ..
         } => http_fields(
             host,
@@ -2818,6 +2821,7 @@ fn outcome_fields(outcome: &Outcome<'_>) -> Vec<(&'static str, Value)> {
             // sums this, so it must be what left the box, not what was offered.
             (!websocket).then(|| clamp(delivery.accepted_bytes())),
             *intercepted,
+            (!websocket).then_some(view),
         ),
         Outcome::ShellRun {
             command,
@@ -2926,6 +2930,7 @@ fn http_fields(
     path: &str,
     body_bytes: Option<i64>,
     intercepted: bool,
+    view: Option<&crate::HttpView<'_>>,
 ) -> Vec<(&'static str, Value)> {
     let mut fields = vec![
         (attr::HOST, Value::String(host.to_string())),
@@ -2935,6 +2940,24 @@ fn http_fields(
     ];
     fields.extend(body_bytes.map(|bytes| (attr::BODY_BYTES, Value::Int(bytes))));
     fields.push((attr::INTERCEPTED, Value::Bool(intercepted)));
+    // The same names and types `schema::context_for` writes, so a temporal rule can count one
+    // service's operations.
+    if let Some(view) = view {
+        fields.push((
+            attr::PROTOCOL,
+            Value::String(view.protocol.as_str().to_string()),
+        ));
+        if let Some(service) = view.service {
+            fields.push((attr::SERVICE, Value::String(service.to_string())));
+        }
+        if let Some(operation) = view.operation {
+            fields.push((attr::OPERATION, Value::String(operation.to_string())));
+        }
+        fields.push((
+            attr::BODY_STATE,
+            Value::String(view.body_state.as_str().to_string()),
+        ));
+    }
     fields
 }
 
@@ -4254,6 +4277,7 @@ when temporal {
             status: Some(200),
             intercepted: true,
             websocket: false,
+            view: crate::HttpView::UNKNOWN,
         }
     }
 
@@ -4266,6 +4290,7 @@ when temporal {
             body_bytes: 10,
             intercepted: true,
             websocket: false,
+            view: crate::HttpView::UNKNOWN,
         }
     }
 
@@ -4341,6 +4366,7 @@ when temporal {
                         status: Some(200),
                         intercepted: true,
                         websocket: false,
+                        view: crate::HttpView::UNKNOWN,
                     }
                 )
                 .is_err(),
@@ -4443,6 +4469,7 @@ when temporal {
             status: Some(200),
             intercepted: true,
             websocket: false,
+            view: crate::HttpView::UNKNOWN,
         };
         let request_id = permitted_http_request(&engine);
         engine

@@ -338,6 +338,13 @@ pub(crate) mod attr {
     pub(crate) const BODY_BYTES: &str = "body_bytes";
     /// `context.input.intercepted` — whether HTTP was seen through TLS interception.
     pub(crate) const INTERCEPTED: &str = "intercepted";
+    /// `context.input.protocol` — the protocol an HTTP request speaks (`http:request`).
+    pub(crate) const PROTOCOL: &str = "protocol";
+    /// `context.input.service` — the service an HTTP request names (`http:request`).
+    pub(crate) const SERVICE: &str = "service";
+    /// `context.input.body_state` — whether Box read the body in its protocol's format
+    /// (`http:request`).
+    pub(crate) const BODY_STATE: &str = "body_state";
     /// `context.input.server` — the MCP server a tool call names (`mcp:call`).
     pub(crate) const SERVER: &str = "server";
     /// `context.input.tool` — the tool a `tools/call` names (`mcp:call`).
@@ -617,6 +624,7 @@ fn context_for(
             body_bytes,
             intercepted,
             websocket,
+            view,
         } => {
             let mut fields = vec![
                 (
@@ -646,6 +654,9 @@ fn context_for(
                 attr::INTERCEPTED.to_string(),
                 RestrictedExpression::new_bool(*intercepted),
             ));
+            if !websocket {
+                fields.extend(http_view_fields(view));
+            }
             fields
         }
         Request::McpCall {
@@ -738,6 +749,23 @@ fn context_for(
         .map_err(|e| PolicyError::Schema(format!("failed to build context.input: {e}")))?;
     Context::from_pairs([("input".to_string(), input_record)])
         .map_err(|e| PolicyError::Schema(format!("failed to build context: {e}")))
+}
+
+/// The `http:request` protocol fields of one view, as the Cedar context carries them.
+fn http_view_fields(view: &crate::request::HttpView<'_>) -> Vec<(String, RestrictedExpression)> {
+    let string = |value: &str| RestrictedExpression::new_string(value.to_string());
+    let mut fields = vec![(attr::PROTOCOL.to_string(), string(view.protocol.as_str()))];
+    if let Some(service) = view.service {
+        fields.push((attr::SERVICE.to_string(), string(service)));
+    }
+    if let Some(operation) = view.operation {
+        fields.push((attr::OPERATION.to_string(), string(operation)));
+    }
+    fields.push((
+        attr::BODY_STATE.to_string(),
+        string(view.body_state.as_str()),
+    ));
+    fields
 }
 
 fn usize_to_cedar_long(value: usize) -> Result<i64, PolicyError> {
@@ -869,6 +897,13 @@ mod tests {
                 body_bytes: 12,
                 intercepted: true,
                 websocket: false,
+                // Both optional names, so each optional field is exercised.
+                view: crate::HttpView {
+                    protocol: egress_gateway::HttpProtocol::AwsJson,
+                    service: Some("DynamoDB_20120810"),
+                    operation: Some("GetItem"),
+                    body_state: egress_gateway::BodyState::Parsed,
+                },
             },
             // Two arguments, so both optional positions are exercised.
             Request::ShellExec {

@@ -252,6 +252,7 @@ fn remote_mcp_entries(servers: Vec<mcp::HttpMcp>) -> BTreeMap<String, EgressEntr
             (
                 remote.name,
                 EgressEntry {
+                    envelope: None,
                     destinations: remote.destinations,
                     protocol: Protocol::Mcp,
                     secret: remote.secret,
@@ -612,29 +613,32 @@ impl RunContract {
         let telemetry = telemetry::checked(&self.file.telemetry, root.root(), &declared)?;
         Ok(ConfigureRequest {
             record: Record {
-                version: record_version(
-                    root.box_id(),
-                    self.file.file_attributes,
-                    self.file.monty,
-                    &self.file.experimental_features,
-                    &self.file.limits,
-                    self.file
-                        .agent
-                        .iter()
-                        .chain(self.file.tool.values())
-                        .chain(contained_mcp.values().map(|m| &m.spec)),
-                    &mcp_servers,
-                    self.file.agent.as_ref(),
-                    has_backend(&egress, &remote_mcp),
-                    &self.file.gateway,
-                    &telemetry,
-                    holds_secret_source_keys(&self.file.secret_source, &egress, &remote_mcp),
-                    self.file
-                        .policy
-                        .as_ref()
-                        .map_or(Enforcement::Enforce, |key| key.enforcement),
-                    egress::holds_secret_type(&egress, &remote_mcp),
-                    holds_multi_credential_keys(&egress, &remote_mcp),
+                version: with_envelopes(
+                    &egress,
+                    record_version(
+                        root.box_id(),
+                        self.file.file_attributes,
+                        self.file.monty,
+                        &self.file.experimental_features,
+                        &self.file.limits,
+                        self.file
+                            .agent
+                            .iter()
+                            .chain(self.file.tool.values())
+                            .chain(contained_mcp.values().map(|m| &m.spec)),
+                        &mcp_servers,
+                        self.file.agent.as_ref(),
+                        has_backend(&egress, &remote_mcp),
+                        &self.file.gateway,
+                        &telemetry,
+                        holds_secret_source_keys(&self.file.secret_source, &egress, &remote_mcp),
+                        self.file
+                            .policy
+                            .as_ref()
+                            .map_or(Enforcement::Enforce, |key| key.enforcement),
+                        egress::holds_secret_type(&egress, &remote_mcp),
+                        holds_multi_credential_keys(&egress, &remote_mcp),
+                    ),
                 ),
                 experimental_features: self.file.experimental_features.in_record(
                     holds_secret_source_keys(&self.file.secret_source, &egress, &remote_mcp),
@@ -878,6 +882,20 @@ const RESOURCE_LIMITS_RECORD_VERSION: u32 = 45;
 /// `secret.env` list, or `required`, so an older build refuses the box rather than attaching one
 /// credential under one variable.
 const MULTI_CREDENTIAL_RECORD_VERSION: u32 = 46;
+
+/// The record version of a record whose `[egress.<name>]` declares an `envelope`, so an older
+/// build refuses the box rather than running it with no rule able to name an envelope's operation.
+const JSON_ENVELOPE_RECORD_VERSION: u32 = 47;
+
+/// The record version of a record whose other features need `version`, and whose `egress` may
+/// declare an envelope: the higher of the two, so no feature is stamped below its own version.
+fn with_envelopes(egress: &BTreeMap<String, EgressEntry>, version: u32) -> u32 {
+    if egress.values().any(|entry| entry.envelope.is_some()) {
+        version.max(JSON_ENVELOPE_RECORD_VERSION)
+    } else {
+        version
+    }
+}
 
 /// Experimental mechanisms require explicit operator selection.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1352,6 +1370,7 @@ impl Record {
             MACH_RECORD_VERSION,
             RESOURCE_LIMITS_RECORD_VERSION,
             MULTI_CREDENTIAL_RECORD_VERSION,
+            JSON_ENVELOPE_RECORD_VERSION,
         ]
         .contains(&stamped.version)
         {
@@ -1379,26 +1398,29 @@ impl Record {
                 found: record.box_id,
             });
         }
-        let expected = record_version(
-            &record.box_id,
-            record.file_attributes,
-            record.monty,
-            &record.experimental_features,
-            &record.limits,
-            record
-                .agent
-                .iter()
-                .chain(record.tool.values())
-                .chain(record.contained_mcp.values().map(|m| &m.spec)),
-            &record.mcp,
-            record.agent.as_ref(),
-            has_backend(&record.egress, &record.remote_mcp),
-            &record.gateway,
-            &record.telemetry,
-            holds_secret_source_keys(&record.secret_source, &record.egress, &record.remote_mcp),
-            record.enforcement,
-            egress::holds_secret_type(&record.egress, &record.remote_mcp),
-            holds_multi_credential_keys(&record.egress, &record.remote_mcp),
+        let expected = with_envelopes(
+            &record.egress,
+            record_version(
+                &record.box_id,
+                record.file_attributes,
+                record.monty,
+                &record.experimental_features,
+                &record.limits,
+                record
+                    .agent
+                    .iter()
+                    .chain(record.tool.values())
+                    .chain(record.contained_mcp.values().map(|m| &m.spec)),
+                &record.mcp,
+                record.agent.as_ref(),
+                has_backend(&record.egress, &record.remote_mcp),
+                &record.gateway,
+                &record.telemetry,
+                holds_secret_source_keys(&record.secret_source, &record.egress, &record.remote_mcp),
+                record.enforcement,
+                egress::holds_secret_type(&record.egress, &record.remote_mcp),
+                holds_multi_credential_keys(&record.egress, &record.remote_mcp),
+            ),
         );
         if record.version != expected {
             return Err(ConfigError::RecordVersion {
@@ -1522,6 +1544,18 @@ impl Record {
             dials.extend(entry.backend_dials()?);
         }
         Ok(dials)
+    }
+
+    /// The JSON envelope each `[egress.<name>]` route declares, keyed by its destination patterns.
+    /// A remote MCP server declares none.
+    pub(crate) fn envelope_routes(
+        &self,
+    ) -> Result<Vec<(DestinationPattern, egress_gateway::JsonEnvelope)>, BoxError> {
+        let mut routes = Vec::new();
+        for entry in self.egress.values() {
+            routes.extend(entry.envelope_routes()?);
+        }
+        Ok(routes)
     }
 
     /// The remote MCP servers this box declares, as `(host, name)` pairs — one per destination of
@@ -3618,6 +3652,7 @@ native-filesystem-policy = false
                 "a".to_string(),
                 EgressEntry {
                     credential: Default::default(),
+                    envelope: None,
                     backends: Vec::new(),
                     destinations: vec!["api.stripe.com".to_string()],
                     protocol: Protocol::Http,
@@ -3867,10 +3902,63 @@ env = {}
         assert_eq!(version(false), RECORD_VERSION);
     }
 
+    /// **A route that declares an envelope takes its own version above every other**, so a build
+    /// that reads no envelope refuses the record, and a box with none keeps its version.
+    #[test]
+    fn an_envelope_requires_its_record_version() {
+        let file = |envelope: &str| -> ConfigFile {
+            toml::from_str(&format!(
+                "name = \"codex\"\nbox_dir = \"/var/lib/box\"\n[agent]\ncommand = [\"codex\"]\n\
+                 [egress.orders]\ndestinations = [\"orders.acme.example\"]\n{envelope}"
+            ))
+            .expect("the configuration parses")
+        };
+        let plain = file("");
+        for below in [RECORD_VERSION, MULTI_CREDENTIAL_RECORD_VERSION] {
+            assert_eq!(with_envelopes(&plain.egress, below), below);
+        }
+        let declared = file("[egress.orders.envelope]\noperation = \"Operation\"\n");
+        for below in [RECORD_VERSION, MULTI_CREDENTIAL_RECORD_VERSION] {
+            assert_eq!(
+                with_envelopes(&declared.egress, below),
+                JSON_ENVELOPE_RECORD_VERSION
+            );
+        }
+        // A feature that needs a later version keeps it, so an older build still refuses the box.
+        let above = JSON_ENVELOPE_RECORD_VERSION + 1;
+        assert_eq!(with_envelopes(&declared.egress, above), above);
+        assert_eq!(with_envelopes(&plain.egress, above), above);
+    }
+
+    /// **A configured envelope is stored at its version, round trips, and a record that claims a
+    /// lower version is refused.**
+    #[test]
+    fn an_envelope_is_stored_at_its_own_record_version() {
+        let mut stored = pinned_record(
+            "[egress.orders]\ndestinations = [\"orders.acme.example\"]\n\
+             [egress.orders.envelope]\noperation = \"Operation\"\ninput = \"Input\"\n",
+        );
+        assert_eq!(stored.version, JSON_ENVELOPE_RECORD_VERSION);
+        let text = stored.to_toml().unwrap();
+        assert!(text.contains("operation = \"Operation\""), "{text}");
+        assert_eq!(
+            Record::parse(&text, Path::new("record.toml")).unwrap(),
+            stored
+        );
+        stored.version = MULTI_CREDENTIAL_RECORD_VERSION;
+        assert!(matches!(
+            Record::parse(&stored.to_toml().unwrap(), Path::new("record.toml")),
+            Err(ConfigError::RecordVersion {
+                expected: JSON_ENVELOPE_RECORD_VERSION,
+                ..
+            })
+        ));
+    }
+
     /// A foreign version refuses, and the refusal names BOTH versions.
     #[test]
     fn a_record_from_another_format_is_refused() {
-        for found in [RECORD_VERSION - 1, MULTI_CREDENTIAL_RECORD_VERSION + 1] {
+        for found in [RECORD_VERSION - 1, JSON_ENVELOPE_RECORD_VERSION + 1] {
             let text = format!("version = {found}\n");
 
             let error = parsed_record(&text).expect_err("a foreign version must be refused");
@@ -4149,6 +4237,7 @@ env = {}
                     "wildcard".to_string(),
                     EgressEntry {
                         credential: Default::default(),
+                        envelope: None,
                         backends: Vec::new(),
                         destinations: vec!["*.stripe.com".to_string()],
                         protocol: Protocol::Http,
@@ -4171,6 +4260,7 @@ env = {}
                     "exact".to_string(),
                     EgressEntry {
                         credential: Default::default(),
+                        envelope: None,
                         backends: Vec::new(),
                         destinations: vec!["api.stripe.com".to_string()],
                         protocol: Protocol::Http,
@@ -4208,6 +4298,7 @@ env = {}
                 "a".to_string(),
                 EgressEntry {
                     credential: Default::default(),
+                    envelope: None,
                     backends: Vec::new(),
                     destinations: vec!["*:443".to_string()],
                     protocol: Protocol::Http,
@@ -4268,6 +4359,7 @@ env = {}
             "model".to_string(),
             EgressEntry {
                 credential: Default::default(),
+                envelope: None,
                 backends: Vec::new(),
                 destinations: vec!["api.stripe.com".to_string()],
                 protocol: Protocol::Http,
@@ -6171,6 +6263,7 @@ command = ["mcp-server-fetch"]
                 "github".to_string(),
                 EgressEntry {
                     credential: Default::default(),
+                    envelope: None,
                     backends: Vec::new(),
                     destinations: vec!["api.github.com".to_string()],
                     protocol: Protocol::Http,
@@ -6243,6 +6336,7 @@ command = ["mcp-server-fetch"]
                 "github".to_string(),
                 EgressEntry {
                     credential: Default::default(),
+                    envelope: None,
                     backends: Vec::new(),
                     destinations: vec!["api.github.com".to_string()],
                     protocol: Protocol::Http,
