@@ -144,6 +144,7 @@ Each of these stops the box, almost always before the workload starts. `strands-
 | `B0122` | error | The box directory cannot be created, read, or used safely, or `HOME` is not set, so the box did not start. | Read the path and reason the text names. Set `HOME`, or give `box_dir` a directory you own that no other user can write. |
 | `B0123` | error | `[limits]` sets `processes`, `memory`, or `cpu`, and this host cannot give the box a cgroup with that cap, so the box did not start. | Read the reason in the text. In a login session outside a delegated subtree, as over SSH, the box asks the user's systemd to move it into one, which needs the user's service manager: log in, or run `loginctl enable-linger`. Started by a service or anything else outside one, it doesn't move: start it under `systemd-run --user --scope`. Otherwise remove the key. See [process and memory limits](config.md#process-and-memory-limits). |
 | `B0124` | error | `[limits]` sets a cap, and a cgroup between the box and `user@<uid>.service`, or one the box left when the user's systemd moved it, sets a limit that the box can't keep for its workload: the box's own cap there is larger, or the box sets none and `user@<uid>.service` doesn't delegate that controller. The box did not start. | Set the box's cap for that resource at or below the launcher's limit, have the controller delegated, or start the box in a scope that lifts that limit, such as `systemd-run --user --scope -p TasksMax=infinity`. See [process and memory limits](config.md#process-and-memory-limits). |
+| `B0125` | error | A required extension did not start or did not finish its handshake in time, so the box did not start its workload. | Read the reason in the text, and the extension's own lines before it. Fix the extension, or set `required = false` if the box may run without it. See [enterprise extension](enterprise-extension.md#startup-and-the-deadline). |
 
 <a id="b02"></a>
 
@@ -170,6 +171,7 @@ is what you intended.
 | `B0214` | warning | A credsd route names no secret.type, so it signs with AWS credentials. | Set `secret.type = "aws"`, or `"token"` for a token. A later release requires the key. See [credential sources](egress.md#credential-sources). |
 | `B0215` | note | A process may register or look up these macOS Mach services, with no policy decision over their messages, and a name it registers is unavailable to host programs. | Check each name. Remove an entry from the `mach` table if the process does not register or look up that service, and keep `register` entries narrow. See [Mach services](config.md#mach-services). |
 | `B0216` | note | The box's workload runs under the process, memory, and CPU caps that `[limits]` sets. | No action. The trusted process is outside the caps. See [process and memory limits](config.md#process-and-memory-limits). |
+| `B0217` | note | An extension runs a host program outside every sandbox, or is left out because its program is not installed. | Check the program and what it is granted. See [enterprise extension](enterprise-extension.md). |
 
 <a id="b03"></a>
 
@@ -233,6 +235,15 @@ These apply only when native filesystem policy is on. See
 | `B0802` | warning | Native filesystem policy refused a request it cannot decide. | The workload received a permission error. See [Linux](native-filesystem-policy.md#linux-arm64) for the requests it refuses. |
 | `B0803` | warning | A native filesystem request was denied because deciding it failed. | Read the reason in the text. See [macOS](native-filesystem-policy.md#macos). |
 | `B0804` | note | Native filesystem enforcement is ready. | No action. |
+
+<a id="b09"></a>
+
+## B09: Enterprise extension
+
+| Code | Severity | Meaning | What to do |
+|---|---|---|---|
+| `B0901` | warning | An extension stopped, broke the protocol, or was not required and did not start, and the box continues without it. | The workload runs without the extension, and the extension receives no more frames. Read the reason in the text. See [when an extension stops](enterprise-extension.md#when-an-extension-stops). |
+| `B0902` | note | An extension wrote this line on its stderr. | Read it as the extension's own message. Box repeats at most 4096 bytes of each line, with control characters escaped. |
 
 <a id="b10"></a>
 

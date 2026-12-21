@@ -12,7 +12,9 @@ pub use destination::{Destination, DestinationPattern};
 pub use inject::InjectMode;
 pub use reference::Locator;
 pub use route::{PhantomCheck, RouteSpec};
-pub use secret_source::SecretSourceCommand;
+pub use secret_source::{
+    HOST_PROGRAM_PATH, LaunchVariable, PassListRefusal, PassLists, SecretSourceCommand,
+};
 
 // Crate-internal: a resolved secret's shape and the phantom that stands in for it are reached
 // only through the vault's own verbs. `PhantomToken` surfaces to callers as the non-secret string on

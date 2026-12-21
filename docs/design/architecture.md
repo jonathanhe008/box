@@ -279,6 +279,9 @@ interpreters are part of the code the operator must trust.
    source and prints one line for each on stderr. On Linux, one more line follows for each
    `reads` or `deny` entry whose path does not exist, which no sandbox of the run denies. Before those lines, it refuses a write grant that
    covers a program and a grant that reaches a path that a source protects.
+   It checks the program file of each [`[enterprise-extension.<name>]`](../user/enterprise-extension.md) table the
+   same way, after it leaves out each extension that is not required and whose program is not
+   installed, and prints one line for each.
    The check reads no table of a left-out tool. A run that
    this check stops leaves a new box directory empty. It then stores the box record and takes
    the run lock. On the first run of a box directory, it also opens the policy history here and
@@ -308,6 +311,10 @@ interpreters are part of the code the operator must trust.
    For each `[tool]` or stdio `[mcp.<name>]` entry covered by a grammar, Box prints a line on stderr.
    Rules for `shell:spawn` do not apply to a spawn of those programs by the bound name.
    Box also prints, for each bare name a `[tool]` answers to, the file the Shell runs for it.
+   Before that, once the credential checks pass, it starts each extension and waits at most
+   30 seconds for every one to finish its start handshake. A required extension that does not
+   stops startup here. One that is not required is stopped, and startup continues without it.
+   An extension receives copies of decisions and changes none.
 5. It runs the programs of the declared secret sources to read every other secret, and records
    each read. It resolves bound secrets, raises its own open-file limit, and starts the gateway
    with its own certificate authority.
@@ -349,7 +356,9 @@ The [native policy guide](../user/native-filesystem-policy.md#linux-arm64) expla
 During shutdown, Box stops and reaps the workload before closing the broker and gateway.
 It then removes the record that identifies the running box and releases the run lock.
 Holding the lock until this point prevents a second run from taking over while the first still
-serves requests. The collector drains and exports its queued records after the lock is released.
+serves requests. When the box has an enterprise extension, a second hold of the lock keeps it until Box has
+stopped each extension, after its `box_stopped` record and before the drain, so a second run never
+overlaps them. The collector drains and exports its queued records after the lock is released.
 
 ## Why this shape
 

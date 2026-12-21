@@ -16,6 +16,8 @@ and packs instead, read the [Box CLI guide](../cli/README.md).
 - [`tool-grammars.md`](./tool-grammars.md): experimental. Describe a program such as `git` as actions
   and effects, and write one rule for every spelling of a command.
 - [`telemetry.md`](./telemetry.md): the `[telemetry.decisions]` keys, the endpoint and vendor kinds, what each record carries, and how to read a records file.
+- [`enterprise-extension.md`](./enterprise-extension.md): the `[enterprise-extension.<name>]` host programs, the protocol they
+  speak, and the decision and control frames they receive.
 - [`policy.md`](./policy.md): what a policy is, when the box asks it, the eleven actions, the six
   common rules, and what to do when a policy fails to load. Start here for policy.
 - [`security.md`](./security.md): what `box.toml` governs, what `policy.dw` governs, the one rule

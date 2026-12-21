@@ -335,13 +335,13 @@ A control-plane record states one change to the authority this box holds. The sc
 
 | Key | Value |
 |---|---|
-| `strands.box.control.operation` | `policy_installed`, `policy_refused`, `schema_installed`, `discovery_complete`, `box_started`, `workload_started`, `box_stopped`, or `secret_fetched` |
+| `strands.box.control.operation` | `policy_installed`, `policy_refused`, `schema_installed`, `discovery_complete`, `box_started`, `workload_started`, `box_stopped`, `secret_fetched`, `extension_started`, or `extension_stopped` |
 | `strands.box.control.outcome` | `ok`, or `refused` |
 | `strands.box.control.subject` | what the operation was about |
 | `strands.box.control.reason` | why a refusal happened |
 | `strands.box.control.detail` | further text the operation carries |
 | `strands.box.control.enforcement` | on `policy_installed`, how the policy's verdicts apply: `enforce` or `log_only` |
-| `strands.box.control.digest` | on `policy_installed`, the SHA-256 of each policy source's text, as `sha256:` and lowercase hex, comma-separated in the order the subject names the sources. Absent when no authored policy is installed |
+| `strands.box.control.digest` | on `policy_installed`, the SHA-256 of each policy source's text, as `sha256:` and lowercase hex, comma-separated in the order the subject names the sources. Absent when no authored policy is installed. On `extension_started`, the SHA-256 of the extension's program file |
 
 A `workload_started` record states that the box finished its setup and the workload is running inside
 its containment. The box writes `box_started` before it records `policy_installed` and builds the sandbox, and
@@ -371,6 +371,14 @@ reference op://[REDACTED]``. The outcome is `refused` when the program returned 
 reason then says only that, because the program's own words go to stderr alone. Box reads the
 secret of a telemetry target before it opens its records, so a read that fails there is on stderr
 and in no record.
+
+An `extension_started` record states that an [extension](enterprise-extension.md) finished its start
+handshake. The subject is the extension's name, the digest is the SHA-256 of its program file, and
+the detail names its grants, such as `granted: feed`. An `extension_stopped` record states the end
+of one extension. It is `ok` when the box stopped the extension, with a detail such as
+`the box stopped`, and `refused` when the extension did not start or stopped while the box ran,
+with the reason. A detail or reason that ends with `<n> feed frames were lost` counts the copies
+that the extension's queues dropped.
 
 ## Reading a records file
 

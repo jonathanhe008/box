@@ -50,8 +50,164 @@ pub struct SecretSourceCommand {
     program: PathBuf,
     arguments: Vec<String>,
     output: SecretSourceOutput,
-    pass_env: Vec<String>,
-    pass_secret_env: Vec<String>,
+    passes: PassLists,
+}
+
+/// The `PATH` every host program Box launches receives.
+pub const HOST_PROGRAM_PATH: &str = "/usr/bin:/bin";
+
+/// The two pass lists of a host program Box launches, `pass-env` and `pass-secret-env`, checked.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PassLists {
+    plain: Vec<String>,
+    secret: Vec<String>,
+}
+
+/// Why one entry of a pass list is refused, with only the text before any `=` shown.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PassListRefusal {
+    /// `pass-env` or `pass-secret-env`.
+    pub list: &'static str,
+    entry: String,
+    problem: &'static str,
+}
+
+impl std::fmt::Display for PassListRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "has {} in `{}`, which {}",
+            self.entry, self.list, self.problem
+        )
+    }
+}
+
+/// One variable of a host program's environment, whose value is wiped when it drops.
+pub struct LaunchVariable {
+    name: std::ffi::OsString,
+    value: std::ffi::OsString,
+    secret: bool,
+}
+
+impl LaunchVariable {
+    /// The variable's name and value, as a command takes them.
+    pub fn pair(&self) -> (&std::ffi::OsStr, &std::ffi::OsStr) {
+        (&self.name, &self.value)
+    }
+
+    /// The variable's name.
+    pub fn name(&self) -> &std::ffi::OsStr {
+        &self.name
+    }
+
+    /// The variable's value.
+    pub fn value(&self) -> &std::ffi::OsStr {
+        &self.value
+    }
+
+    /// Whether `pass-secret-env` named it, so its value is a credential.
+    pub fn is_secret(&self) -> bool {
+        self.secret
+    }
+}
+
+impl Drop for LaunchVariable {
+    fn drop(&mut self) {
+        wipe(std::mem::take(&mut self.value));
+    }
+}
+
+impl std::fmt::Debug for LaunchVariable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LaunchVariable")
+            .field("name", &self.name)
+            .field("secret", &self.secret)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Wipe one value of the operator's environment that was copied.
+fn wipe(value: std::ffi::OsString) {
+    drop(zeroize::Zeroizing::new(value.into_encoded_bytes()));
+}
+
+impl PassLists {
+    /// Check `pass_env` and `pass_secret_env`, refusing an entry that has no effect or passes
+    /// every variable.
+    pub fn new<I, S, J, T>(
+        pass_env: I,
+        pass_secret_env: J,
+    ) -> std::result::Result<Self, PassListRefusal>
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+        J: IntoIterator<Item = T>,
+        T: Into<String>,
+    {
+        Ok(Self {
+            plain: checked_list("pass-env", pass_env)?,
+            secret: checked_list("pass-secret-env", pass_secret_env)?,
+        })
+    }
+
+    /// The `pass-env` entries.
+    pub fn plain(&self) -> &[String] {
+        &self.plain
+    }
+
+    /// The `pass-secret-env` entries.
+    pub fn secret(&self) -> &[String] {
+        &self.secret
+    }
+
+    /// Whether either list names the variable `name`.
+    #[must_use]
+    pub fn passes(&self, name: &str) -> bool {
+        self.plain
+            .iter()
+            .chain(&self.secret)
+            .any(|entry| entry_matches(entry, name))
+    }
+
+    /// Whether `pass-secret-env` names the variable `name`, by an exact entry or by a prefix entry.
+    #[must_use]
+    pub fn passes_as_secret(&self, name: &str) -> bool {
+        self.secret.iter().any(|entry| entry_matches(entry, name))
+    }
+
+    /// A host program's environment of the fixed `PATH`, `HOME`, and each listed variable of
+    /// `operator`, wiping every other value.
+    pub fn compose(
+        &self,
+        operator: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+    ) -> Vec<LaunchVariable> {
+        let mut composed = vec![LaunchVariable {
+            name: "PATH".into(),
+            value: HOST_PROGRAM_PATH.into(),
+            secret: false,
+        }];
+        for (name, value) in operator {
+            // No pass list names `HOME` or `PATH` away from the values the program gets. A prefix
+            // entry of `pass-secret-env` that matches `HOME` still marks its value secret.
+            let passed = match name.to_str() {
+                Some("HOME") => Some(self.passes_as_secret("HOME")),
+                Some("PATH") | None => None,
+                Some(text) if self.passes(text) => Some(self.passes_as_secret(text)),
+                Some(_) => None,
+            };
+            // A variable that does not pass can be a credential of another program.
+            let Some(secret) = passed else {
+                wipe(value);
+                continue;
+            };
+            composed.push(LaunchVariable {
+                name,
+                value,
+                secret,
+            });
+        }
+        composed
+    }
 }
 
 impl SecretSourceCommand {
@@ -97,8 +253,7 @@ impl SecretSourceCommand {
             program,
             arguments: arguments.to_vec(),
             output: SecretSourceOutput::Text,
-            pass_env: Vec::new(),
-            pass_secret_env: Vec::new(),
+            passes: PassLists::default(),
         })
     }
 
@@ -150,7 +305,8 @@ impl SecretSourceCommand {
         I: IntoIterator<Item = S>,
         S: Into<String>,
     {
-        self.pass_env = pass_list(&self.scheme, "pass-env", names)?;
+        self.passes.plain =
+            checked_list("pass-env", names).map_err(|refusal| self.refusal(&refusal))?;
         Ok(self)
     }
 
@@ -160,8 +316,13 @@ impl SecretSourceCommand {
         I: IntoIterator<Item = S>,
         S: Into<String>,
     {
-        self.pass_secret_env = pass_list(&self.scheme, "pass-secret-env", names)?;
+        self.passes.secret =
+            checked_list("pass-secret-env", names).map_err(|refusal| self.refusal(&refusal))?;
         Ok(self)
+    }
+
+    fn refusal(&self, refusal: &PassListRefusal) -> CredentialError {
+        refused(&self.scheme, refusal.to_string())
     }
 
     /// The scheme this declaration claims.
@@ -184,20 +345,21 @@ impl SecretSourceCommand {
         self.output
     }
 
+    /// The checked pass lists.
+    pub(crate) fn pass_lists(&self) -> &PassLists {
+        &self.passes
+    }
+
     /// Whether either pass list names the variable `name`.
+    #[cfg(test)]
     pub(crate) fn passes(&self, name: &str) -> bool {
-        self.pass_env
-            .iter()
-            .chain(&self.pass_secret_env)
-            .any(|entry| entry_matches(entry, name))
+        self.passes.passes(name)
     }
 
     /// Whether `pass-secret-env` names the variable `name`, by an exact entry or by a prefix entry.
     #[must_use]
     pub fn passes_as_secret(&self, name: &str) -> bool {
-        self.pass_secret_env
-            .iter()
-            .any(|entry| entry_matches(entry, name))
+        self.passes.passes_as_secret(name)
     }
 }
 
@@ -210,7 +372,10 @@ fn entry_matches(entry: &str, name: &str) -> bool {
 }
 
 /// One checked pass list, refused when an entry has no effect or passes every variable.
-fn pass_list<I, S>(scheme: &str, list: &str, names: I) -> Result<Vec<String>>
+fn checked_list<I, S>(
+    list: &'static str,
+    names: I,
+) -> std::result::Result<Vec<String>, PassListRefusal>
 where
     I: IntoIterator<Item = S>,
     S: Into<String>,
@@ -244,10 +409,11 @@ where
             } else {
                 format!("the entry {name:?}")
             };
-            Err(refused(
-                scheme,
-                format!("has {entry} in `{list}`, which {problem}"),
-            ))
+            Err(PassListRefusal {
+                list,
+                entry,
+                problem,
+            })
         })
         .collect()
 }

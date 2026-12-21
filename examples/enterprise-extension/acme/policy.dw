@@ -1,0 +1,7 @@
+// Run any command in the box's shell, except `cat`.
+@id("shell_commands")
+permit (principal, action == Box::Action::"shell:exec", resource);
+
+@id("no-cat")
+forbid (principal, action == Box::Action::"shell:exec", resource)
+when { context.input.command like "cat*" };

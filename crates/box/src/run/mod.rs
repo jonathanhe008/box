@@ -12,6 +12,7 @@
 //! | [`configure`] | writing a validated authority to disk, for `run` |
 //! | [`decisions`] | the channel that gives a library caller each policy decision as it is made |
 //! | [`events`] | the channel that tells a library caller what happened to its run |
+//! | [`extensions`] | the host programs that observe this box's decisions, and their protocol |
 //! | [`contain`] | the ordered path from an argv to a contained process |
 //! | `descriptor_limit` | the box's raised open-file limit, and the limit each child starts with |
 //! | [`telemetry`] | this box's own collector and effective decision recorder |
@@ -29,6 +30,7 @@ pub(crate) mod descriptor_limit;
 #[cfg(unix)]
 pub(crate) mod diagnostics;
 pub(crate) mod events;
+pub(crate) mod extensions;
 pub(crate) mod hardening;
 pub(crate) mod hosted;
 pub(crate) mod installation;

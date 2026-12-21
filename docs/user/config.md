@@ -72,7 +72,7 @@ An unknown key at any level is a load error.
 
 ## Keys
 
-The file carries fourteen keys. `name` and `box_dir` are required.
+The file carries fifteen keys. `name` and `box_dir` are required.
 
 | Key | Type | Meaning |
 |---|---|---|
@@ -83,6 +83,7 @@ The file carries fourteen keys. `name` and `box_dir` are required.
 | `[tool.<name>]` | tables | One process each, which the agent selects by invocation. The label takes the same characters as `name`. |
 | `[egress.<name>]` | tables | Which secret attaches to which outbound destination. |
 | `[secret-source.<scheme>]` | tables | The host program that reads the secret of a reference in `<scheme>://`. See [`[secret-source.<scheme>]`](#secret-sourcescheme). |
+| `[enterprise-extension.<name>]` | tables | A host program that receives copies of this box's decisions and control records. See [`[enterprise-extension.<name>]`](#enterprise-extensionname). |
 | `[mcp.<name>]` | tables | The MCP servers this box declares. |
 | `[telemetry.<label>]` | tables | Where this box's decision records and agent spans go. |
 | `file-attributes` | boolean | Whether write folders on macOS may also set file times, and with them set-ID bits, the group, the owner, and access control lists. `false` by default. |
@@ -91,7 +92,7 @@ The file carries fourteen keys. `name` and `box_dir` are required.
 | `monty` | boolean | Whether a bare `python3` or `python` in the Shell runs Monty, Box's built-in Python subset. `true` by default. With `false`, both names resolve like any other program: a `[tool.python3]` or `[tool.python]`, else the host's `PATH`. |
 | `[gateway]` | table | Settings for every request through the egress gateway: `upgrade_http`, the hosts whose plain `http://` on port 80 the gateway sends as `https://` on port 443. See [`[gateway]`](#gateway). |
 
-The example uses five of the fourteen: `name`, `box_dir`, `policy`, `[agent]`, and one
+The example uses five of the fifteen: `name`, `box_dir`, `policy`, `[agent]`, and one
 `[egress.<name>]` table. It declares no tool, no MCP server, and no telemetry target.
 
 `name` and `box_dir` are the two required keys. `name` labels the box in its record and its
@@ -1645,6 +1646,71 @@ These limits remain:
   any other box can write.
 - On Linux, no sandbox denies a `reads` or `deny` path that is made after the box starts, until the next start. No grant reaches such a path, so a sandbox can see it only inside a system folder that Box adds to each sandbox itself. One exception: Box makes the sandboxes after it reads the secrets. So each sandbox denies a path that appears during that read, such as a folder that the program of the source makes on its first run, though the line says that no sandbox denies it. A path that goes away during that read gets no line, and no sandbox denies it. Start the vault's app before the box, or name a folder that exists.
 - On Linux, keep each `reads` and `deny` path in place while the box runs. If one goes away, a tool or a stdio MCP server whose program is a script doesn't start until the path is back: ``interpreter /bin/bash cannot resolve denied path /home/me/.config/op``. Box adds a few system folders to each sandbox itself, and the startup lines list them under `runtime minimum, added by Core`. If a protected path inside one of those folders goes away and comes back, a sandbox that already runs can read the new path. The agent can also read a protected file through `/etc/localtime` when that name is a link to the file.
+
+<a id="extensionname"></a>
+
+## `[enterprise-extension.<name>]`
+
+Each table declares one extension: a host program that Box starts before the workload, outside
+every sandbox, and that runs until the box stops. It receives copies of the decisions and control
+records it subscribes to, and a copy never delays a decision. [Enterprise extension](enterprise-extension.md) describes
+the protocol the program speaks.
+
+```toml
+[enterprise-extension.audit]
+protocol        = "box.extension.v1"
+command         = ["/usr/local/libexec/acme-box-audit", "--json"]
+pass-env        = ["ACME_AUDIT_URL"]
+pass-secret-env = ["ACME_AUDIT_TOKEN"]
+reads           = ["~/.config/acme"]
+grant           = ["feed"]
+```
+
+The table launches its program the way a [`[secret-source.<scheme>]`](#secret-sourcescheme) table
+does, with the same keys for the program, its environment, and the paths it keeps from the
+workload.
+
+| Key | Type | Meaning |
+|---|---|---|
+| `protocol` | string | Required. The version of the contract between Box and the program: `box.extension.v1`. |
+| `command` | string array | Required. The program, as an absolute path, then its arguments. |
+| `pass-env` | string array | The operator's plain settings the program receives, when they are set. An entry that ends with `*` names a prefix. |
+| `pass-secret-env` | string array | The operator's credentials the program receives, when they are set. No `env://` or `secret://` reference can read one. |
+| `reads` | string array | The paths the program reads, which no grant may reach. |
+| `deny` | string array | Other paths of the program's own, which no grant may reach. |
+| `grant` | string array | Required. The capabilities the program may be granted, which narrows what it requests. `[]` grants none. |
+| `required` | boolean | Whether a failed start refuses the box. `true` by default. |
+
+The name is a lowercase letter, then at most 31 lowercase letters, digits, `_`, or `-`. A `grant`
+entry is `feed`.
+
+The program starts from `/` with an environment Box composes: the operator's `HOME`, the `PATH`
+`/usr/bin:/bin`, and each variable a pass list names. It inherits nothing else from
+`strands-box run`. A pass-list entry of `*`, `PATH`, or `HOME`, and one that is empty or holds `=`,
+is refused, as a secret source's is. `reads` and `deny` follow the
+[secret-source rules](#what-box-protects): an absolute path or one under `~/`, with no pattern
+and no `..`.
+
+Box checks the program file as it checks the program of a secret source, before it stores a new box
+record: a write grant can't cover the program, a symbolic link on the way, or a folder that holds
+one of them. A refusal reads ``this write grant can change [enterprise-extension.audit] command
+/usr/local/libexec/acme-box-audit or its path. Keep the program of each extension outside every
+process's write grants``. Box doesn't protect a file that a later element of `command` names. When
+the box starts, it prints one line for each table:
+
+```text
+strands-box: note[B0217]: [enterprise-extension.audit]: runs /usr/local/libexec/acme-box-audit outside every sandbox, with `HOME`, a fixed `PATH`, and ACME_AUDIT_TOKEN, ACME_AUDIT_URL; may use feed (copies of the decision and control records it subscribes to)
+```
+
+A table with `required = false` whose program is not installed is left out of the run, with a
+`B0217` line that says so. A missing program in a required table refuses the box: ``invalid
+`[enterprise-extension.audit]` table: its program cannot run: ...``.
+
+On Linux, the kernel ends the program when `strands-box run` dies. macOS has no such call, so there
+the program must exit when its stdin ends.
+
+A box that declares an extension stores its record at version 47. A build that knows no extension
+refuses that record.
 
 ## `[mcp.<name>]`
 

@@ -1,4 +1,5 @@
-//! The configured programs whose identities belong to one run: each tool, and each secret source.
+//! The configured programs whose identities belong to one run: each tool, each secret source, and
+//! each extension.
 
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -8,9 +9,10 @@ use std::sync::Arc;
 use containment::{Operation, Scope};
 
 use crate::error::{BoxError, ConfigError};
-use crate::record::config::Record;
+use crate::record::config::extension::ExtensionEntry;
 use crate::record::config::filesystem::DirectReach;
 use crate::record::config::secret_source::SecretSourceEntry;
+use crate::record::config::{AuthoritySource, ProcessTables, Record};
 use crate::record::layout::{
     disk_identity, lies_within, open_without_following, resolved_through_links,
 };
@@ -23,6 +25,8 @@ pub(crate) struct ConfiguredCommands {
     tools: BTreeMap<String, Arc<ConfiguredCommand>>,
     /// The program of each `[secret-source.<scheme>]` table, which no workload may change.
     sources: BTreeMap<String, Arc<ConfiguredCommand>>,
+    /// The program of each `[enterprise-extension.<name>]` table, which no workload may change.
+    extensions: BTreeMap<String, Arc<ConfiguredCommand>>,
 }
 
 /// The file each bare name runs in the hosted Shell, from the `[tool]` tables that answer to it.
@@ -145,7 +149,12 @@ impl ConfiguredCommands {
             })
             .collect::<Result<_, BoxError>>()?;
         let sources = Self::source_programs(&record.secret_source)?;
-        Ok(Self { tools, sources })
+        let extensions = Self::extension_programs(&record.extension)?;
+        Ok(Self {
+            tools,
+            sources,
+            extensions,
+        })
     }
 
     /// The program of each `[secret-source.<scheme>]` table alone, opened and checked.
@@ -153,8 +162,18 @@ impl ConfiguredCommands {
         entries: &BTreeMap<String, SecretSourceEntry>,
     ) -> Result<Self, BoxError> {
         Ok(Self {
-            tools: BTreeMap::new(),
             sources: Self::source_programs(entries)?,
+            ..Self::default()
+        })
+    }
+
+    /// The program of each `[enterprise-extension.<name>]` table alone, opened and checked.
+    pub(crate) fn of_extensions(
+        entries: &BTreeMap<String, ExtensionEntry>,
+    ) -> Result<Self, BoxError> {
+        Ok(Self {
+            extensions: Self::extension_programs(entries)?,
+            ..Self::default()
         })
     }
 
@@ -172,18 +191,28 @@ impl ConfiguredCommands {
                     .command
                     .first()
                     .ok_or_else(|| refuse("has an empty command".to_string()))?;
-                // The program is an absolute path, so no search path finds it.
-                let nowhere = std::ffi::OsStr::new("");
-                super::contain::executable::resolve(program, nowhere)
-                    .map_err(|error| refuse(format!("its program cannot run: {error}")))?;
-                let mut command =
-                    ConfiguredCommand::load(format!("[secret-source.{scheme}]"), program, nowhere)?;
-                // A workload that can change one link of the chain chooses the file that the
-                // next run starts.
-                command.links = links_on_the_way(Path::new(program)).map_err(|error| {
-                    refuse(format!("its program path cannot be inspected: {error}"))
-                })?;
+                let command = host_program(format!("[secret-source.{scheme}]"), program, refuse)?;
                 Ok((scheme.clone(), Arc::new(command)))
+            })
+            .collect()
+    }
+
+    fn extension_programs(
+        entries: &BTreeMap<String, ExtensionEntry>,
+    ) -> Result<BTreeMap<String, Arc<ConfiguredCommand>>, BoxError> {
+        entries
+            .iter()
+            .map(|(name, entry)| {
+                let refuse = |reason: String| ConfigError::Extension {
+                    name: name.clone(),
+                    reason,
+                };
+                let command = host_program(
+                    format!("[enterprise-extension.{name}]"),
+                    entry.program(),
+                    refuse,
+                )?;
+                Ok((name.clone(), Arc::new(command)))
             })
             .collect()
     }
@@ -193,14 +222,41 @@ impl ConfiguredCommands {
         self.sources.get(scheme)
     }
 
+    /// The checked program of the `[enterprise-extension.<name>]` table for `name`.
+    pub(crate) fn extension(&self, name: &str) -> Option<&Arc<ConfiguredCommand>> {
+        self.extensions.get(name)
+    }
+
     /// Whether this value holds the program of a secret source.
     pub(crate) fn has_sources(&self) -> bool {
         !self.sources.is_empty()
     }
 
-    /// Each program that no workload may change: of a tool, and of a secret source.
+    /// Refuse each process table of `tables` with a write grant that can change a host program of
+    /// this value, so no host program starts in that configuration.
+    pub(crate) fn refuse_writes_to_programs(
+        &self,
+        tables: &ProcessTables,
+        protected_sources: &[AuthoritySource],
+    ) -> Result<(), BoxError> {
+        for table in &tables.tables {
+            let reach = super::contain::boundary::judge_lists(
+                &table.spec,
+                &table.name,
+                tables,
+                protected_sources,
+            )?;
+            self.validate_reach(&table.name, &reach)?;
+        }
+        Ok(())
+    }
+
+    /// Each program that no workload may change: of a tool, a secret source, and an extension.
     fn protected(&self) -> impl Iterator<Item = &Arc<ConfiguredCommand>> {
-        self.tools.values().chain(self.sources.values())
+        self.tools
+            .values()
+            .chain(self.sources.values())
+            .chain(self.extensions.values())
     }
 
     pub(crate) fn get(&self, label: &str) -> Option<&Arc<ConfiguredCommand>> {
@@ -338,6 +394,8 @@ impl ConfiguredCommands {
                             command.path.display(),
                             if command.table.starts_with("[secret-source.") {
                                 "the program of each secret source"
+                            } else if command.table.starts_with("[enterprise-extension.") {
+                                "the program of each extension"
                             } else {
                                 "configured tools"
                             }
@@ -515,6 +573,24 @@ fn holds(outer: &Path, entry: &Path) -> bool {
         .is_some_and(|folder| lies_within(folder, outer))
 }
 
+/// The host program `program` that `table` runs outside every sandbox, opened and checked, with
+/// each symbolic link on the way to it protected; `refuse` words each refusal of the table.
+fn host_program(
+    table: String,
+    program: &str,
+    refuse: impl Fn(String) -> ConfigError,
+) -> Result<ConfiguredCommand, BoxError> {
+    // The program is an absolute path, so no search path finds it.
+    let nowhere = std::ffi::OsStr::new("");
+    super::contain::executable::resolve(program, nowhere)
+        .map_err(|error| refuse(format!("its program cannot run: {error}")))?;
+    let mut command = ConfiguredCommand::load(table, program, nowhere)?;
+    // A workload that can change one link of the chain chooses the file that the next run starts.
+    command.links = links_on_the_way(Path::new(program))
+        .map_err(|error| refuse(format!("its program path cannot be inspected: {error}")))?;
+    Ok(command)
+}
+
 /// Each symbolic link that the resolution of the absolute `path` passes through, spelled as the
 /// resolved folder that holds it and its own name.
 fn links_on_the_way(path: &Path) -> std::io::Result<Vec<PathBuf>> {
@@ -681,6 +757,7 @@ mod tests {
             contained_mcp: Default::default(),
             telemetry: Default::default(),
             secret_source: Default::default(),
+            extension: Default::default(),
         }
     }
 
@@ -787,6 +864,90 @@ mod tests {
             .validate_reach("[agent]", &reach(&home, &output))
             .expect("an unrelated folder stays writable");
         assert!(commands.mutation_refusal(&output.join("file")).is_none());
+    }
+
+    /// **An extension program is protected like a secret-source program**: a write grant over the
+    /// program, the file it resolves to, a folder that holds a link on the way, or a folder above
+    /// one of them is refused, and so is a Shell or Monty mutation there; a folder beside stays
+    /// writable. The loaded record and the extension programs alone protect it alike.
+    #[test]
+    fn an_extension_program_and_each_link_on_the_way_are_protected() {
+        let directory = tempfile::tempdir().expect("directory");
+        let home = directory
+            .path()
+            .canonicalize()
+            .expect("canonical directory");
+        let project = home.join("project");
+        let cellar = project.join("cellar");
+        let bin = project.join("bin");
+        let output = project.join("output");
+        for folder in [&project, &cellar, &bin, &output] {
+            std::fs::create_dir(folder).expect("folder");
+        }
+        let target = cellar.join("audit");
+        let link = bin.join("audit");
+        program(&target);
+        std::os::unix::fs::symlink(&target, &link).expect("symbolic link");
+        let mut record = record(Path::new("/bin/sh"));
+        record.tool.clear();
+        record.extension.insert(
+            "audit".to_string(),
+            ExtensionEntry::running(&link.display().to_string()),
+        );
+
+        for commands in [
+            ConfiguredCommands::load(&record).expect("the program loads"),
+            ConfiguredCommands::of_extensions(&record.extension).expect("the program loads"),
+        ] {
+            for writable in [&project, &cellar, &bin, &target] {
+                let error = commands
+                    .validate_reach("[agent]", &reach(&home, writable))
+                    .expect_err("the program of an extension cannot be writable")
+                    .to_string();
+                assert_eq!(
+                    error,
+                    format!(
+                        "`[agent]` filesystem entry {:?} is refused: this write grant can change \
+                         [enterprise-extension.audit] command {} or its path. Keep the program of each \
+                         extension outside every process's write grants",
+                        writable.display().to_string(),
+                        target.display()
+                    )
+                );
+            }
+            for mutation in [&project, &cellar, &bin, &target, &link] {
+                assert!(
+                    matches!(
+                        commands.mutation_refusal(mutation),
+                        Some(CommandMutationRefusal::CommandOrAncestor)
+                    ),
+                    "{}",
+                    mutation.display()
+                );
+            }
+            commands
+                .validate_reach("[agent]", &reach(&home, &output))
+                .expect("an unrelated folder stays writable");
+        }
+    }
+
+    #[test]
+    fn a_required_extension_whose_program_is_absent_does_not_load() {
+        let directory = tempfile::tempdir().expect("directory");
+        let absent = directory.path().join("absent");
+        let entries = BTreeMap::from([(
+            "audit".to_string(),
+            ExtensionEntry::running(&absent.display().to_string()),
+        )]);
+        let error = ConfiguredCommands::of_extensions(&entries)
+            .expect_err("no program, no extension")
+            .to_string();
+        assert!(
+            error.starts_with(
+                "invalid `[enterprise-extension.audit]` table: its program cannot run:"
+            ),
+            "{error}"
+        );
     }
 
     /// A record with no tool, whose `[secret-source.op]` table runs `program`.
@@ -2008,6 +2169,7 @@ mod left_out_tests {
             contained_mcp: Default::default(),
             telemetry: Default::default(),
             secret_source: Default::default(),
+            extension: Default::default(),
         }
     }
 

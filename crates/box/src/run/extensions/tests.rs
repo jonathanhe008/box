@@ -1,0 +1,613 @@
+//! The hub against real processes: `/bin/sh` scripts that speak the protocol.
+
+use std::path::Path;
+use std::sync::Mutex;
+
+use telemetry::{Collector, DecisionRecord, TelemetryConfig};
+
+use super::*;
+
+/// The hub under test, the collector its control records go through, and each control record the
+/// collector made, as OTLP/JSON.
+struct Harness {
+    hub: Arc<ExtensionHub>,
+    collector: Arc<Collector>,
+    controls: Arc<Mutex<Vec<Value>>>,
+}
+
+/// A hub whose control records go through a collector with no target, whose observer feeds the
+/// hub and keeps each control record.
+fn hub() -> Harness {
+    let collector = Arc::new(telemetry::open(TelemetryConfig::for_box("demo")).expect("open"));
+    let recording = Arc::clone(&collector);
+    let hub = ExtensionHub::new(
+        "box-0123456789abcdef",
+        "demo",
+        collector.run_id(),
+        Arc::new(move |record| recording.control(record)),
+    );
+    let controls = Arc::new(Mutex::new(Vec::new()));
+    let (feed, kept) = (Arc::clone(&hub.feed), Arc::clone(&controls));
+    let _ = collector.observe_records(Arc::new(move |record: &ObservedRecord<'_>| {
+        feed.offer(record);
+        if record.decision().is_none() {
+            let json = serde_json::from_str(&record.otlp_json().expect("a rendered record"))
+                .expect("one JSON record");
+            kept.lock().unwrap().push(json);
+        }
+    }));
+    Harness {
+        hub,
+        collector,
+        controls,
+    }
+}
+
+/// `script`, run by `/bin/sh` as the extension `name`, with `$DIR` naming `directory`.
+fn launch(name: &str, script: &str, directory: &Path, required: bool) -> Launch {
+    Launch {
+        name: name.to_string(),
+        program: "/bin/sh".into(),
+        arguments: vec!["-c".to_string(), script.to_string()],
+        environment: credentials::PassLists::new(["DIR"], Vec::<String>::new())
+            .expect("a pass list")
+            .compose([("DIR".into(), directory.as_os_str().to_owned())]),
+        grant: None,
+        required,
+        program_sha256: "sha256:00".to_string(),
+        checked: None,
+    }
+}
+
+/// Send `initialize` for `capabilities`, and keep Box's answer in `$DIR/initialize`.
+fn initialize(capabilities: &str) -> String {
+    format!(
+        "printf '%s\\n' '{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":\
+         {{\"protocolVersion\":1,\"name\":\"probe\",\"capabilities\":{capabilities}}}}}'\n\
+         read -r answer; printf '%s\\n' \"$answer\" > \"$DIR/initialize\"\n"
+    )
+}
+
+/// Send one request line, and keep Box's answer in `$DIR/<file>`.
+fn request(line: &str, file: &str) -> String {
+    format!(
+        "printf '%s\\n' '{line}'\nread -r answer; printf '%s\\n' \"$answer\" > \"$DIR/{file}\"\n"
+    )
+}
+
+const INITIALIZED: &str = "printf '%s\\n' '{\"jsonrpc\":\"2.0\",\"method\":\"initialized\"}'\n";
+
+/// Copy fd 3 to `$DIR/frames` until Box ends it.
+const COPY_FRAMES: &str = "cat <&3 > \"$DIR/frames\"\n";
+
+fn answer(directory: &Path, file: &str) -> Value {
+    let text = std::fs::read_to_string(directory.join(file))
+        .unwrap_or_else(|error| panic!("{file}: {error}"));
+    serde_json::from_str(&text).unwrap_or_else(|error| panic!("{file}: {error}: {text}"))
+}
+
+/// The string value of the attribute `key` of the OTLP/JSON `record`, if it has one.
+fn attribute(record: &Value, key: &str) -> Option<String> {
+    record["attributes"]
+        .as_array()?
+        .iter()
+        .find(|pair| pair["key"] == key)?["value"]["stringValue"]
+        .as_str()
+        .map(str::to_string)
+}
+
+/// Each extension control record: its operation, outcome, and reason or detail.
+fn operations(records: &Mutex<Vec<Value>>) -> Vec<(String, String, String)> {
+    records
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|record| {
+            let operation = attribute(record, "strands.box.control.operation")?;
+            operation.starts_with("extension_").then(|| {
+                (
+                    operation,
+                    attribute(record, "strands.box.control.outcome").unwrap_or_default(),
+                    attribute(record, "strands.box.control.reason")
+                        .or_else(|| attribute(record, "strands.box.control.detail"))
+                        .unwrap_or_default(),
+                )
+            })
+        })
+        .collect()
+}
+
+fn deny() -> DecisionRecord {
+    DecisionRecord::deny(
+        "Box::Action::\"shell:exec\"",
+        "cat",
+        "<default-deny>",
+        "no permit matched",
+    )
+    .caused_by(telemetry::DecisionCause::NoMatch)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_started_extension_is_granted_feed_and_receives_each_decision_on_fd_3() {
+    let directory = tempfile::tempdir().unwrap();
+    let script = format!(
+        "{}{}{INITIALIZED}{COPY_FRAMES}",
+        initialize("[\"feed\",\"policy\",\"frobnicate\"]"),
+        request(
+            r#"{"jsonrpc":"2.0","id":2,"method":"feed/subscribe","params":{"id":"all","kinds":["decision"]}}"#,
+            "subscribe"
+        ),
+    );
+    let Harness {
+        hub,
+        collector,
+        controls: records,
+    } = hub();
+    hub.start(
+        launch("probe", &script, directory.path(), true),
+        START_DEADLINE,
+    )
+    .await
+    .expect("the extension starts");
+    collector.record(deny());
+    hub.stop().await;
+
+    let initialized = answer(directory.path(), "initialize");
+    assert_eq!(initialized["id"], 1);
+    let result = &initialized["result"];
+    assert_eq!(result["protocolVersion"], 1);
+    assert_eq!(result["granted"], json!(["feed"]));
+    assert_eq!(
+        result["refused"],
+        json!([
+            {"capability": "policy", "reason": "not supported by this box"},
+            {"capability": "frobnicate", "reason": "not supported by this box"},
+        ])
+    );
+    assert_eq!(result["box"]["id"], "box-0123456789abcdef");
+    assert_eq!(result["box"]["run"], collector.run_id());
+    assert_eq!(answer(directory.path(), "subscribe")["result"], json!({}));
+
+    let frames = std::fs::read_to_string(directory.path().join("frames")).unwrap();
+    let frames: Vec<Value> = frames
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(frames.len(), 1, "{frames:?}");
+    assert_eq!(frames[0]["sub"], "all");
+    assert_eq!(
+        attribute(&frames[0]["record"], "strands.box.policy.resource").as_deref(),
+        Some("cat")
+    );
+
+    let recorded = operations(&records);
+    assert_eq!(
+        recorded,
+        [
+            (
+                "extension_started".to_string(),
+                "ok".to_string(),
+                "granted: feed".to_string()
+            ),
+            (
+                "extension_stopped".to_string(),
+                "ok".to_string(),
+                "the box stopped".to_string()
+            ),
+        ]
+    );
+    let started = records.lock().unwrap().iter().find_map(|record| {
+        (attribute(record, "strands.box.control.operation").as_deref() == Some("extension_started"))
+            .then(|| attribute(record, "strands.box.control.digest"))
+    });
+    assert_eq!(
+        started,
+        Some(Some("sha256:00".to_string())),
+        "the start names the program's digest"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_required_extension_that_never_sends_initialized_refuses_the_start() {
+    let directory = tempfile::tempdir().unwrap();
+    let script = format!(
+        "{}while read -r line; do :; done\n",
+        initialize("[\"feed\"]")
+    );
+    let Harness {
+        hub,
+        controls: records,
+        ..
+    } = hub();
+    let started = std::time::Instant::now();
+    let refusal = hub
+        .start(
+            launch("probe", &script, directory.path(), true),
+            Duration::from_millis(500),
+        )
+        .await
+        .expect_err("the start is refused");
+    assert!(started.elapsed() < Duration::from_secs(10));
+    assert_eq!(refusal.code(), ::diagnostics::Code::B0125.into());
+    assert_eq!(
+        refusal.to_string(),
+        "the required extension `probe` did not start: it did not send `initialized` within 500ms"
+    );
+    assert_eq!(
+        operations(&records),
+        [(
+            "extension_stopped".to_string(),
+            "refused".to_string(),
+            "it did not send `initialized` within 500ms".to_string()
+        )]
+    );
+    hub.stop().await;
+    assert_eq!(
+        operations(&records).len(),
+        1,
+        "a refused start is reported once"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_extension_that_is_not_required_and_fails_lets_the_start_continue() {
+    let directory = tempfile::tempdir().unwrap();
+    let Harness {
+        hub,
+        controls: records,
+        ..
+    } = hub();
+    hub.start(
+        launch("probe", "exit 3", directory.path(), false),
+        START_DEADLINE,
+    )
+    .await
+    .expect("the box continues without the extension");
+    let recorded = operations(&records);
+    assert_eq!(recorded.len(), 1, "{recorded:?}");
+    assert_eq!(recorded[0].0, "extension_stopped");
+    assert_eq!(recorded[0].1, "refused");
+    assert!(
+        recorded[0].2.contains("exit status: 3") || recorded[0].2.contains("stdout"),
+        "{recorded:?}"
+    );
+    assert_eq!(hub.broadcast("box/stopping", &json!({})), 0, "nothing runs");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_program_that_cannot_start_refuses_a_required_extension() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut missing = launch("probe", "", directory.path(), true);
+    missing.program = directory.path().join("absent");
+    let Harness { hub, .. } = hub();
+    let refusal = hub
+        .start(missing, START_DEADLINE)
+        .await
+        .expect_err("refused");
+    assert!(refusal.to_string().contains("did not start"), "{refusal}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn another_protocol_version_refuses_a_required_extension() {
+    let directory = tempfile::tempdir().unwrap();
+    let script = request(
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":2,"capabilities":["feed"]}}"#,
+        "initialize",
+    ) + "while read -r line; do :; done\n";
+    let Harness { hub, .. } = hub();
+    let refusal = hub
+        .start(
+            launch("probe", &script, directory.path(), true),
+            START_DEADLINE,
+        )
+        .await
+        .expect_err("refused");
+    assert!(
+        refusal.to_string().contains("this box speaks 1"),
+        "{refusal}"
+    );
+    let answered = answer(directory.path(), "initialize");
+    assert_eq!(answered["error"]["code"], -32602, "{answered}");
+}
+
+/// **A method of a capability `initialize` did not grant is refused, and so is a method no
+/// capability answers**, and once the extension runs, a malformed line is answered and the
+/// extension keeps running.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_method_outside_the_grants_is_refused_by_its_code() {
+    let directory = tempfile::tempdir().unwrap();
+    let script = format!(
+        "{}{}{}{INITIALIZED}{}{COPY_FRAMES}",
+        initialize("[\"feed\"]"),
+        request(
+            r#"{"jsonrpc":"2.0","id":2,"method":"feed/subscribe","params":{"id":"a","kinds":["decision"]}}"#,
+            "subscribe"
+        ),
+        request(
+            r#"{"jsonrpc":"2.0","id":3,"method":"policy/set","params":{}}"#,
+            "policy"
+        ),
+        request(
+            "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"feed/subscribe\",\r\"params\":{}}",
+            "carriage"
+        ),
+    );
+    let mut narrowed = launch("probe", &script, directory.path(), true);
+    narrowed.grant = Some(Vec::new());
+    let Harness {
+        hub,
+        controls: records,
+        ..
+    } = hub();
+    hub.start(narrowed, START_DEADLINE)
+        .await
+        .expect("an extension granted nothing still starts");
+    // The malformed line follows `initialized`, so its answer comes once the box runs.
+    let carriage = directory.path().join("carriage");
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while std::fs::metadata(&carriage).map_or(true, |file| file.len() == 0)
+        && std::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    hub.stop().await;
+    assert_eq!(
+        operations(&records),
+        [
+            (
+                "extension_started".to_string(),
+                "ok".to_string(),
+                "granted: none".to_string()
+            ),
+            (
+                "extension_stopped".to_string(),
+                "ok".to_string(),
+                "the box stopped".to_string()
+            ),
+        ],
+        "the extension ran until the box stopped it, past its malformed line"
+    );
+
+    assert_eq!(
+        answer(directory.path(), "initialize")["result"]["refused"],
+        json!([{"capability": "feed", "reason": "not granted by the operator"}])
+    );
+    assert_eq!(
+        answer(directory.path(), "subscribe")["error"]["code"],
+        -33001
+    );
+    assert_eq!(answer(directory.path(), "policy")["error"]["code"], -32601);
+    assert_eq!(
+        answer(directory.path(), "carriage")["error"]["code"],
+        -32600
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_before_initialize_is_refused_and_initialized_before_it_ends_the_start() {
+    let directory = tempfile::tempdir().unwrap();
+    let script = format!(
+        "{}{INITIALIZED}while read -r line; do :; done\n",
+        request(
+            r#"{"jsonrpc":"2.0","id":1,"method":"feed/subscribe","params":{"id":"a","kinds":["decision"]}}"#,
+            "early"
+        ),
+    );
+    let Harness { hub, .. } = hub();
+    let refusal = hub
+        .start(
+            launch("probe", &script, directory.path(), true),
+            START_DEADLINE,
+        )
+        .await
+        .expect_err("refused");
+    assert_eq!(answer(directory.path(), "early")["error"]["code"], -32600);
+    assert!(
+        refusal
+            .to_string()
+            .contains("it sent `initialized` before `initialize`"),
+        "{refusal}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_extension_that_exits_while_the_box_runs_is_reported_once() {
+    let directory = tempfile::tempdir().unwrap();
+    let script = format!(
+        "{}{INITIALIZED}read -r line\nexit 0\n",
+        initialize("[\"feed\"]")
+    );
+    let Harness {
+        hub,
+        controls: records,
+        ..
+    } = hub();
+    hub.start(
+        launch("probe", &script, directory.path(), true),
+        START_DEADLINE,
+    )
+    .await
+    .expect("started");
+    // The script exits once it reads a line: the `box/stopping` the broadcast sends.
+    assert_eq!(hub.broadcast("box/stopping", &json!({})), 1);
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while operations(&records).len() < 2 && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    hub.stop().await;
+    let recorded = operations(&records);
+    assert_eq!(recorded.len(), 2, "{recorded:?}");
+    assert_eq!(recorded[1].0, "extension_stopped");
+    assert_eq!(recorded[1].1, "refused");
+    assert!(recorded[1].2.contains("exited"), "{recorded:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_extension_that_ignores_the_stop_is_killed_after_its_grace() {
+    let directory = tempfile::tempdir().unwrap();
+    let script = format!(
+        "echo $$ > \"$DIR/pid\"\n{}{INITIALIZED}trap '' TERM\nexec 0</dev/null 3<&-\n\
+         while :; do sleep 1; done\n",
+        initialize("[]")
+    );
+    let Harness {
+        hub,
+        controls: records,
+        ..
+    } = hub();
+    hub.start(
+        launch("probe", &script, directory.path(), true),
+        START_DEADLINE,
+    )
+    .await
+    .expect("started");
+    let pid: i32 = std::fs::read_to_string(directory.path().join("pid"))
+        .expect("the script's pid")
+        .trim()
+        .parse()
+        .expect("a pid");
+    let started = std::time::Instant::now();
+    hub.stop().await;
+    // SAFETY: signal 0 only asks whether the process is there.
+    let alive = unsafe { libc::kill(pid, 0) } == 0;
+    assert!(
+        !alive,
+        "the extension that ignored the stop was killed and reaped"
+    );
+    assert!(started.elapsed() >= STOP_GRACE, "{:?}", started.elapsed());
+    assert!(
+        started.elapsed() < STOP_GRACE * 3,
+        "{:?}",
+        started.elapsed()
+    );
+    let recorded = operations(&records);
+    assert_eq!(
+        recorded.last().map(|(_, _, detail)| detail.as_str()),
+        Some("the box stopped; it was killed after 5 s"),
+        "{recorded:?}"
+    );
+}
+
+/// **Each capability `grant` accepts has a module, and each module a name `grant` accepts**, so
+/// a new capability is refused at load until both name it.
+#[test]
+fn the_capabilities_grant_accepts_are_the_modules_the_hub_registers() {
+    let hub = ExtensionHub::new("box-0123456789abcdef", "demo", "run", Arc::new(|_| {}));
+    let modules: Vec<&str> = hub
+        .registry
+        .capabilities
+        .iter()
+        .map(|capability| capability.name())
+        .collect();
+    assert_eq!(modules, crate::record::config::extension::CAPABILITIES);
+    for name in modules {
+        assert_ne!(
+            crate::record::config::extension::disclosed(name),
+            "an unknown capability"
+        );
+    }
+}
+
+/// Whether `pid` runs: a process that is gone or a zombie that waits for its reaper does not.
+fn runs(pid: i32) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
+        stat.rsplit_once(") ")
+            .is_some_and(|(_, rest)| !rest.starts_with('Z'))
+    })
+}
+
+/// **A stop ends every process the extension started**, so no host program the operator
+/// configured outlives the run and its lock: a child the script leaves running when it exits is
+/// gone once the stop returns.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_ends_the_processes_the_extension_left_behind() {
+    let directory = tempfile::tempdir().unwrap();
+    let script = format!(
+        "sleep 300 </dev/null >/dev/null 2>&1 3<&- &\necho $! > \"$DIR/child\"\n{}{INITIALIZED}\
+         while read -r line; do :; done\nexit 0\n",
+        initialize("[\"feed\"]")
+    );
+    let Harness { hub, .. } = hub();
+    hub.start(
+        launch("probe", &script, directory.path(), true),
+        START_DEADLINE,
+    )
+    .await
+    .expect("started");
+    let child: i32 = std::fs::read_to_string(directory.path().join("child"))
+        .expect("the child's pid")
+        .trim()
+        .parse()
+        .expect("a pid");
+    assert!(runs(child), "the child runs while the extension runs");
+    hub.stop().await;
+    assert!(!runs(child), "the child the extension left was ended");
+}
+
+/// **An extension that exits on its own while the box runs takes its children with it.**
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn an_extension_that_exits_while_the_box_runs_leaves_no_child() {
+    let directory = tempfile::tempdir().unwrap();
+    let script = format!(
+        "sleep 300 </dev/null >/dev/null 2>&1 3<&- &\necho $! > \"$DIR/child\"\n{}{INITIALIZED}\
+         read -r line\nexit 0\n",
+        initialize("[\"feed\"]")
+    );
+    let Harness {
+        hub,
+        controls: records,
+        ..
+    } = hub();
+    hub.start(
+        launch("probe", &script, directory.path(), true),
+        START_DEADLINE,
+    )
+    .await
+    .expect("started");
+    let child: i32 = std::fs::read_to_string(directory.path().join("child"))
+        .expect("the child's pid")
+        .trim()
+        .parse()
+        .expect("a pid");
+    assert_eq!(hub.broadcast("box/stopping", &json!({})), 1);
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while (operations(&records).len() < 2 || runs(child)) && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(!runs(child), "the child the extension left was ended");
+    hub.stop().await;
+}
+
+/// **The program starts with its composed environment and nothing of the box's own**, and its
+/// stderr lines reach the box's messages, not the terminal directly.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_program_receives_only_its_composed_environment() {
+    assert!(
+        std::env::var_os("HOME").is_some(),
+        "the test process has a HOME the program must not inherit"
+    );
+    let directory = tempfile::tempdir().unwrap();
+    let script = format!(
+        "env > \"$DIR/env\"\necho 'a line for the operator' >&2\n{}{INITIALIZED}",
+        initialize("[]")
+    );
+    let Harness { hub, .. } = hub();
+    hub.start(
+        launch("probe", &script, directory.path(), true),
+        START_DEADLINE,
+    )
+    .await
+    .expect("started");
+    hub.stop().await;
+    let environment = std::fs::read_to_string(directory.path().join("env")).unwrap();
+    let mut names: Vec<&str> = environment
+        .lines()
+        .filter_map(|line| line.split_once('=').map(|(name, _)| name))
+        // The shell itself sets these.
+        .filter(|name| !matches!(*name, "PWD" | "SHLVL" | "_" | "OLDPWD"))
+        .collect();
+    names.sort_unstable();
+    assert_eq!(names, ["DIR", "PATH"], "{environment}");
+}
