@@ -8,7 +8,8 @@ use std::sync::{Arc, Mutex};
 use egress_gateway::{
     EffectAttempt as EgressEffectAttempt, EffectInterceptor as EgressEffectInterceptor,
     EffectOutcome as EgressEffectOutcome, EffectPermit as EgressEffectPermit, McpFrame,
-    McpListReply, McpSource, ProtocolView, ReplyObserver as EgressReplyObserver,
+    McpListReply, McpSource, OperationDirectory, ProtocolView,
+    ReplyObserver as EgressReplyObserver,
 };
 
 use crate::GovernedBox;
@@ -291,6 +292,7 @@ impl EgressEffectInterceptor for EgressPolicyInterceptor {
                     self.mcp_gates(mcp, *mcp_source)
                         .map(|mcp_grant| (Some(request_id), mcp_grant))
                 })
+                .and_then(|grant| self.operation_gate(*protocol).map(|()| grant))
             }
             // Response release records nothing: the HTTP permit already records the reply.
             EgressEffectAttempt::ResponseRelease { .. } => Ok((None, (None, None))),
@@ -318,9 +320,57 @@ impl EgressEffectInterceptor for EgressPolicyInterceptor {
         self.report_if_remote_finished();
         staged
     }
+
+    fn operations<'a>(&'a self, routes: &'a [String]) -> Option<Box<dyn OperationDirectory + 'a>> {
+        Some(Box::new(self.policy.operations().on(routes)))
+    }
 }
 
 impl EgressPolicyInterceptor {
+    /// The per-operation refinement of an allowed `http:request` whose declared service declares
+    /// its operation. It refuses only on a `forbid`, or on an unreadable body a rule names.
+    fn operation_gate(&self, view: Option<&ProtocolView>) -> Result<(), String> {
+        let Some(view) = view else {
+            return Ok(());
+        };
+        // An envelope body whose call Box can't read could be any operation of the route's
+        // declared services, so it is refused when a rule names one of them.
+        for service in view.unread_services() {
+            if let Some(decision @ Decision::Deny { .. }) = self.policy.refine_unread(service) {
+                return Err(format!(
+                    "per-operation gate ({service}, its operation unread): {decision}"
+                ));
+            }
+        }
+        let (Some(service), Some(operation)) = (view.declared_service(), view.operation()) else {
+            return Ok(());
+        };
+        // The gateway reads the input of a typed operation sent in the protocol its service types
+        // it in, so a call with no input is unreadable: a body Box can't parse, a positional
+        // `params`, one past the typed-input bound, or a request in another protocol, whose
+        // members may travel outside the body.
+        let readable = view.input().is_some();
+        let decision = self.policy.refine_operation(
+            &self.governed,
+            &self.principal,
+            crate::operations::OperationCall {
+                service,
+                operation,
+                input: view.input(),
+                readable,
+            },
+        );
+        match decision {
+            Some(decision @ Decision::Deny { .. }) => {
+                let action = crate::schema::ActionIdentity::mcp_tool(service, operation);
+                Err(format!(
+                    "per-operation gate ({}): {decision}",
+                    diagnostic_context(&action.observer_action())
+                ))
+            }
+            _ => Ok(()),
+        }
+    }
     /// Observe one `tools/list` reply, and stage the catalog once its last page arrives
     /// (docs/design/decisions.md#remote-tool-schemas-are-discovered-at-runtime-in-memory).
     fn observe_list_reply(&self, server: &str, reply: McpListReply<'_>) -> io::Result<()> {

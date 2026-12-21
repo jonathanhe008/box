@@ -38,7 +38,9 @@ pub use mcp::{
     McpTarget, McpTargetIdentity, canonicalize_mcp_frame, canonicalize_resource_uri,
     mcp_denial_response, refuse_duplicate_mcp_keys,
 };
-pub use protocol::{BodyState, HttpProtocol, JsonEnvelope, ProtocolView, RequestParts};
+pub use protocol::{
+    BodyState, HttpProtocol, JsonEnvelope, Lookup, OperationDirectory, ProtocolView, RequestParts,
+};
 pub use seams::{Emitter, StubEmitter};
 
 #[cfg(feature = "tls-intercept")]

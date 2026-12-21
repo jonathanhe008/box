@@ -110,6 +110,15 @@ the egress gateway decides and sends as `https://` on port 443. Policy still dec
 request, on port 443, so the key grants no reach a permit does not. An entry with a scheme, a port, a
 path, a wildcard, or an IP address is a load error. See
 [upgrade plain HTTP to HTTPS](../../docs/user/egress.md#upgrade-plain-http-to-https).
+`[gateway] smithy_models` lists Smithy model files, each `{ path, routes }`: an absolute path and
+the `[egress.<route>]` entries whose destinations its operations are identified on. `run` reads
+each before the workload and declares its services into the policy engine
+(`PolicyEngine::declare_smithy_model`), so each operation is its own policy action with a typed
+body; with no MCP server to discover it then refuses a rule the models don't fit
+(`PolicyEngine::check_declared`), and `check_policy` reads the models the same way
+(`PolicyEngine::check_with_smithy_models`). The gateway gets each route's destinations as
+`MitmConfig::routes`. A model is an authority source like the policy file, and the record stores
+the list at record version 48.
 
 **`[agent]` and each `[tool.<label>]` hold the same four fields.** `[agent]` is the process the
 operator starts. A `[tool.<label>]` is a process the Shell runs for a request the policy already

@@ -583,6 +583,7 @@ async fn hosted(
         &commands,
         &crate::run::contain::executable::host_search_path(),
     )?);
+    HostedBox::declare_smithy_models(&policy, &locked.record)?;
     write_grammar_disclosures(
         &locked.record,
         &locked.grammar_programs,

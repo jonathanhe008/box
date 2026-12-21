@@ -209,6 +209,15 @@ server could run the one policy didn't judge. A route that declares an envelope 
 it can't read, since there the body alone names the call, and holds that body whole.
 [The refused calls](../user/policy/actions.md#refused-calls) list each case.
 
+With a declared Smithy model, the gateway also reads a REST JSON operation by its URI template,
+and passes a typed operation's input, its `@sensitive` members still present, to the policy
+adapter, which removes them before the per-operation decision. A model is declared on routes
+(`MitmConfig::routes`), and the interceptor hands the gateway a directory already scoped to the
+request's routes, so one model's templates and names never identify a request to another host.
+On a route a model covers, a request whose call the gateway can't read for certain names the
+route's services (`ProtocolView::unread_services`), so a rule on any of their operations still
+applies.
+
 After `http:request` permits the request, the gateway opens TLS to the server. It verifies the
 server's certificate against a compiled-in set of public root certificates and the roots the host
 trusts, then forwards the request. Each connection carries one request.

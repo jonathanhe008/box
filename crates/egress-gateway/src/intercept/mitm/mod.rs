@@ -108,6 +108,9 @@ pub struct MitmConfig {
     pub envelopes: Vec<(credentials::DestinationPattern, crate::JsonEnvelope)>,
     /// The key a named call's body digest is keyed with; `None` digests no body.
     pub body_digest_key: Option<BodyDigestKey>,
+    /// The route name of each destination pattern. A declared operation is identified only on a
+    /// destination of a route its declaration names; empty identifies none.
+    pub routes: Vec<(credentials::DestinationPattern, String)>,
 }
 
 /// The key of a request body's HMAC-SHA-256 digest. Its `Debug` prints no key byte.
@@ -181,6 +184,7 @@ impl Default for MitmConfig {
             upgrade_http: Vec::new(),
             envelopes: Vec::new(),
             body_digest_key: None,
+            routes: Vec::new(),
         }
     }
 }
@@ -294,6 +298,20 @@ impl SharedState {
             .iter()
             .find(|(pattern, _)| pattern.matches(destination))
             .map(|(_, envelope)| envelope)
+    }
+
+    /// The route names `destination` belongs to, which scope the declared operations.
+    pub(crate) fn routes_for(&self, destination: &credentials::Destination<'_>) -> Vec<String> {
+        let mut routes: Vec<String> = self
+            .config
+            .routes
+            .iter()
+            .filter(|(pattern, _)| pattern.matches(destination))
+            .map(|(_, route)| route.clone())
+            .collect();
+        routes.sort();
+        routes.dedup();
+        routes
     }
 }
 

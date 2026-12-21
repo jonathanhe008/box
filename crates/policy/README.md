@@ -60,6 +60,21 @@ PolicyEngine::record(&GovernedBox, &Principal, &RequestId, &Outcome<'_>) -> Resu
 PolicyEngine::effective() -> &EffectivePolicy
 ```
 
+`PolicyEngine::declare_smithy_model(&str, &[String], &[String]) -> Result<Vec<String>, PolicyStagingError>`
+reads a Smithy 2.0 JSON AST model on a staged engine and declares each service's operations, on the
+named routes, as `<namespace>::Action::"<Operation>"`, typed through the MCP per-tool staging; the
+last argument is the box's MCP server names, whose namespaces no service may take. It returns a
+warning for each operation it leaves untyped, which is still its own action, and refuses a rule
+that reads the input of one. `PolicyEngine::check_declared` then refuses a policy whose rules
+don't all fit the schemas declared so far, for a box with no MCP server left to discover, and
+`PolicyEngine::check_with_smithy_models` checks a policy with the models declared through the same
+path, returning their warnings. The egress adapter refines an `http:request` whose `ProtocolView`
+names a declared operation, and refuses only on a `forbid`, or with `DenyReason::BodyUnreadable`
+when a rule names a typed action and the body could not be read as its input, or names any
+operation of a route's models and the request's call there can't be read for certain.
+`@sensitive` members never reach the decision. `DecisionObserver::observed_operation` reports such a
+verdict with whether the model marks the operation read-only.
+
 `decide` and `record` each take the box that owns the authority. Construct one with
 `GovernedBox::assigned("<box name>")` from the endpoint you own. The value remains
 integration metadata and does not change the policy resource.

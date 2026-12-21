@@ -2613,6 +2613,7 @@ fn attempt_schema_never_carries_body_or_header_content() {
         br#"{"Operation":"CancelOrder","Input":{"card":"the-secret-value"},"note":"body content"}"#;
     let view = egress_gateway::ProtocolView::classify(
         egress_gateway::RequestParts {
+            method: "POST",
             path: "/",
             query: "token=the-secret-value",
             headers: &headers,

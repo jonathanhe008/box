@@ -6,6 +6,7 @@
 //! | `smithy-rpc-cbor` | its `Smithy-Protocol` header and a path ending `/service/S/operation/O` |
 //! | `aws-query` | `Action=<operation>` in a form body or the query string |
 //! | `json-envelope` | the members a route's [`JsonEnvelope`] names, in a JSON object body |
+//! | `rest-json` | a declared operation's method and URI template, from an [`OperationDirectory`] |
 //! | `unknown` | none of the above |
 
 use std::collections::BTreeSet;
@@ -21,6 +22,18 @@ pub(crate) const MAX_NAMED_BODY_BYTES: usize = 1 << 20;
 
 /// The largest body the view checks against its protocol's format; a larger one is `too_large`.
 const MAX_TYPED_BODY_BYTES: usize = 64 << 10;
+
+/// The most JSON values a typed input may hold, as many as the policy engine lowers one
+/// operation's input schema to.
+const MAX_TYPED_INPUT_NODES: usize = 10_000;
+
+/// The headers a server may read to run another method than the request line's, so a template
+/// match on the sent method is no longer certain.
+const METHOD_OVERRIDES: [&str; 3] = [
+    "x-http-method-override",
+    "x-http-method",
+    "x-method-override",
+];
 
 /// The longest service or operation name the view keeps.
 const MAX_NAME_BYTES: usize = 255;
@@ -45,6 +58,8 @@ pub enum HttpProtocol {
     AwsQuery,
     /// A JSON object body whose members, declared for its route, name the operation.
     JsonEnvelope,
+    /// REST JSON, identified only through a declared operation's method and URI template.
+    RestJson,
     /// None of the protocols above.
     Unknown,
 }
@@ -58,6 +73,7 @@ impl HttpProtocol {
             Self::SmithyRpcCbor => "smithy-rpc-cbor",
             Self::AwsQuery => "aws-query",
             Self::JsonEnvelope => "json-envelope",
+            Self::RestJson => "rest-json",
             Self::Unknown => "unknown",
         }
     }
@@ -94,6 +110,55 @@ impl BodyState {
             Self::Untyped => "untyped",
         }
     }
+
+    /// Whether the operation's input is known: read, or absent.
+    #[must_use]
+    pub fn is_readable(self) -> bool {
+        matches!(self, Self::Parsed | Self::Empty)
+    }
+}
+
+/// What the declared operations say about one call a request names.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Lookup<T> {
+    /// No declaration answers to it.
+    Missing,
+    /// Exactly one declaration answers to it.
+    Found(T),
+    /// More than one declaration answers to it, so it identifies none, and the gateway refuses.
+    Ambiguous,
+    /// A declaration answers to it only as a lenient server could read it (in another case, or
+    /// with a `;` path parameter), so Box can't read the call for certain.
+    Unsure,
+}
+
+/// The operations a run declared on one request's routes, as the gateway consults them to
+/// identify the request. The interceptor hands one out per request, already scoped to the route
+/// names of its destination: a service is identified only on its own routes.
+///
+/// A declaration only refines identification: an undeclared request is still identified by its
+/// own headers, path, or body.
+pub trait OperationDirectory: Send + Sync {
+    /// The declared service shape id of the call a `protocol` signal names: `service` is an
+    /// `X-Amz-Target` prefix, an RPC service, or an envelope's service, and is `None` for an AWS
+    /// Query `Action` or an envelope with no service, which names the service declaring
+    /// `operation`.
+    fn service(
+        &self,
+        protocol: HttpProtocol,
+        service: Option<&str>,
+        operation: &str,
+    ) -> Lookup<String>;
+
+    /// The declared `(service, operation)` whose REST JSON method and URI template, query
+    /// literals included, match.
+    fn rest_operation(&self, method: &str, path: &str, query: &str) -> Lookup<(String, String)>;
+
+    /// Every declared service on the routes, which a request whose call Box can't read could be.
+    fn services(&self) -> Vec<String>;
+
+    /// Whether a body sent as `protocol` is typed input of `operation` of `service`.
+    fn is_typed(&self, protocol: HttpProtocol, service: &str, operation: &str) -> bool;
 }
 
 /// The top-level body members that carry the call on a route that declares a JSON envelope.
@@ -110,6 +175,8 @@ pub struct JsonEnvelope {
 /// What the view reads from one request, as the workload sent it.
 #[derive(Clone, Copy)]
 pub struct RequestParts<'a> {
+    /// The request method.
+    pub method: &'a str,
     /// The canonical request path, without its query.
     pub path: &'a str,
     /// The query string, without the leading `?`.
@@ -122,21 +189,55 @@ pub struct RequestParts<'a> {
     pub unread_body: bool,
 }
 
-/// The secret-free protocol view of one HTTP request, read before a credential is attached.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// The secret-free protocol view of one HTTP request, read before a credential is attached. It
+/// holds no header or body value but the names it identifies and a declared operation's typed
+/// input, and its `Debug` prints no input.
+#[derive(Clone, PartialEq, Eq)]
 pub struct ProtocolView {
     protocol: HttpProtocol,
     service: Option<String>,
     operation: Option<String>,
+    declared: Option<String>,
+    /// The declared services an envelope route's body could call when Box can't read which.
+    unread: Vec<String>,
     body_state: BodyState,
+    input: Option<serde_json::Value>,
     digest: Option<[u8; 32]>,
     ambiguity: Option<&'static str>,
+}
+
+impl fmt::Debug for ProtocolView {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // The input is workload text, so only its presence prints.
+        formatter
+            .debug_struct("ProtocolView")
+            .field("protocol", &self.protocol)
+            .field("service", &self.service)
+            .field("operation", &self.operation)
+            .field("declared", &self.declared)
+            .field("unread", &self.unread)
+            .field("body_state", &self.body_state)
+            .field("input", &self.input.as_ref().map(|_| "<redacted>"))
+            .finish_non_exhaustive()
+    }
 }
 
 impl ProtocolView {
     /// Identify `request`, reading its body as `envelope` when its route declares one.
     #[must_use]
     pub fn classify(request: RequestParts<'_>, envelope: Option<&JsonEnvelope>) -> Self {
+        Self::classify_declared(request, envelope, None)
+    }
+
+    /// [`Self::classify`], consulting `directory` for the operations the run declared on the
+    /// request's routes: which declared service a request names, a REST JSON operation by its URI
+    /// template, and the typed input of a declared operation.
+    #[must_use]
+    pub fn classify_declared(
+        request: RequestParts<'_>,
+        envelope: Option<&JsonEnvelope>,
+        directory: Option<&dyn OperationDirectory>,
+    ) -> Self {
         let mut ambiguity = None;
         for name in ["x-amz-target", "smithy-protocol"] {
             if repeated(request.headers, name) {
@@ -165,7 +266,25 @@ impl ProtocolView {
         // A form body Box can't read may hold an `Action`, so no `Action` names the call.
         let form_unread = has_body && readable.is_none() && is_form(request.headers);
 
-        let signals = aws_signals(request, readable, form_unread, &mut ambiguity);
+        let mut signals = aws_signals(request, readable, form_unread, &mut ambiguity);
+        // A call that a declaration answers to only as a lenient server could read it.
+        let mut unsure = false;
+        // REST JSON: only a declared method and URI template identifies an operation.
+        match directory
+            .map(|directory| directory.rest_operation(request.method, request.path, request.query))
+        {
+            Some(Lookup::Found((service, operation))) => signals.push(Signal {
+                protocol: HttpProtocol::RestJson,
+                service: None,
+                operation,
+                declared: Some(service),
+            }),
+            Some(Lookup::Ambiguous) => {
+                ambiguity.get_or_insert("two declared URI templates match the request");
+            }
+            Some(Lookup::Unsure) => unsure = true,
+            Some(Lookup::Missing) | None => {}
+        }
         // The envelope is read only on a route that declares it, and only from a JSON object body.
         let read = envelope.zip(readable).and_then(|(envelope, body)| {
             (first_non_space(body) == Some(b'{')).then(|| read_envelope(body, envelope))
@@ -174,6 +293,62 @@ impl ProtocolView {
             ambiguity.get_or_insert(
                 "the envelope repeats a member its route names, or names one in another case",
             );
+        }
+        // The declared service each signal names. A form or an envelope that names no service is
+        // the declared service that declares its operation, so leaving the service out of a body
+        // does not leave the operation's rules behind.
+        let mut resolve =
+            |protocol: HttpProtocol, service: Option<&str>, operation: Option<&str>| {
+                let lookup = match (directory, service, operation) {
+                    (Some(directory), Some(_), _) => {
+                        directory.service(protocol, service, operation.unwrap_or_default())
+                    }
+                    (Some(directory), None, Some(operation))
+                        if matches!(
+                            protocol,
+                            HttpProtocol::AwsQuery | HttpProtocol::JsonEnvelope
+                        ) =>
+                    {
+                        directory.service(protocol, None, operation)
+                    }
+                    _ => Lookup::Missing,
+                };
+                match lookup {
+                    Lookup::Found(service) => Some(service),
+                    Lookup::Ambiguous => {
+                        ambiguity.get_or_insert("two declared services answer to the request");
+                        None
+                    }
+                    Lookup::Unsure => {
+                        unsure = true;
+                        None
+                    }
+                    Lookup::Missing => None,
+                }
+            };
+        for signal in &mut signals {
+            if signal.declared.is_none() {
+                signal.declared = resolve(
+                    signal.protocol,
+                    signal.service.as_deref(),
+                    Some(&signal.operation),
+                );
+            }
+        }
+        let read_declared = read.as_ref().and_then(|read| {
+            resolve(
+                HttpProtocol::JsonEnvelope,
+                read.service.as_deref(),
+                read.operation.as_deref(),
+            )
+        });
+        let declared_services: BTreeSet<&str> = signals
+            .iter()
+            .filter_map(|signal| signal.declared.as_deref())
+            .chain(read_declared.as_deref())
+            .collect();
+        if declared_services.len() > 1 {
+            ambiguity.get_or_insert("the request names two declared services");
         }
         // On an envelope route the envelope names the call; any AWS signal must name the same one,
         // and one beside an envelope that names no operation disagrees with it.
@@ -207,6 +382,12 @@ impl ProtocolView {
                 signals.first().map(|signal| signal.operation.clone()),
             ),
         };
+        // On an envelope route the typed input is the envelope's, so only the service the envelope
+        // names, or the one declaring its operation, types it.
+        let declared = match &read {
+            Some(_) => read_declared,
+            None => signals.iter().find_map(|signal| signal.declared.clone()),
+        };
 
         let body_state = if request.unread_body {
             BodyState::TooLarge
@@ -221,18 +402,55 @@ impl ProtocolView {
         } else {
             match protocol {
                 HttpProtocol::AwsQuery | HttpProtocol::Unknown => BodyState::Untyped,
-                HttpProtocol::AwsJson | HttpProtocol::JsonEnvelope if is_json_object(body) => {
+                HttpProtocol::AwsJson | HttpProtocol::JsonEnvelope | HttpProtocol::RestJson
+                    if is_json_object(body) =>
+                {
                     BodyState::Parsed
                 }
                 HttpProtocol::SmithyRpcCbor if cbor::is_map(body) => BodyState::Parsed,
                 _ => BodyState::Malformed,
             }
         };
+        let typed = match (&declared, &operation, directory) {
+            (Some(service), Some(operation), Some(directory)) => {
+                directory.is_typed(protocol, service, operation)
+            }
+            _ => false,
+        };
+        // An RPC CBOR map that holds a byte string is `malformed` to `http:request`, but its typed
+        // input still reads: a blob member is left out of it.
+        let typed_reads = body_state.is_readable()
+            || (protocol == HttpProtocol::SmithyRpcCbor && body_state == BodyState::Malformed);
+        let input = (typed && typed_reads)
+            .then(|| typed_input(protocol, body, envelope))
+            .flatten();
+        // On a route a model covers, a request whose call Box can't read for certain could be any
+        // operation of the route's declared services: a call a declaration answers to only as a
+        // lenient server reads it, an envelope body with no operation or trailing tokens, one
+        // whose service member names no declared service, or any request that asks the server to
+        // run another method than the one it was sent as.
+        let unsure_envelope = envelope.is_some()
+            && !request.body.is_empty()
+            && read.as_ref().is_none_or(|read| {
+                !read.well_formed || (read.service.is_some() && declared.is_none())
+            });
+        let overridden = request.headers.iter().any(|(present, _)| {
+            METHOD_OVERRIDES
+                .iter()
+                .any(|name| present.eq_ignore_ascii_case(name))
+        });
+        let unread = match directory {
+            Some(directory) if unsure || unsure_envelope || overridden => directory.services(),
+            _ => Vec::new(),
+        };
         Self {
             protocol,
             service,
             operation,
+            declared,
+            unread,
             body_state,
+            input,
             digest: None,
             ambiguity,
         }
@@ -268,6 +486,27 @@ impl ProtocolView {
     #[must_use]
     pub fn body_state(&self) -> BodyState {
         self.body_state
+    }
+
+    /// The shape id of the declared service the request names, when a declaration answers to it.
+    #[must_use]
+    pub fn declared_service(&self) -> Option<&str> {
+        self.declared.as_deref()
+    }
+
+    /// The declared services an envelope route's body could call, when Box can't read for
+    /// certain which operation it names; empty otherwise.
+    #[must_use]
+    pub fn unread_services(&self) -> &[String] {
+        &self.unread
+    }
+
+    /// The typed input of a declared operation, present only when the operation is typed and the
+    /// body is `parsed` as an object of bounded size, or `empty`: an envelope's input member, or
+    /// the whole body, an empty one as the empty object.
+    #[must_use]
+    pub fn input(&self) -> Option<&serde_json::Value> {
+        self.input.as_ref()
     }
 
     /// The HMAC-SHA-256 of a non-empty body as the workload sent it, under the gateway's
@@ -330,6 +569,58 @@ struct Signal {
     protocol: HttpProtocol,
     service: Option<String>,
     operation: String,
+    /// The declared service shape id the signal names, when a declaration answers to it.
+    declared: Option<String>,
+}
+
+/// The typed input `body` carries in `protocol`: an object, or `None` when it carries none or
+/// holds more than [`MAX_TYPED_INPUT_NODES`] values. With the body bound of
+/// [`MAX_TYPED_BODY_BYTES`], that keeps the cost of typing a body inside the decision budget. An
+/// empty body is the empty input, as a server reads it.
+fn typed_input(
+    protocol: HttpProtocol,
+    body: &[u8],
+    envelope: Option<&JsonEnvelope>,
+) -> Option<serde_json::Value> {
+    if body.is_empty() && protocol != HttpProtocol::JsonEnvelope {
+        return Some(serde_json::Value::Object(serde_json::Map::new()));
+    }
+    if body.len() > MAX_TYPED_BODY_BYTES {
+        return None;
+    }
+    let value = match protocol {
+        HttpProtocol::AwsJson | HttpProtocol::RestJson => serde_json::from_slice(body).ok()?,
+        HttpProtocol::SmithyRpcCbor => cbor_input::decode(body)?,
+        HttpProtocol::JsonEnvelope => {
+            let mut body: serde_json::Value = serde_json::from_slice(body).ok()?;
+            // An envelope with no input member, or a body without it, carries an empty input.
+            match envelope.and_then(|envelope| envelope.input.as_deref()) {
+                Some(member) => body
+                    .as_object_mut()?
+                    .remove(member)
+                    .unwrap_or_else(|| serde_json::json!({})),
+                None => serde_json::json!({}),
+            }
+        }
+        HttpProtocol::AwsQuery | HttpProtocol::Unknown => return None,
+    };
+    let mut left = MAX_TYPED_INPUT_NODES;
+    (value.is_object() && nodes_within(&value, &mut left)).then_some(value)
+}
+
+/// Whether `value` holds at most `left` nodes, counting each value once.
+fn nodes_within(value: &serde_json::Value, left: &mut usize) -> bool {
+    let Some(rest) = left.checked_sub(1) else {
+        return false;
+    };
+    *left = rest;
+    match value {
+        serde_json::Value::Array(items) => items.iter().all(|item| nodes_within(item, left)),
+        serde_json::Value::Object(members) => {
+            members.values().all(|member| nodes_within(member, left))
+        }
+        _ => true,
+    }
 }
 
 /// The operations the request's AWS protocol signals name, in the order a protocol is reported.
@@ -353,6 +644,7 @@ fn aws_signals(
             protocol: HttpProtocol::AwsJson,
             service: Some(service.to_string()),
             operation: operation.to_string(),
+            declared: None,
         });
     }
 
@@ -368,6 +660,7 @@ fn aws_signals(
             protocol: HttpProtocol::SmithyRpcCbor,
             service: Some(service.to_string()),
             operation: (*operation).to_string(),
+            declared: None,
         });
     }
 
@@ -392,6 +685,7 @@ fn aws_signals(
             protocol: HttpProtocol::AwsQuery,
             service: None,
             operation: action,
+            declared: None,
         });
     }
     signals
@@ -974,6 +1268,235 @@ mod cbor {
     }
 }
 
+/// A decoder of an RPC CBOR body into the typed input of a declared operation.
+mod cbor_input {
+    use super::MAX_BODY_DEPTH;
+
+    /// `bytes` as one CBOR data item, or `None` when it does not read as one.
+    pub(super) fn decode(bytes: &[u8]) -> Option<serde_json::Value> {
+        let mut reader = Reader { bytes, at: 0 };
+        let value = reader.item(0)?;
+        (reader.at == bytes.len()).then_some(value)
+    }
+
+    struct Reader<'a> {
+        bytes: &'a [u8],
+        at: usize,
+    }
+
+    /// The end of an indefinite-length item.
+    const BREAK: u8 = 0xff;
+
+    impl Reader<'_> {
+        fn byte(&mut self) -> Option<u8> {
+            let byte = *self.bytes.get(self.at)?;
+            self.at += 1;
+            Some(byte)
+        }
+
+        fn take(&mut self, count: usize) -> Option<&[u8]> {
+            let end = self.at.checked_add(count)?;
+            let slice = self.bytes.get(self.at..end)?;
+            self.at = end;
+            Some(slice)
+        }
+
+        fn argument(&mut self, info: u8) -> Option<Option<u64>> {
+            Some(Some(match info {
+                0..=23 => u64::from(info),
+                24 => u64::from(self.byte()?),
+                25 => u64::from(u16::from_be_bytes(self.take(2)?.try_into().ok()?)),
+                26 => u64::from(u32::from_be_bytes(self.take(4)?.try_into().ok()?)),
+                27 => u64::from_be_bytes(self.take(8)?.try_into().ok()?),
+                31 => return Some(None),
+                _ => return None,
+            }))
+        }
+
+        fn length(&self, length: u64) -> Option<usize> {
+            let length = usize::try_from(length).ok()?;
+            (length <= self.bytes.len().saturating_sub(self.at)).then_some(length)
+        }
+
+        fn item(&mut self, depth: usize) -> Option<serde_json::Value> {
+            if depth > MAX_BODY_DEPTH {
+                return None;
+            }
+            let initial = self.byte()?;
+            let (major, info) = (initial >> 5, initial & 0x1f);
+            match major {
+                0 => Some(serde_json::Value::from(self.argument(info)??)),
+                1 => {
+                    let value = self.argument(info)??;
+                    let negative = -1i128 - i128::from(value);
+                    i64::try_from(negative).ok().map(serde_json::Value::from)
+                }
+                // A byte string has no JSON spelling a rule could compare exactly: a blob's base64
+                // text would read as an ordinary string. So it reads as an empty object, which no
+                // string, number, or list member fits, and its bytes are kept nowhere. A blob
+                // member is left out of the typed input, so its value goes unread.
+                2 => {
+                    self.chunks(info, 2)?;
+                    Some(serde_json::Value::Object(serde_json::Map::new()))
+                }
+                3 => {
+                    let bytes = self.chunks(info, 3)?;
+                    String::from_utf8(bytes).ok().map(serde_json::Value::String)
+                }
+                4 => {
+                    let mut items = Vec::new();
+                    match self.argument(info)? {
+                        Some(count) => {
+                            for _ in 0..self.length(count)? {
+                                items.push(self.item(depth + 1)?);
+                            }
+                        }
+                        None => {
+                            while self.bytes.get(self.at) != Some(&BREAK) {
+                                items.push(self.item(depth + 1)?);
+                            }
+                            self.at += 1;
+                        }
+                    }
+                    Some(serde_json::Value::Array(items))
+                }
+                5 => {
+                    let mut members = serde_json::Map::new();
+                    let mut member = |reader: &mut Self| -> Option<()> {
+                        let serde_json::Value::String(key) = reader.item(depth + 1)? else {
+                            return None;
+                        };
+                        let value = reader.item(depth + 1)?;
+                        // A repeated key reads two ways, so the map is malformed.
+                        members.insert(key, value).is_none().then_some(())
+                    };
+                    match self.argument(info)? {
+                        Some(count) => {
+                            for _ in 0..self.length(count)? {
+                                member(self)?;
+                            }
+                        }
+                        None => {
+                            while self.bytes.get(self.at) != Some(&BREAK) {
+                                member(self)?;
+                            }
+                            self.at += 1;
+                        }
+                    }
+                    Some(serde_json::Value::Object(members))
+                }
+                // A tag annotates the item it wraps; a timestamp keeps its number.
+                6 => {
+                    self.argument(info)??;
+                    self.item(depth + 1)
+                }
+                _ => match info {
+                    20 => Some(serde_json::Value::Bool(false)),
+                    21 => Some(serde_json::Value::Bool(true)),
+                    22 | 23 => Some(serde_json::Value::Null),
+                    25 => {
+                        let half = u16::from_be_bytes(self.take(2)?.try_into().ok()?);
+                        number(half_to_f64(half))
+                    }
+                    26 => {
+                        let single = f32::from_be_bytes(self.take(4)?.try_into().ok()?);
+                        number(f64::from(single))
+                    }
+                    27 => number(f64::from_be_bytes(self.take(8)?.try_into().ok()?)),
+                    _ => None,
+                },
+            }
+        }
+
+        /// The bytes of a definite or indefinite byte or text string of `major` type.
+        fn chunks(&mut self, info: u8, major: u8) -> Option<Vec<u8>> {
+            match self.argument(info)? {
+                Some(length) => {
+                    let length = self.length(length)?;
+                    Some(self.take(length)?.to_vec())
+                }
+                None => {
+                    let mut bytes = Vec::new();
+                    while self.bytes.get(self.at) != Some(&BREAK) {
+                        let initial = self.byte()?;
+                        if initial >> 5 != major {
+                            return None;
+                        }
+                        let length = self.argument(initial & 0x1f)??;
+                        let length = self.length(length)?;
+                        bytes.extend_from_slice(self.take(length)?);
+                    }
+                    self.at += 1;
+                    Some(bytes)
+                }
+            }
+        }
+    }
+
+    fn number(value: f64) -> Option<serde_json::Value> {
+        if value.fract() == 0.0 && value.abs() < 9_007_199_254_740_992.0 {
+            #[allow(clippy::cast_possible_truncation)]
+            return Some(serde_json::Value::from(value as i64));
+        }
+        serde_json::Number::from_f64(value).map(serde_json::Value::Number)
+    }
+
+    fn half_to_f64(half: u16) -> f64 {
+        let exponent = i32::from((half >> 10) & 0x1f);
+        let mantissa = f64::from(half & 0x3ff);
+        let magnitude = match exponent {
+            0 => mantissa * 2f64.powi(-24),
+            31 if mantissa == 0.0 => f64::INFINITY,
+            31 => f64::NAN,
+            _ => (mantissa + 1024.0) * 2f64.powi(exponent - 25),
+        };
+        if half & 0x8000 == 0 {
+            magnitude
+        } else {
+            -magnitude
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::decode;
+
+        #[test]
+        fn a_map_reads_as_json_and_a_byte_string_as_an_empty_object() {
+            // {"orderId": "ORD-1", "count": 2, "neg": -3, "ok": true, "blob": h'0102'}
+            let mut bytes = vec![0xa5, 0x67];
+            bytes.extend(b"orderId");
+            bytes.push(0x65);
+            bytes.extend(b"ORD-1");
+            bytes.push(0x65);
+            bytes.extend(b"count");
+            bytes.push(0x02);
+            bytes.push(0x63);
+            bytes.extend(b"neg");
+            bytes.push(0x22);
+            bytes.push(0x62);
+            bytes.extend(b"ok");
+            bytes.push(0xf5);
+            bytes.push(0x64);
+            bytes.extend(b"blob");
+            bytes.extend([0x42, 0x01, 0x02]);
+            assert_eq!(
+                decode(&bytes),
+                Some(serde_json::json!({
+                    "orderId": "ORD-1", "count": 2, "neg": -3, "ok": true, "blob": {}
+                }))
+            );
+            // An indefinite byte string too; a repeated key or a trailing item does not read.
+            assert_eq!(
+                decode(&[0xa1, 0x61, b'b', 0x5f, 0x41, 0x01, 0x41, 0x02, 0xff]),
+                Some(serde_json::json!({"b": {}}))
+            );
+            assert_eq!(decode(&[0xa2, 0x61, b'a', 0x01, 0x61, b'a', 0x02]), None);
+            assert_eq!(decode(&[0xa0, 0x00]), None);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1014,6 +1537,7 @@ mod tests {
         let headers = headers(pairs);
         ProtocolView::classify(
             RequestParts {
+                method: "POST",
                 path,
                 query,
                 headers: &headers,
@@ -1026,6 +1550,543 @@ mod tests {
 
     fn classify(path: &str, query: &str, pairs: &[(&str, &str)], body: &[u8]) -> ProtocolView {
         view(path, query, pairs, body, None)
+    }
+
+    /// A directory that declares the acme order service on the `orders` route: `GetOrder` and
+    /// `CancelOrder` are typed, `GetOrder` also as REST JSON `GET /orders/{orderId}`, and `Twice`
+    /// answers to two services. A name that matches only in another case is `Unsure`, as the
+    /// policy engine's catalog answers it. Off the `orders` route it declares nothing.
+    struct Acme {
+        on_orders: bool,
+    }
+
+    const ORDERS: &str = "com.example#Orders";
+
+    impl OperationDirectory for Acme {
+        fn service(
+            &self,
+            _protocol: HttpProtocol,
+            service: Option<&str>,
+            operation: &str,
+        ) -> Lookup<String> {
+            if !self.on_orders {
+                return Lookup::Missing;
+            }
+            let declared = ["GetOrder", "CancelOrder"];
+            let operation_folds = !declared.contains(&operation)
+                && declared
+                    .iter()
+                    .any(|name| simple_fold_eq(name, operation.trim()));
+            let names = ["Orders", "com.example.Orders", ORDERS];
+            match service {
+                Some("Twice") => Lookup::Ambiguous,
+                Some(name) if names.contains(&name) => {
+                    if operation_folds {
+                        Lookup::Unsure
+                    } else {
+                        Lookup::Found(ORDERS.to_string())
+                    }
+                }
+                Some(name) if names.iter().any(|known| simple_fold_eq(known, name.trim())) => {
+                    Lookup::Unsure
+                }
+                Some(_) => Lookup::Missing,
+                None if operation == "Shared" => Lookup::Ambiguous,
+                None if declared.contains(&operation) => Lookup::Found(ORDERS.to_string()),
+                None if operation_folds => Lookup::Unsure,
+                None => Lookup::Missing,
+            }
+        }
+
+        fn services(&self) -> Vec<String> {
+            if self.on_orders {
+                vec![ORDERS.to_string()]
+            } else {
+                Vec::new()
+            }
+        }
+
+        fn rest_operation(
+            &self,
+            method: &str,
+            path: &str,
+            query: &str,
+        ) -> Lookup<(String, String)> {
+            if !self.on_orders {
+                return Lookup::Missing;
+            }
+            if path == "/tied" {
+                return Lookup::Ambiguous;
+            }
+            if path.contains(';') {
+                return Lookup::Unsure;
+            }
+            if method == "POST" && path.starts_with("/orders/") && query == "cancel" {
+                return Lookup::Found((
+                    "com.example#Orders".to_string(),
+                    "CancelOrder".to_string(),
+                ));
+            }
+            if method == "GET" && path.starts_with("/orders/") {
+                return Lookup::Found(("com.example#Orders".to_string(), "GetOrder".to_string()));
+            }
+            Lookup::Missing
+        }
+
+        /// The orders service types its bodies as AWS JSON; a REST JSON body is not typed.
+        fn is_typed(&self, protocol: HttpProtocol, service: &str, operation: &str) -> bool {
+            protocol != HttpProtocol::RestJson
+                && service == "com.example#Orders"
+                && matches!(operation, "GetOrder" | "CancelOrder")
+        }
+    }
+
+    fn declared(
+        method: &str,
+        path: &str,
+        pairs: &[(&str, &str)],
+        body: &[u8],
+        envelope: Option<&JsonEnvelope>,
+    ) -> ProtocolView {
+        declared_on("orders", method, path, pairs, body, envelope)
+    }
+
+    /// The view of a request to a destination of `route`.
+    fn declared_on(
+        route: &str,
+        method: &str,
+        path: &str,
+        pairs: &[(&str, &str)],
+        body: &[u8],
+        envelope: Option<&JsonEnvelope>,
+    ) -> ProtocolView {
+        let headers = headers(pairs);
+        ProtocolView::classify_declared(
+            RequestParts {
+                method,
+                path,
+                query: "",
+                headers: &headers,
+                body,
+                unread_body: false,
+            },
+            envelope,
+            Some(&Acme {
+                on_orders: route == "orders",
+            }),
+        )
+    }
+
+    /// **A model's operations are identified only on its own routes**: the same target, template,
+    /// `Action`, or envelope to another route's destination names no declared operation.
+    #[test]
+    fn a_declared_operation_is_identified_only_on_its_routes() {
+        let envelope = orders_envelope();
+        for (method, path, pairs, body, envelope) in [
+            (
+                "POST",
+                "/",
+                &[("X-Amz-Target", "Orders.CancelOrder")][..],
+                &br#"{"orderId":"ORD-1"}"#[..],
+                None,
+            ),
+            ("GET", "/orders/ORD-1", &[], b"", None),
+            (
+                "POST",
+                "/",
+                &[("Content-Type", "application/x-www-form-urlencoded")],
+                b"Action=CancelOrder",
+                None,
+            ),
+            (
+                "POST",
+                "/",
+                &[],
+                br#"{"Operation":"CancelOrder","Input":{}}"#,
+                Some(&envelope),
+            ),
+        ] {
+            let on = declared_on("orders", method, path, pairs, body, envelope);
+            assert_eq!(on.declared_service(), Some("com.example#Orders"), "{path}");
+            let off = declared_on("carts", method, path, pairs, body, envelope);
+            assert_eq!(off.declared_service(), None, "{path} {pairs:?}");
+            assert_eq!(off.ambiguity(), None);
+            assert!(off.unread_services().is_empty());
+        }
+        // A template on one route makes no second signal on another, so no ambiguity there.
+        let other = declared_on(
+            "carts",
+            "GET",
+            "/orders/ORD-1",
+            &[("X-Amz-Target", "Carts.GetCart")],
+            b"",
+            None,
+        );
+        assert_eq!(other.ambiguity(), None);
+        assert_eq!(other.operation(), Some("GetCart"));
+    }
+
+    /// **An envelope route's body whose call Box can't read for certain names the route's
+    /// declared services**, so a rule on any of their operations can refuse it.
+    #[test]
+    fn an_unreadable_envelope_on_a_declared_route_names_its_services() {
+        let envelope = orders_envelope();
+        for body in [
+            &br#"{"Input":{"orderId":"ORD-1"}}"#[..],
+            br#"{"Operation":"GetOrder"} {"Operation":"CancelOrder"}"#,
+            br#"{"Operation":7}"#,
+            // An operation that matches a declared one only trimmed or under case folding.
+            br#"{"Operation":" CancelOrder","Input":{}}"#,
+            br#"{"Operation":"cancelOrder","Input":{}}"#,
+            // A service member that names no declared service, or one only with a stray space.
+            br#"{"Operation":"CancelOrder","Service":"Orders ","Input":{}}"#,
+            br#"{"Operation":"CancelOrder","Service":"com.other#Carts","Input":{}}"#,
+        ] {
+            let view = declared("POST", "/", &[], body, Some(&envelope));
+            let text = String::from_utf8_lossy(body);
+            assert_eq!(
+                view.unread_services(),
+                ["com.example#Orders".to_string()],
+                "{text}"
+            );
+            let off = declared_on("carts", "POST", "/", &[], body, Some(&envelope));
+            assert!(off.unread_services().is_empty(), "no model on that route");
+        }
+        let read = declared(
+            "POST",
+            "/",
+            &[],
+            br#"{"Operation":"GetOrder","Input":{"orderId":"ORD-1"}}"#,
+            Some(&envelope),
+        );
+        assert!(
+            read.unread_services().is_empty(),
+            "a body Box reads names its call"
+        );
+        assert!(
+            declared("GET", "/", &[], b"", Some(&envelope))
+                .unread_services()
+                .is_empty()
+        );
+        // A method override on a covered route makes any request unsure, envelope or not.
+        for name in [
+            "X-HTTP-Method-Override",
+            "x-http-method",
+            "X-Method-Override",
+        ] {
+            let view = declared("GET", "/orders/ORD-1", &[(name, "DELETE")], b"", None);
+            assert_eq!(
+                view.unread_services(),
+                ["com.example#Orders".to_string()],
+                "{name}"
+            );
+            let off = declared_on(
+                "carts",
+                "GET",
+                "/orders/ORD-1",
+                &[(name, "DELETE")],
+                b"",
+                None,
+            );
+            assert!(off.unread_services().is_empty(), "{name}");
+        }
+        // An `X-Amz-Target`, RPC path, or `Action` that names a declared call only in another case
+        // is one a lenient server could run, so it names the route's services too.
+        let target = |value: &str| declared("POST", "/", &[("X-Amz-Target", value)], b"{}", None);
+        for value in [
+            "Orders.cancelOrder",
+            "Orders.CANCELORDER",
+            "orders.CancelOrder",
+            "ORDERS.CancelOrder",
+        ] {
+            let view = target(value);
+            assert_eq!(view.declared_service(), None, "{value}");
+            assert_eq!(view.unread_services(), [ORDERS.to_string()], "{value}");
+        }
+        assert!(target("Orders.CancelOrder").unread_services().is_empty());
+        assert!(
+            target("Orders.ShipOrder").unread_services().is_empty(),
+            "an operation the service doesn't declare is no declared call"
+        );
+        let rpc = declared(
+            "POST",
+            "/service/orders/operation/CancelOrder",
+            &[("Smithy-Protocol", "rpc-v2-cbor")],
+            b"",
+            None,
+        );
+        assert_eq!(rpc.unread_services(), [ORDERS.to_string()]);
+        let action = declared(
+            "POST",
+            "/",
+            &[("Content-Type", "application/x-www-form-urlencoded")],
+            b"Action=cancelorder",
+            None,
+        );
+        assert_eq!(action.unread_services(), [ORDERS.to_string()]);
+        // So is a REST path the directory matches only as a lenient server would.
+        let matrix = declared("GET", "/orders;x=1/ORD-1", &[], b"", None);
+        assert_eq!(matrix.declared_service(), None);
+        assert_eq!(matrix.unread_services(), [ORDERS.to_string()]);
+    }
+
+    #[test]
+    fn a_declared_service_types_its_operation_input() {
+        let view = declared(
+            "POST",
+            "/",
+            &[("X-Amz-Target", "Orders.CancelOrder")],
+            br#"{"orderId":"ORD-1","reason":"late"}"#,
+            None,
+        );
+        assert_eq!(view.service(), Some("Orders"), "the service as spelled");
+        assert_eq!(view.declared_service(), Some("com.example#Orders"));
+        assert_eq!(
+            view.input(),
+            Some(&serde_json::json!({"orderId": "ORD-1", "reason": "late"}))
+        );
+        assert!(!format!("{view:?}").contains("ORD-1"), "{view:?}");
+        // An empty body is the empty input, as a server reads it.
+        let empty = declared(
+            "POST",
+            "/",
+            &[("X-Amz-Target", "Orders.GetOrder")],
+            b"",
+            None,
+        );
+        assert_eq!(empty.body_state(), BodyState::Empty);
+        assert_eq!(empty.input(), Some(&serde_json::json!({})));
+        // A body past the format bound has no input.
+        let long = format!(r#"{{"orderId":"{}"}}"#, "x".repeat(MAX_TYPED_BODY_BYTES));
+        let large = declared(
+            "POST",
+            "/",
+            &[("X-Amz-Target", "Orders.GetOrder")],
+            long.as_bytes(),
+            None,
+        );
+        assert_eq!(large.body_state(), BodyState::TooLarge);
+        assert_eq!(large.input(), None);
+        let items = format!(
+            r#"{{"items":[{}]}}"#,
+            vec!["1"; MAX_TYPED_INPUT_NODES].join(",")
+        );
+        let many = declared(
+            "POST",
+            "/",
+            &[("X-Amz-Target", "Orders.GetOrder")],
+            items.as_bytes(),
+            None,
+        );
+        assert!(items.len() < MAX_TYPED_BODY_BYTES);
+        assert_eq!(many.body_state(), BodyState::Parsed);
+        assert_eq!(many.input(), None, "more values than the node bound");
+
+        let undeclared = declared(
+            "POST",
+            "/",
+            &[("X-Amz-Target", "DynamoDB_20120810.GetItem")],
+            br#"{"TableName":"t"}"#,
+            None,
+        );
+        assert_eq!(undeclared.declared_service(), None);
+        assert_eq!(
+            undeclared.input(),
+            None,
+            "an undeclared input is never read"
+        );
+        let untyped = classify(
+            "/",
+            "",
+            &[("X-Amz-Target", "Orders.CancelOrder")],
+            br#"{"orderId":"ORD-1"}"#,
+        );
+        assert_eq!(untyped.input(), None, "no directory types nothing");
+    }
+
+    /// **On an envelope route the typed input is the envelope's input member**, typed by the
+    /// service the envelope names, or by the one declaring its operation when it names none.
+    #[test]
+    fn an_envelope_types_its_input_member_as_its_declared_service() {
+        let envelope = orders_envelope();
+        let view = declared(
+            "POST",
+            "/",
+            &[],
+            br#"{"Operation":"com.example#CancelOrder","Service":"com.example#Orders","Input":{"orderId":"ORD-1"}}"#,
+            Some(&envelope),
+        );
+        assert_eq!(view.declared_service(), Some("com.example#Orders"));
+        assert_eq!(view.input(), Some(&serde_json::json!({"orderId": "ORD-1"})));
+
+        let other = declared(
+            "POST",
+            "/",
+            &[],
+            br#"{"Operation":"CancelOrder","Service":"com.other#Carts","Input":{}}"#,
+            Some(&envelope),
+        );
+        assert_eq!(
+            other.declared_service(),
+            None,
+            "another service is not the model's"
+        );
+        assert_eq!(other.input(), None);
+
+        let rpc = json_rpc_envelope();
+        let named_by_operation = declared(
+            "POST",
+            "/",
+            &[],
+            br#"{"method":"CancelOrder","params":{"orderId":"ORD-1"}}"#,
+            Some(&rpc),
+        );
+        assert_eq!(
+            named_by_operation.declared_service(),
+            Some("com.example#Orders"),
+            "an envelope with no service is the service that declares its operation"
+        );
+        assert_eq!(
+            named_by_operation.input(),
+            Some(&serde_json::json!({"orderId": "ORD-1"}))
+        );
+        // A body that leaves out the service member its route declares is still the operation.
+        let unnamed = declared(
+            "POST",
+            "/",
+            &[],
+            br#"{"Operation":"com.example#CancelOrder","Input":{"orderId":"ORD-1"}}"#,
+            Some(&envelope),
+        );
+        assert_eq!(unnamed.declared_service(), Some("com.example#Orders"));
+        assert_eq!(unnamed.operation(), Some("CancelOrder"));
+        let undeclared = declared(
+            "POST",
+            "/",
+            &[],
+            br#"{"Operation":"ShipOrder","Input":{}}"#,
+            Some(&envelope),
+        );
+        assert_eq!(undeclared.declared_service(), None);
+        let shared = declared(
+            "POST",
+            "/",
+            &[],
+            br#"{"Operation":"Shared","Input":{}}"#,
+            Some(&envelope),
+        );
+        assert!(shared.ambiguity().is_some(), "two services declare it");
+        // An AWS signal beside it names the same service, so the signals agree.
+        let signalled = declared(
+            "POST",
+            "/",
+            &[("X-Amz-Target", "Orders.CancelOrder")],
+            br#"{"method":"CancelOrder","params":{"orderId":"ORD-1"}}"#,
+            Some(&rpc),
+        );
+        assert_eq!(signalled.ambiguity(), None, "the signals agree");
+        assert_eq!(signalled.protocol(), HttpProtocol::JsonEnvelope);
+        assert_eq!(signalled.service(), Some("Orders"));
+        assert_eq!(signalled.declared_service(), Some("com.example#Orders"));
+        let positional = declared(
+            "POST",
+            "/",
+            &[],
+            br#"{"Operation":"CancelOrder","Service":"Orders","Input":["ORD-1"]}"#,
+            Some(&envelope),
+        );
+        assert_eq!(positional.body_state(), BodyState::Parsed);
+        assert_eq!(positional.input(), None, "a positional input types nothing");
+        let bare = declared(
+            "POST",
+            "/",
+            &[],
+            br#"{"Operation":"GetOrder","Service":"Orders"}"#,
+            Some(&envelope),
+        );
+        assert_eq!(bare.input(), Some(&serde_json::json!({})));
+    }
+
+    #[test]
+    fn rest_json_is_identified_only_by_a_declared_template() {
+        let view = declared("GET", "/orders/ORD-1", &[], b"", None);
+        assert_eq!(view.protocol(), HttpProtocol::RestJson);
+        assert_eq!(view.service(), None);
+        assert_eq!(view.declared_service(), Some("com.example#Orders"));
+        assert_eq!(view.operation(), Some("GetOrder"));
+        assert_eq!(view.body_state(), BodyState::Empty);
+        assert_eq!(view.input(), None);
+        let other = declared("GET", "/carriers/ups", &[], b"", None);
+        assert_eq!(other.protocol(), HttpProtocol::Unknown);
+        assert!(
+            declared("GET", "/tied", &[], b"", None)
+                .ambiguity()
+                .is_some()
+        );
+        let contradicted = declared(
+            "GET",
+            "/orders/ORD-1",
+            &[("X-Amz-Target", "Orders.CancelOrder")],
+            b"",
+            None,
+        );
+        assert!(
+            contradicted.ambiguity().is_some(),
+            "a template and a target"
+        );
+        // The query reaches the directory, and a REST body the service does not type is no input.
+        let headers = headers(&[]);
+        let cancel = ProtocolView::classify_declared(
+            RequestParts {
+                method: "POST",
+                path: "/orders/ORD-1",
+                query: "cancel",
+                headers: &headers,
+                body: br#"{"reason":"late"}"#,
+                unread_body: false,
+            },
+            None,
+            Some(&Acme { on_orders: true }),
+        );
+        assert_eq!(cancel.operation(), Some("CancelOrder"));
+        assert_eq!(cancel.body_state(), BodyState::Parsed);
+        assert_eq!(
+            cancel.input(),
+            None,
+            "the service types AWS JSON bodies only"
+        );
+    }
+
+    #[test]
+    fn a_name_two_declarations_answer_to_is_refused() {
+        for (pairs, query_body) in [
+            (vec![("X-Amz-Target", "Twice.GetOrder")], &b""[..]),
+            (
+                vec![("Content-Type", "application/x-www-form-urlencoded")],
+                b"Action=Shared",
+            ),
+        ] {
+            let view = declared("POST", "/", &pairs, query_body, None);
+            assert!(view.ambiguity().is_some(), "{pairs:?}");
+        }
+        let query = declared(
+            "POST",
+            "/",
+            &[("Content-Type", "application/x-www-form-urlencoded")],
+            b"Action=CancelOrder",
+            None,
+        );
+        assert_eq!(query.declared_service(), Some("com.example#Orders"));
+        assert_eq!(query.input(), None, "a form body is never typed");
+        let envelope = orders_envelope();
+        let twice = declared(
+            "POST",
+            "/",
+            &[],
+            br#"{"Operation":"GetOrder","Service":"Twice"}"#,
+            Some(&envelope),
+        );
+        assert!(twice.ambiguity().is_some());
     }
 
     fn enveloped(pairs: &[(&str, &str)], body: &[u8]) -> ProtocolView {
@@ -1525,6 +2586,7 @@ mod tests {
         let headers = headers(&[form]);
         let streamed = ProtocolView::classify(
             RequestParts {
+                method: "POST",
                 path: "/",
                 query: "Action=ListQueues",
                 headers: &headers,

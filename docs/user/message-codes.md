@@ -200,6 +200,7 @@ is what you intended.
 | `B0501` | warning | A request through the egress gateway to an upstream failed. | Read the reason in the text. See [egress errors and exit codes](egress.md#errors-and-exit-codes). |
 | `B0502` | warning | A Monty fetch was refused because no egress route reaches it. | The script's Python has no network in this box, and the request was not sent. See [`fetch()`](monty.md#fetch). |
 | `B0503` | warning | A Monty fetch was refused before it was sent: its URL names a private or local address, or a scheme Box does not fetch. | The request was not sent. See the `OSError: access denied` row in [`fetch()`](monty.md#fetch). |
+| `B0504` | warning | A declared Smithy model leaves a service, an operation, or an input out, so a rule cannot read what it left out. | The text names the service, the operation when there is one, and why: a service with no protocol trait Box reads, two operations with one name, an input that does not lower, a URI template Box does not match, or a service whose bodies Box types in one of its protocols only. An operation whose input is left untyped is still its own action, with no `context.input.body`. See [per-operation actions](policy/actions.md#per-operation-actions). |
 
 <a id="b06"></a>
 
