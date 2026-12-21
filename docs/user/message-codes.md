@@ -172,6 +172,7 @@ is what you intended.
 | `B0215` | note | A process may register or look up these macOS Mach services, with no policy decision over their messages, and a name it registers is unavailable to host programs. | Check each name. Remove an entry from the `mach` table if the process does not register or look up that service, and keep `register` entries narrow. See [Mach services](config.md#mach-services). |
 | `B0216` | note | The box's workload runs under the process, memory, and CPU caps that `[limits]` sets. | No action. The trusted process is outside the caps. See [process and memory limits](config.md#process-and-memory-limits). |
 | `B0217` | note | An extension runs a host program outside every sandbox, or is left out because its program is not installed. | Check the program and what it is granted. See [enterprise extension](enterprise-extension.md). |
+| `B0218` | note | An enforcing box holds rules that state `@enforcement("log_only")`, so each denial they determine is recorded and the action goes ahead when the rest of the policy permits it. | Switch each rule to enforce once its trial is clean. See [a rule's enforcement](policy.md#a-rules-enforcement). |
 
 <a id="b03"></a>
 

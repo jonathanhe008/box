@@ -136,6 +136,7 @@ codes! {
     B0215 => strands_box note, "Mach service disclosures", "A process may register or look up these macOS Mach services, with no policy decision over their messages, and a name it registers is unavailable to host programs.";
     B0216 => strands_box note, "resource limit disclosures", "The box's workload runs under the process, memory, and CPU caps that `[limits]` sets.";
     B0217 => strands_box note, "extension disclosures", "An extension runs a host program outside every sandbox, or is left out because its program is not installed.";
+    B0218 => strands_box note, "log-only rule disclosures", "An enforcing box holds rules that state `@enforcement(\"log_only\")`, so each denial they determine is recorded and the action goes ahead when the rest of the policy permits it.";
     // Box: lifecycle.
     B0301 => strands_box note, "box state changes", "The box was created, opened, or refreshed.";
     B0302 => strands_box note, "workload starts", "The box starts its workload.";

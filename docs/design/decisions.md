@@ -756,6 +756,11 @@ caller would have to handle.
 **Cost.** The policy protects nothing while the mode is on. Code that reads an `Allow` must check
 `would_deny` before treating it as a permit the policy gave.
 
+[`@enforcement("log_only")`](../user/policy.md#a-rules-enforcement) narrows the mode to one
+`forbid`. A denial that rule determines is recorded, and the request goes ahead only when the rest
+of the policy allows it; every other rule still enforces. Box installs the rule as a witness that
+never grants, so the engine is unchanged.
+
 <a id="no-connection-is-opaque-to-the-boundary"></a>
 ### The gateway terminates every connection, and copies bytes only for a decided WebSocket
 

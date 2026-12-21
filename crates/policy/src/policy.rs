@@ -689,6 +689,13 @@ impl PolicyEngine {
         self.authority.warnings()
     }
 
+    /// The name of each installed rule that states `@enforcement("log_only")`, by its `@id` or
+    /// its engine id.
+    #[must_use]
+    pub fn log_only_rules(&self) -> Vec<String> {
+        self.authority.log_only_rules()
+    }
+
     /// The per-tool refinement for one `tools/call`, and the `::response` an allowed call owes.
     ///
     /// Returns `Allow` when the composed schema declares no per-tool action for the tool (it rides
