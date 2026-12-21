@@ -2861,3 +2861,400 @@ fn a_wildcard_signed_route_sends_nothing_to_a_host_anyone_can_create() {
         assert!(seen.header("authorization").is_some(), "{host}");
     }
 }
+
+// ============================================================================================
+// The exchange tap: the request before any edit, the response after redaction, as it streams
+// ============================================================================================
+
+/// What a [`RecordingTap`] was handed.
+#[derive(Debug, Default)]
+struct Tapped {
+    requests: Vec<TappedCopy>,
+    responses: Vec<(u16, Vec<(String, String)>)>,
+    data: Vec<(u64, Vec<u8>)>,
+    ends: Vec<&'static str>,
+}
+
+/// One request a [`RecordingTap`] was handed: method, path, headers, body, and whether it was cut.
+type TappedCopy = (String, String, Vec<(String, String)>, Vec<u8>, bool);
+
+/// What a [`RecordingTap`] was handed, and the signal to whoever waits for more.
+#[derive(Debug, Default)]
+struct TapLog {
+    tapped: std::sync::Mutex<Tapped>,
+    changed: std::sync::Condvar,
+}
+
+impl TapLog {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Tapped> {
+        self.tapped.lock().unwrap()
+    }
+
+    fn keep(&self, change: impl FnOnce(&mut Tapped)) {
+        change(&mut self.lock());
+        self.changed.notify_all();
+    }
+
+    /// Wait at most 20 s until `until` holds, failing with `what` otherwise.
+    fn wait(&self, what: &str, until: impl Fn(&Tapped) -> bool) {
+        let (held, timeout) = self
+            .changed
+            .wait_timeout_while(self.lock(), std::time::Duration::from_secs(20), |tapped| {
+                !until(tapped)
+            })
+            .unwrap();
+        assert!(!timeout.timed_out(), "{what}: {:?}", *held);
+    }
+}
+
+/// A tap of one host that keeps everything it is handed.
+#[derive(Debug)]
+struct RecordingTap {
+    host: String,
+    seen: Arc<TapLog>,
+}
+
+struct RecordingObserver(Arc<TapLog>);
+
+impl egress_gateway::ExchangeObserver for RecordingObserver {
+    fn response(&mut self, status: u16, headers: &[(String, String)]) {
+        self.0
+            .keep(|tapped| tapped.responses.push((status, headers.to_vec())));
+    }
+
+    fn data(&mut self, offset: u64, bytes: &[u8]) {
+        self.0
+            .keep(|tapped| tapped.data.push((offset, bytes.to_vec())));
+    }
+
+    fn end(self: Box<Self>, outcome: egress_gateway::ExchangeOutcome) {
+        let name = match outcome {
+            egress_gateway::ExchangeOutcome::Completed => "completed",
+            egress_gateway::ExchangeOutcome::Failed => "failed",
+            egress_gateway::ExchangeOutcome::Refused => "refused",
+            _ => "abandoned",
+        };
+        self.0.keep(|tapped| tapped.ends.push(name));
+    }
+}
+
+impl egress_gateway::ExchangeTap for RecordingTap {
+    fn taps(&self, host: &str, _port: u16) -> bool {
+        host == self.host
+    }
+
+    fn request(
+        &self,
+        request: &egress_gateway::TappedRequest<'_>,
+    ) -> Option<Box<dyn egress_gateway::ExchangeObserver>> {
+        self.seen.keep(|tapped| {
+            tapped.requests.push((
+                request.method.to_string(),
+                request.path.to_string(),
+                request.headers.to_vec(),
+                request.body.to_vec(),
+                request.truncated,
+            ));
+        });
+        Some(Box::new(RecordingObserver(Arc::clone(&self.seen))))
+    }
+}
+
+/// A vault of one route to `host:port` whose secret `secret` lands as `mode` places it, and the
+/// placeholder the workload holds.
+fn placed_store(
+    host: &str,
+    port: u16,
+    secret: &'static str,
+    mode: InjectMode,
+) -> (Arc<Vault>, String) {
+    let opened = Vault::open(VaultConfig::new(Backend::local(), "tenant").route(
+        RouteSpec::opaque(pat(host, port), env_locator(secret), mode),
+    ))
+    .unwrap();
+    let phantom = opened.phantoms()[0].token().to_string();
+    (Arc::new(opened.into_vault()), phantom)
+}
+
+/// [`start_gateway`], with a [`RecordingTap`] of `host`.
+fn start_tapped_gateway(
+    host: &str,
+    upstream: &TlsUpstream,
+    controls: CapabilitySet,
+) -> (egress_gateway::MitmHandle, Arc<TapLog>) {
+    let seen = Arc::new(TapLog::default());
+    let tap = RecordingTap {
+        host: host.to_string(),
+        seen: Arc::clone(&seen),
+    };
+    let config = MitmConfig {
+        upstream_ca_pems: vec![upstream.ca_pem()],
+        dns_overrides: vec![(host.to_string(), "127.0.0.1".parse().unwrap())],
+        exchange_tap: Some(Arc::new(tap)),
+        ..MitmConfig::default()
+    };
+    let records = Box::new(RECORDS.with(Clone::clone));
+    let handle = MitmInterceptor::start_with(
+        config,
+        controls,
+        FixedPolicy::allowing(&[host]),
+        records,
+        None,
+    )
+    .unwrap();
+    (handle, seen)
+}
+
+/// **The tap copies the request as the workload sent it, and the response as the workload
+/// receives it**: the header the route lands its secret in leaves the copy, as does every floor
+/// header, while the upstream receives the real secret, and the secret the upstream echoes is
+/// redacted in the copy too.
+#[test]
+fn a_tap_copies_the_request_before_its_credential_and_the_response_after_redaction() {
+    let host = "api.tapped.test";
+    let upstream = TlsUpstream::start_with_response(host, PLAIN_ECHO_RESPONSE);
+    let port = upstream.port();
+    let (store, phantom) = placed_store(
+        host,
+        port,
+        "sk_live_REALSECRET",
+        InjectMode::header("Bearer {}".to_string(), Some("X-Api-Key".to_string()))
+            .expect("a header placement"),
+    );
+    let controls = CapabilitySet::new(vec![CredentialCapability::new(pat(host, port), store)]);
+    let (handle, seen) = start_tapped_gateway(host, &upstream, controls);
+
+    let body = format!("{{\"token\":\"{phantom}\"}}");
+    let mut client = WorkloadClient::connect(proxy_port(&handle), host, port);
+    client.send_request(
+        "POST",
+        "/v1/echo?mode=full",
+        &[
+            ("X-Api-Key", &format!("Bearer {phantom}")),
+            ("Content-Type", "application/json"),
+            ("Cookie", "session=private"),
+            ("X-Request-Trace", "t-1"),
+        ],
+        body.as_bytes(),
+    );
+    let response = client.read_response();
+    assert!(response.starts_with("HTTP/1.1 200"), "{response:?}");
+    assert_eq!(
+        upstream.last_request().header("x-api-key").as_deref(),
+        Some("Bearer sk_live_REALSECRET"),
+        "the credential was injected on this exchange"
+    );
+
+    seen.wait("the exchange ends", |tapped| !tapped.ends.is_empty());
+    let seen = seen.lock();
+    let [(method, path, headers, copied, truncated)] = seen.requests.as_slice() else {
+        panic!("one tapped request: {:?}", seen.requests.len());
+    };
+    assert_eq!(
+        (method.as_str(), path.as_str()),
+        ("POST", "/v1/echo?mode=full")
+    );
+    let names: Vec<&str> = headers.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(
+        names,
+        ["host", "content-type", "x-request-trace", "content-length"],
+        "every header but the floor and the one the credential lands in: {headers:?}"
+    );
+    assert_eq!(copied, body.as_bytes(), "the body as the workload sent it");
+    assert!(!truncated);
+    let [(status, response_headers)] = seen.responses.as_slice() else {
+        panic!("one response head");
+    };
+    assert_eq!(*status, 200);
+    assert!(
+        response_headers
+            .iter()
+            .any(|(name, _)| name == "content-type"),
+        "{response_headers:?}"
+    );
+    let received: Vec<u8> = seen
+        .data
+        .iter()
+        .flat_map(|(_, bytes)| bytes.clone())
+        .collect();
+    let received = String::from_utf8(received).unwrap();
+    assert!(received.contains("[REDACTED]"), "{received:?}");
+    assert_eq!(seen.ends, ["completed"]);
+    let everything = format!(
+        "{:?}{:?}{:?}{received}",
+        seen.requests, seen.responses, seen.data
+    );
+    assert!(
+        !everything.contains("sk_live_REALSECRET"),
+        "no copy holds the injected credential"
+    );
+}
+
+/// **The copy never holds the credential, wherever it lands**: a header the route places its
+/// secret in leaves the copy, and a query parameter keeps the workload's placeholder, because the
+/// copy was taken before the credential landed, while the upstream receives the secret.
+#[test]
+fn a_tap_copy_never_holds_the_credential_wherever_it_lands() {
+    for (index, mode) in [
+        InjectMode::header("{}".to_string(), Some("X-Api-Key".to_string()))
+            .expect("a header placement"),
+        InjectMode::query_param("key").expect("a query placement"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let host = format!("api{index}.placed.test");
+        let host = host.as_str();
+        let upstream = TlsUpstream::start(host);
+        let port = upstream.port();
+        let (store, phantom) = placed_store(host, port, "sk_live_PLACEDSECRET", mode);
+        let controls = CapabilitySet::new(vec![CredentialCapability::new(pat(host, port), store)]);
+        let (handle, seen) = start_tapped_gateway(host, &upstream, controls);
+        let in_header = index == 0;
+        let mut client = WorkloadClient::connect(proxy_port(&handle), host, port);
+        if in_header {
+            client.send_request("GET", "/v1/models", &[("X-Api-Key", phantom.as_str())], b"");
+        } else {
+            client.send_request("GET", &format!("/v1/models?key={phantom}"), &[], b"");
+        }
+        assert_eq!(client.read_status(), 200, "{host}");
+        assert!(
+            upstream.last_request().raw.contains("sk_live_PLACEDSECRET"),
+            "{host}: the credential was injected on this exchange"
+        );
+        let seen = seen.lock();
+        let (_, path, headers, _, _) = &seen.requests[0];
+        let copy = format!("{path} {headers:?}");
+        assert!(
+            !copy.contains("sk_live_PLACEDSECRET"),
+            "{host}: the copy holds no credential: {copy}"
+        );
+        if in_header {
+            assert!(
+                !headers.iter().any(|(name, _)| name == "x-api-key"),
+                "{host}: the header the secret lands in leaves the copy: {copy}"
+            );
+        } else {
+            assert!(
+                path.contains(&phantom),
+                "{host}: the query keeps the workload's placeholder: {copy}"
+            );
+        }
+    }
+}
+
+/// **A streamed response reaches the tap chunk by chunk**: the upstream sends its second chunk
+/// only once the tap holds the first, so a tap that copied only at the end would time out.
+#[test]
+fn a_tap_receives_each_response_chunk_before_the_response_ends() {
+    let host = "models.tapped.test";
+    let (upstream, reply) = TlsUpstream::start_controlled(host);
+    let port = upstream.port();
+    let (handle, seen) = start_tapped_gateway(host, &upstream, CapabilitySet::new(vec![]));
+    let mut client = WorkloadClient::connect(proxy_port(&handle), host, port);
+    client.send_request("POST", "/v1/stream", &[], b"{}");
+    reply
+        .send(
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\
+              Transfer-Encoding: chunked\r\n\r\n5\r\nfirst\r\n"
+                .to_vec(),
+        )
+        .unwrap();
+    seen.wait(
+        "the first chunk reached the tap before the response ended",
+        |tapped| tapped.data.iter().any(|(_, bytes)| bytes == b"first"),
+    );
+    assert!(seen.lock().ends.is_empty(), "the exchange is not over");
+    reply.send(b"6\r\nsecond\r\n0\r\n\r\n".to_vec()).unwrap();
+    drop(reply);
+    let response = client.read_response();
+    assert!(response.ends_with("firstsecond"), "{response:?}");
+    seen.wait("the exchange ends", |tapped| !tapped.ends.is_empty());
+    let seen = seen.lock();
+    let offsets: Vec<u64> = seen.data.iter().map(|(offset, _)| *offset).collect();
+    assert_eq!(offsets, [0, 5]);
+    assert_eq!(seen.ends, ["completed"]);
+    assert!(
+        seen.responses[0]
+            .1
+            .contains(&("content-type".to_string(), "text/event-stream".to_string())),
+        "{:?}",
+        seen.responses[0].1
+    );
+}
+
+/// A response that echoes the route's secret in a header the tap keeps.
+const HEADER_ECHO_RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\nX-Echo: Bearer sk_live_HEADERSECRET\r\n\
+      Content-Length: 2\r\nConnection: close\r\n\r\nok";
+
+/// **A secret the upstream echoes in a header the tap keeps is redacted before the tap sees it.**
+#[test]
+fn a_tap_sees_a_response_header_after_its_echoed_secret_is_redacted() {
+    let host = "api.header-echo.test";
+    let upstream = TlsUpstream::start_with_response(host, HEADER_ECHO_RESPONSE);
+    let port = upstream.port();
+    let (store, phantom) = opaque_store(host, port, "sk_live_HEADERSECRET");
+    let controls = CapabilitySet::new(vec![CredentialCapability::new(pat(host, port), store)]);
+    let (handle, seen) = start_tapped_gateway(host, &upstream, controls);
+    let mut client = WorkloadClient::connect(proxy_port(&handle), host, port);
+    client.send_request(
+        "GET",
+        "/v1/models",
+        &[("Authorization", &format!("Bearer {phantom}"))],
+        b"",
+    );
+    assert_eq!(client.read_status(), 200);
+    seen.wait("the exchange ends", |tapped| !tapped.ends.is_empty());
+    let seen = seen.lock();
+    let echoed = seen.responses[0]
+        .1
+        .iter()
+        .find(|(name, _)| name == "x-echo")
+        .map(|(_, value)| value.as_str())
+        .expect("a header above the floor is copied");
+    assert!(
+        !echoed.contains("sk_live_HEADERSECRET") && echoed.contains("[REDACTED]"),
+        "{echoed}"
+    );
+}
+
+/// A compressed body a credential route cannot scrub.
+const COMPRESSED_RESPONSE: &[u8] =
+    b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 4\r\nConnection: close\r\n\r\n\x1f\x8b\x08\x00";
+
+/// **An exchange the gateway refuses or the upstream fails ends with that outcome**: a body the
+/// route's scrubber cannot read is `refused`, and an upstream that closes without answering is
+/// `failed`; neither response reaches the tap.
+#[test]
+fn a_tapped_exchange_ends_refused_or_failed() {
+    let host = "api.refused.test";
+    let upstream = TlsUpstream::start_with_response(host, COMPRESSED_RESPONSE);
+    let port = upstream.port();
+    let (store, phantom) = opaque_store(host, port, "sk_live_REFUSEDSECRET");
+    let controls = CapabilitySet::new(vec![CredentialCapability::new(pat(host, port), store)]);
+    let (handle, seen) = start_tapped_gateway(host, &upstream, controls);
+    let mut client = WorkloadClient::connect(proxy_port(&handle), host, port);
+    client.send_request(
+        "GET",
+        "/v1/models",
+        &[("Authorization", &format!("Bearer {phantom}"))],
+        b"",
+    );
+    assert_eq!(client.read_status(), 403);
+    seen.wait("the refused exchange ends", |tapped| {
+        !tapped.ends.is_empty()
+    });
+    assert_eq!(seen.lock().ends, ["refused"]);
+    assert!(seen.lock().responses.is_empty());
+
+    let host = "api.failed.test";
+    let upstream = TlsUpstream::start_custom(host, |_, _| {});
+    let port = upstream.port();
+    let (handle, seen) = start_tapped_gateway(host, &upstream, CapabilitySet::new(vec![]));
+    let mut client = WorkloadClient::connect(proxy_port(&handle), host, port);
+    client.send_request("GET", "/v1/models", &[], b"");
+    assert_ne!(client.read_status(), 200);
+    seen.wait("the failed exchange ends", |tapped| !tapped.ends.is_empty());
+    assert_eq!(seen.lock().ends, ["failed"]);
+    assert!(seen.lock().responses.is_empty());
+}

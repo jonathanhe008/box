@@ -706,6 +706,12 @@ pub(crate) struct HostedBox {
     /// what exports; a verdict taken after it reaches no target.
     _collector: Arc<telemetry::Collector>,
 
+    /// The inbound requests open now, which an HTTP ingress opens and every decision reads.
+    invocations: Arc<ingress::Invocations>,
+
+    /// The extensions' ingress tap, when this run has extensions.
+    ingress_tap: Option<Arc<dyn ingress::Tap>>,
+
     /// What this run's boundary reads. Plain data, so its position carries nothing.
     attachment: Attachment,
 
@@ -823,6 +829,7 @@ impl HostedBox {
         commands: Arc<ConfiguredCommands>,
         collector: Arc<telemetry::Collector>,
         policy_decisions: Option<crate::PolicyDecisionSender>,
+        extensions: Option<&super::extensions::ExtensionHub>,
         secrets: RouteSecrets,
         protected_sources: &[AuthoritySource],
         owned: Lock,
@@ -855,7 +862,19 @@ impl HostedBox {
         let trust_certificate = Arc::new(root.open_trust_certificate()?);
 
         let telemetry_port = collector.port();
-        let recorder = telemetry::DecisionRecorder::over(Arc::clone(&collector), policy_decisions);
+        // One registry of open invocations per run, which an HTTP ingress opens, and every decision
+        // and egress tap reads. Each connection it can't name writes a control record as it opens
+        // and closes, so a record without an id says whether stamping was off.
+        let invocations = Arc::new(ingress::Invocations::observed({
+            let collector = Arc::clone(&collector);
+            move |port, reason| collector.control(unread_connection(port, reason))
+        }));
+        let ingress_tap = extensions.map(super::extensions::ExtensionHub::ingress_tap);
+        let recorder = telemetry::DecisionRecorder::over(
+            Arc::clone(&collector),
+            policy_decisions,
+            Arc::clone(&invocations),
+        );
         // A backend entry opens one vault holding its strip-phantom destination secret (a phantom is
         // provisioned to the workload and stripped at the gateway) and its box-owned backend token
         // (attached at the gateway, never placed in the workload environment). One control per
@@ -964,6 +983,8 @@ impl HostedBox {
                 upstream_host_roots: true,
                 // The reserved name of the surrounding OS's loopback, dialed with no DNS lookup.
                 dns_overrides: host_loopback_overrides(),
+                // The extensions' egress tap, on the hosts they asked for.
+                exchange_tap: extensions.map(|hub| hub.exchange_tap(Arc::clone(&invocations))),
                 ..MitmConfig::default()
             },
             capabilities,
@@ -1154,11 +1175,27 @@ impl HostedBox {
             #[cfg(test)]
             history_test_failure: None,
             _collector: collector,
+            invocations,
+            ingress_tap,
             attachment,
             approved,
             _record: published,
             _owned: owned,
         })
+    }
+
+    /// `config`, reading each connection as HTTP when `http` says so: its requests open
+    /// invocations in this run's registry, and the extensions' ingress tap sees them.
+    pub(crate) fn ingress_config(
+        &self,
+        config: ingress::IngressConfig,
+        http: bool,
+    ) -> ingress::IngressConfig {
+        if http {
+            config.http(Arc::clone(&self.invocations), self.ingress_tap.clone())
+        } else {
+            config
+        }
     }
 
     /// Open the authority for this box, over its own stored text and nothing else.
@@ -1347,6 +1384,23 @@ async fn history_failed(snapshot: impl Fn() -> policy::HistoryFlushSnapshot) -> 
             .into();
         }
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+}
+
+/// The control record of a connection to the agent's `port` that became unread for `reason`, or
+/// that closed when `reason` is `None`.
+fn unread_connection(port: u16, reason: Option<&str>) -> telemetry::ControlRecord {
+    let subject = format!("port {port}");
+    match reason {
+        Some(reason) => telemetry::ControlRecord::completed(
+            telemetry::ControlOperation::IngressUnread,
+            &subject,
+        )
+        .detailed(reason),
+        None => telemetry::ControlRecord::completed(
+            telemetry::ControlOperation::IngressUnreadClosed,
+            &subject,
+        ),
     }
 }
 
@@ -2267,6 +2321,7 @@ permit (principal, action == alpha::Action::"read", resource);"#
             commands,
             Arc::clone(&collector),
             None,
+            None,
             RouteSecrets::none(),
             &[],
             owned,
@@ -2700,6 +2755,7 @@ when temporal {
                 test_sources(&policy, &collector),
                 Arc::new(ConfiguredCommands::load(&record).expect("the commands load")),
                 collector,
+                None,
                 None,
                 RouteSecrets::none(),
                 &[],

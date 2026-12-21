@@ -5629,6 +5629,7 @@ mod tests {
         let ingress = vec![crate::record::config::ingress::Ingress {
             listen: "0.0.0.0:8080".to_string(),
             workload_port: 8081,
+            protocol: crate::record::config::ingress::Protocol::Tcp,
         }];
         let check = |destination: &str, rest: &str| {
             let fixture: Fixture = toml::from_str(&format!(

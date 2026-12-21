@@ -529,13 +529,12 @@ fn request(
     path: &str,
     token: &str,
 ) -> Result<u16, String> {
-    send(
-        proxy,
-        proxy_authorization,
-        authority,
-        path,
-        &[("Authorization".to_string(), format!("Bearer {token}"))],
-    )
+    // With `BOX_EGRESS_PROBE_HEADER` set, the phantom goes bare in that header instead.
+    let credential = match env::var("BOX_EGRESS_PROBE_HEADER") {
+        Ok(header) => (header, token.to_string()),
+        Err(_) => ("Authorization".to_string(), format!("Bearer {token}")),
+    };
+    send(proxy, proxy_authorization, authority, path, &[credential])
 }
 
 /// One GET through the proxy carrying `headers`, answering with the status it gets back.
@@ -589,6 +588,13 @@ fn send(
     tls.flush().map_err(|error| format!("flush: {error}"))?;
 
     let head = read_head(&mut tls).map_err(|error| format!("read response: {error}"))?;
+    // With `BOX_EGRESS_PROBE_READ_BODY` set, the probe also reads the body to the close, as a
+    // streaming client does, and prints it.
+    if env::var_os("BOX_EGRESS_PROBE_READ_BODY").is_some() {
+        let mut body = Vec::new();
+        let _ = (&mut tls).take(64 * 1024).read_to_end(&mut body);
+        println!("body={}", String::from_utf8_lossy(&body).escape_debug());
+    }
     status_of(&head).ok_or_else(|| format!("malformed response: {head:?}"))
 }
 

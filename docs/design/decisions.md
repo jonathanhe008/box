@@ -3092,7 +3092,9 @@ A decision carries `strands.box.policy.action`, `.resource`, `.verdict`, `.cause
 deny, `.principal`, `.rule`, `.description`, and `.category`. No OpenTelemetry convention covers
 authorization, so this namespace is authoritative here, and the set is fixed because a backend
 indexes on these keys. A decision whose governing rule came from an enterprise extension's forbid
-source also carries `.origin`, `.origin_version`, and `.origin_digest`; each is absent otherwise. Standard keys identify the operation where one exists: `server.address`,
+source also carries `.origin`, `.origin_version`, and `.origin_digest`, and a decision made while
+one request of an HTTP-mode ingress was open carries `strands.box.invocation.id`. Each is absent
+otherwise. Standard keys identify the operation where one exists: `server.address`,
 `server.port`, `http.request.method`, `file.path`, `process.command`, `process.command_args`, and
 `process.working_directory`. `url.full` and `process.command_line` stay excluded, because each
 routinely carries a secret. A tool call's arguments and answer stay off the decision for the same

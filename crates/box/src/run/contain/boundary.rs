@@ -18,6 +18,7 @@ use sha2::{Digest as _, Sha256};
 
 use crate::error::{BoxError, ConfigError, TrampolineError};
 use crate::record::config::filesystem::{self, DirectGrant, DirectReach, FilesystemContext};
+use crate::record::config::ingress::Protocol as IngressProtocol;
 use crate::record::config::process::{MachTable, ProcessSpec};
 use crate::record::config::{AuthoritySource, ProcessTables, Record};
 use crate::record::layout::{BoxRoot, disk_identity, lies_within, respelled_under};
@@ -363,9 +364,9 @@ pub(crate) struct Boundary {
     #[cfg(target_os = "linux")]
     served_ports: Vec<u16>,
 
-    /// Where the box listens for the agent, and the agent's own port, one pair per
-    /// `[[agent.ingress]]` entry.
-    ingress: Vec<(std::net::SocketAddr, u16)>,
+    /// Where the box listens for the agent, the agent's own port, and how the relay reads it, one
+    /// per `[[agent.ingress]]` entry.
+    ingress: Vec<(std::net::SocketAddr, u16, IngressProtocol)>,
 }
 
 /// Every absolute directory the operator's own `PATH` names.
@@ -953,7 +954,13 @@ impl Boundary {
             served_ports: served_ports.clone(),
             ingress: ingress
                 .iter()
-                .filter_map(|ingress| Some((ingress.listen_address()?, ingress.workload_port)))
+                .filter_map(|ingress| {
+                    Some((
+                        ingress.listen_address()?,
+                        ingress.workload_port,
+                        ingress.protocol,
+                    ))
+                })
                 .collect(),
         })
     }
@@ -1043,8 +1050,9 @@ impl Boundary {
         String::from_utf8(output).expect("each message is UTF-8")
     }
 
-    /// Where the box listens for the agent, and the agent's own port, one pair per entry.
-    pub(crate) fn ingress(&self) -> &[(std::net::SocketAddr, u16)] {
+    /// Where the box listens for the agent, the agent's own port, and how the relay reads it, one
+    /// per entry.
+    pub(crate) fn ingress(&self) -> &[(std::net::SocketAddr, u16, IngressProtocol)] {
         &self.ingress
     }
 
@@ -3509,10 +3517,12 @@ mod tests {
             crate::record::config::ingress::Ingress {
                 listen: "127.0.0.1:8080".to_string(),
                 workload_port: 8081,
+                protocol: IngressProtocol::Tcp,
             },
             crate::record::config::ingress::Ingress {
                 listen: "127.0.0.1:8000".to_string(),
                 workload_port: 8001,
+                protocol: IngressProtocol::Http,
             },
         ];
         let listening = |boundary: &Boundary| {
@@ -3528,8 +3538,16 @@ mod tests {
         assert_eq!(
             agent.ingress(),
             [
-                ("127.0.0.1:8080".parse().expect("an address"), 8081),
-                ("127.0.0.1:8000".parse().expect("an address"), 8001),
+                (
+                    "127.0.0.1:8080".parse().expect("an address"),
+                    8081,
+                    IngressProtocol::Tcp
+                ),
+                (
+                    "127.0.0.1:8000".parse().expect("an address"),
+                    8001,
+                    IngressProtocol::Http
+                ),
             ]
         );
         assert_eq!(listening(&agent), vec![8081, 8001]);

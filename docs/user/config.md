@@ -791,6 +791,7 @@ ingress = true
 [[agent.ingress]]
 listen        = "0.0.0.0:8080"
 workload_port = 8081
+protocol      = "http"
 
 [[agent.ingress]]
 listen        = "0.0.0.0:8000"
@@ -801,6 +802,43 @@ workload_port = 8001
 |---|---|---|
 | `listen` | string | The IP address and port the box binds for callers, such as `"0.0.0.0:8080"`. Required in each entry. |
 | `workload_port` | integer | The port the agent's server listens on in its sandbox. Required in each entry. |
+| `protocol` | string | How the relay reads what it carries. `"tcp"`, the default, relays bytes alone. `"http"` also reads each HTTP/1.1 request and gives it an invocation id. See [HTTP mode](#http-mode). |
+
+<a id="http-mode"></a>
+
+### HTTP mode
+
+With `protocol = "http"`, the relay still carries every byte unchanged and at its own pace. It also
+reads the HTTP/1.1 requests and responses as they pass: each request head, its body by
+`Content-Length` or chunked coding, keep-alive requests one after another, and each response head.
+Box gives each request an invocation id, such as `inv-018f6d2e4a1b9c3d5e7f0a2b4c6d`, which it
+authors itself; nothing the caller or the agent sends sets one. While exactly one request is open,
+each decision record carries its id as
+[`strands.box.invocation.id`](telemetry.md#what-a-record-carries). While several are open, a
+decision record carries none. A request stays open until both it and its response are read in
+full, or until its connection closes.
+
+- A `CONNECT` request, or a request that asks for an `Upgrade` such as a WebSocket, is read up to
+  its response. When the response accepts it, the request closes, and the rest of the connection
+  is relayed as bytes alone.
+- The rest of a connection is also relayed as bytes alone when the response refuses the upgrade or
+  the `CONNECT`, when a request is sent before the response to the one before it (a pipelined
+  request), when a final response answers an `Expect: 100-continue` request whose body was not
+  sent, or when the connection is not HTTP/1.1 as Box reads it, such as a head over 64 KiB, a line
+  that does not end with CRLF, a body framed by both `Transfer-Encoding` and `Content-Length`, or a
+  response that no request asked for.
+- Box can't tell which requests such an unread connection carries, so while it stays open no
+  decision record in the box carries an invocation id, whichever connection's request caused it.
+  Each unread connection writes an
+  [`ingress_unread` and an `ingress_unread_closed` control record](telemetry.md#a-control-plane-record),
+  and the box prints `B0705` for the first such connection, and then at each power of two.
+- The id is a hint the agent can move: an agent that answers one request at once and does its work
+  during a later one has that work stamped with the later request. It names the one request open
+  at the time, never the caller that caused a call.
+- HTTP mode authenticates no caller and refuses nothing. An extension granted the
+  [`ingress` capability](enterprise-extension.md#ingresstap) can read each request, its headers included.
+- A record that holds an `http` entry is stored at version 48, whatever else it declares, so an
+  older build refuses the box.
 
 The agent listens on `workload_port` on `127.0.0.1` or `0.0.0.0`, because the relay connects to
 `127.0.0.1` only. An agent that listens on `::1` alone gets no callers, and the box logs that nothing
@@ -822,7 +860,7 @@ accepts on its port. On Linux the agent's sandbox creates no IPv6 socket, so an 
 At startup the box prints each listener:
 
 ```text
-strands-box: note[B0701]: [ingress] 0.0.0.0:8080 is relayed to the agent's port 8081, at most 640 callers at once
+strands-box: note[B0701]: [ingress] 0.0.0.0:8080 is relayed to the agent's port 8081, read as HTTP/1.1 with an invocation id per request, at most 640 callers at once
 strands-box: note[B0701]: [ingress] 0.0.0.0:8000 is relayed to the agent's port 8001, at most 640 callers at once
 ```
 
@@ -1683,7 +1721,10 @@ workload.
 | `required` | boolean | Whether a failed start refuses the box. `true` by default. |
 
 The name is a lowercase letter, then at most 31 lowercase letters, digits, `_`, or `-`. A `grant`
-entry is `feed` or `policy`.
+entry is one of `feed`, `policy`, `ingress`, and `egress`. To keep an extension from reading the inbound
+requests of an [HTTP-mode](#http-mode) ingress, their headers included, leave `ingress` out of its
+`grant`. To keep it from reading copies of the workload's outbound requests and their responses,
+leave `egress` out.
 
 The program starts from `/` with an environment Box composes: the operator's `HOME`, the `PATH`
 `/usr/bin:/bin`, and each variable a pass list names. It inherits nothing else from
@@ -1710,8 +1751,9 @@ A table with `required = false` whose program is not installed is left out of th
 On Linux, the kernel ends the program when `strands-box run` dies. macOS has no such call, so there
 the program must exit when its stdin ends.
 
-A box that declares an extension stores its record at version 47. A build that knows no extension
-refuses that record.
+A box that declares an extension stores its record at version 47, or at 48 when an
+[`[[agent.ingress]]`](#http-mode) entry reads HTTP. A build that knows no extension refuses that
+record.
 
 ## `[mcp.<name>]`
 
@@ -1917,7 +1959,7 @@ Each log record's `event_name` field is `strands.box.policy.decision`.
 |---|---|
 | The decision | `strands.box.policy.action`, `.resource`, `.verdict`, `.cause`, `.reason`, `.principal`, and `error.type` on an evaluator fault |
 | The governing rule | `strands.box.policy.rule` (your `@id`, else the rule reached), `strands.box.policy.description` (your `@description`), `strands.box.policy.category`, plus `strands.box.policy.determining.ids` for audit |
-| Correlation | `strands.box.request.id` (egress only), `jsonrpc.request.id` (an MCP request), and `strands.box.trace.parent_span_id`, `.parent_sampled`, `.state` on the log record |
+| Correlation | `strands.box.request.id` (egress only), `jsonrpc.request.id` (an MCP request), `strands.box.invocation.id` (the one open request of an [HTTP-mode ingress](#http-mode)), and `strands.box.trace.parent_span_id` on the log record; [What a record carries](telemetry.md#what-a-record-carries) is the full list |
 | What it was about | `server.address` and `server.port` on a `net:*` decision, `http.request.method` on a request, `file.path` on `fs:*` |
 
 The shipped example under [`examples/strands-box/strands-sdk-agent/`](../../examples/strands-box/strands-sdk-agent/README.md)
@@ -1936,7 +1978,8 @@ overlapping or all-hosts egress destination, a secretless egress entry, a litera
 each [`[secret-source.<scheme>]`](#secret-sourcescheme) refusal,
 each [`[tool.<name>.grammar]`](#toolnamegrammar) refusal, an `ingress` outside `[agent]`, an
 `[[agent.ingress]]` while `ingress` is off in `[experimental-features]`, more than
-five `[[agent.ingress]]` entries, an `[[agent.ingress]] listen` that is not an IP address and port, a
+five `[[agent.ingress]]` entries, an `[[agent.ingress]] listen` that is not an IP address and port,
+a `protocol` other than `"tcp"` or `"http"`, a
 port of 0, two entries with one `listen` port or one `workload_port`, and on macOS a `listen` port
 equal to any entry's `workload_port`.
 An invalid `limits.shell.timeout`, `limits.shell.max_input`, `limits.shell.max_output`, `limits.shell.max_stdin`, `limits.processes`, `limits.memory`, `limits.memory_soft`, or `limits.cpu` is also a parse error, and so is `limits.memory_soft` without `limits.memory`, and any of `limits.processes`, `limits.memory`, `limits.memory_soft`, and `limits.cpu` on macOS.

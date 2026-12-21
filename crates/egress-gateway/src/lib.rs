@@ -19,6 +19,7 @@ mod mcp;
 #[cfg(feature = "tls-intercept")]
 mod proxy;
 mod seams;
+mod tap;
 #[cfg(feature = "tls-intercept")]
 mod transport;
 
@@ -38,6 +39,7 @@ pub use mcp::{
     mcp_denial_response, refuse_duplicate_mcp_keys,
 };
 pub use seams::{Emitter, StubEmitter};
+pub use tap::{ExchangeObserver, ExchangeOutcome, ExchangeTap, TappedRequest};
 
 #[cfg(feature = "tls-intercept")]
 pub use intercept::{

@@ -104,6 +104,9 @@ pub struct MitmConfig {
     /// Matched as a whole host, without regard to case or a trailing dot. Empty means no upgrade, and
     /// every existing caller keeps today's behavior unchanged.
     pub upgrade_http: Vec<String>,
+    /// Who receives a copy of each exchange to a host it taps, the request before any edit and the
+    /// response after redaction; `None` copies nothing.
+    pub exchange_tap: Option<std::sync::Arc<dyn crate::ExchangeTap>>,
 }
 
 /// Where a re-routed destination dials, and how the upstream leg speaks to it.
@@ -149,6 +152,7 @@ impl Default for MitmConfig {
             mcp_servers: Vec::new(),
             backends: Vec::new(),
             upgrade_http: Vec::new(),
+            exchange_tap: None,
         }
     }
 }

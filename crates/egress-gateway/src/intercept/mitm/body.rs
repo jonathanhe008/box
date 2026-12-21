@@ -65,6 +65,72 @@ impl ResponseBody {
     }
 }
 
+impl ResponseBody {
+    /// Hand each chunk that reaches the workload to the exchange tap as it passes, and end the
+    /// exchange when the stream does.
+    pub(crate) fn tapped(self, tap: crate::tap::Observing) -> Self {
+        let source = match self {
+            Self::Captured(body) => body.map_err(|never| match never {}).boxed_unsync(),
+            Self::Streaming(body) => body,
+        };
+        // A body that is already over is never polled.
+        let tap = if source.is_end_stream() {
+            tap.end(crate::ExchangeOutcome::Completed);
+            None
+        } else {
+            Some(tap)
+        };
+        Self::Streaming(TappedBody { source, tap }.boxed_unsync())
+    }
+}
+
+/// A body whose chunks the exchange tap sees as they pass; dropped before its end, the exchange
+/// ends as abandoned.
+struct TappedBody {
+    source: Stream,
+    tap: Option<crate::tap::Observing>,
+}
+
+impl Body for TappedBody {
+    type Data = Bytes;
+    type Error = io::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<io::Result<Frame<Bytes>>>> {
+        let this = &mut *self;
+        let polled = Pin::new(&mut this.source).poll_frame(cx);
+        let ended = match &polled {
+            Poll::Ready(Some(Ok(frame))) => {
+                if let (Some(data), Some(tap)) = (frame.data_ref(), this.tap.as_mut()) {
+                    tap.data(data);
+                }
+                this.source
+                    .is_end_stream()
+                    .then_some(crate::ExchangeOutcome::Completed)
+            }
+            Poll::Ready(None) => Some(crate::ExchangeOutcome::Completed),
+            Poll::Ready(Some(Err(_))) => Some(crate::ExchangeOutcome::Failed),
+            Poll::Pending => None,
+        };
+        if let Some(outcome) = ended
+            && let Some(tap) = this.tap.take()
+        {
+            tap.end(outcome);
+        }
+        polled
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.source.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.source.size_hint()
+    }
+}
+
 /// The bytes all reply copies may hold at once, so concurrent tool calls cannot make the trusted
 /// process hold one full-size copy per connection.
 pub(crate) struct CopyBudget {

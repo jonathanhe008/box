@@ -290,6 +290,19 @@ make the gateway hold a full copy for each connection. A longer reply, a reply o
 budget, a cut-off stream, or a compressed body is recorded as `indeterminate`
 ([how a tool call ended](./policy.md)).
 
+An extension that taps a host receives a copy of each exchange to it through the `ExchangeTap` the
+gateway holds ([egress frames](../user/enterprise-extension.md#egress-frames)). The gateway copies the
+request before the credential capabilities edit it, so the copy holds no credential, signature, or
+backend token that Box adds; it does hold what the workload itself sent. It drops a fixed floor of
+credential headers and every header a capability edited, keeps the first 1 MiB of the body, and
+hands the copy over once the request's effect is claimed, just before it is sent, so
+a request policy or a capability refused is never copied. Once the response's release is claimed,
+it copies the response head after the header controls, and each body chunk after redaction, as
+hyper polls it for the workload. Each
+hand-off returns without waiting on the extension, so a slow extension drops frames and never holds
+a response. The copy is base64-encoded on the gateway's task as it is handed off, a cost the
+exchange pays whether or not the extension reads.
+
 One absolute upstream deadline covers request transmission and response receipt, with a default of
 300 seconds. Chunks do not reset it. A later timeout or framing error closes the unfinished response,
 so the workload can receive a processed prefix followed by an error. Box records the request outcome

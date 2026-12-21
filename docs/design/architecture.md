@@ -314,7 +314,7 @@ interpreters are part of the code the operator must trust.
    Before that, once the credential checks pass, it starts each extension and waits at most
    30 seconds for every one to finish its start handshake. A required extension that does not
    stops startup here. One that is not required is stopped, and startup continues without it.
-   An extension receives copies of decisions and changes none.
+   An extension receives copies of decisions, and of the HTTP exchanges it taps, and changes none.
 5. It runs the programs of the declared secret sources to read every other secret, and records
    each read. It resolves bound secrets, raises its own open-file limit, and starts the gateway
    with its own certificate authority.
