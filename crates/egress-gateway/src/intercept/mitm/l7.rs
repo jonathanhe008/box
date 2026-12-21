@@ -238,8 +238,11 @@ async fn run_l7_legs(
     // a credential, so it never holds an injected header or body value. A WebSocket handshake
     // names no operation.
     let protocol_view = (!websocket).then(|| {
-        let view = ProtocolView::classify(
+        let routes = state.routes_for(&req.target.as_destination());
+        let directory = state.effect_interceptor.operations(&routes);
+        let view = ProtocolView::classify_declared(
             RequestParts {
+                method: &method,
                 path: &workload_path,
                 query: &req.target.query,
                 headers: &req.headers,
@@ -247,6 +250,7 @@ async fn run_l7_legs(
                 unread_body: streamed.is_some(),
             },
             envelope,
+            directory.as_deref(),
         );
         // The digest is keyed, so a record names which bodies are alike without letting a reader
         // test a guessed body against it. Only a named call's body, up to the bound the view reads

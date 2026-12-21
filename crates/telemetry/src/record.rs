@@ -154,6 +154,8 @@ pub enum DecisionCause {
     InternalFault,
     /// An enforcement gate decided, so no authored policy determined the result.
     Enforcement,
+    /// A rule names the request's declared operation, and Box could not read its body.
+    BodyUnreadable,
 }
 
 impl DecisionCause {
@@ -167,6 +169,7 @@ impl DecisionCause {
             Self::PolicyPending => "policy_pending",
             Self::InternalFault => "internal_fault",
             Self::Enforcement => "enforcement",
+            Self::BodyUnreadable => "body_unreadable",
         }
     }
 
@@ -186,6 +189,7 @@ impl DecisionCause {
                 | Self::PolicyPending
                 | Self::InternalFault
                 | Self::Enforcement
+                | Self::BodyUnreadable
         )
     }
 }
@@ -200,9 +204,23 @@ pub struct HttpRequestFields {
     operation: Option<String>,
     body_state: &'static str,
     body_digest: Option<String>,
+    operation_type: Option<String>,
 }
 
 impl HttpRequestFields {
+    /// `read` or `write`, as a declared operation's model states it.
+    #[must_use]
+    pub fn with_operation_type(mut self, operation_type: &str) -> Self {
+        self.operation_type = Some(bounded(operation_type));
+        self
+    }
+
+    /// The operation type, as `strands.box.http.operation_type` states it.
+    #[must_use]
+    pub fn operation_type(&self) -> Option<&str> {
+        self.operation_type.as_deref()
+    }
+
     /// A request speaking `protocol`, whose body Box read as `body_state`, each as the gateway's
     /// own enum spells it.
     #[must_use]
@@ -288,6 +306,12 @@ impl HttpRequestFields {
         }
         if let Some(digest) = &self.body_digest {
             pairs.push(("strands.box.http.body.keyed_digest", digest.clone().into()));
+        }
+        if let Some(operation_type) = &self.operation_type {
+            pairs.push((
+                "strands.box.http.operation_type",
+                operation_type.clone().into(),
+            ));
         }
         pairs
     }
@@ -1327,6 +1351,26 @@ mod tests {
             Some("GetOrder")
         );
         assert_eq!(text_of(&envelope, "rpc.system"), None);
+        let typed = DecisionRecord::deny(
+            r#"com_example_Orders::Action::"CancelOrder""#,
+            "com.example#Orders/CancelOrder",
+            "<body-unreadable>",
+            "its body could not be read",
+        )
+        .with_http(HttpRequestFields::new("aws-json", "encoded").with_operation_type("write"))
+        .caused_by(DecisionCause::BodyUnreadable);
+        let attributes = typed.attributes();
+        assert_eq!(
+            text_of(&attributes, "strands.box.http.operation_type").as_deref(),
+            Some("write")
+        );
+        assert_eq!(
+            text_of(&attributes, "strands.box.policy.cause").as_deref(),
+            Some("body_unreadable")
+        );
+        assert!(DecisionCause::BodyUnreadable.admits_deny());
+        assert!(!DecisionCause::BodyUnreadable.admits_permit());
+
         let none = DecisionRecord::permit("Box::Action::\"fs:read\"", "/w/a", "r").attributes();
         assert!(
             none.iter()

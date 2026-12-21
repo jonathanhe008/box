@@ -176,7 +176,8 @@ type NetworkRequestInput = {
   // Whether the gateway terminated TLS and parsed the exchange.
   intercepted: Bool,
   // The protocol the request speaks: `aws-json`, `smithy-rpc-cbor`, `aws-query`,
-  // `json-envelope` (on a route that declares an envelope), or `unknown`.
+  // `json-envelope` (on a route that declares an envelope), `rest-json` (through a declared
+  // model's URI template), or `unknown`.
   protocol: String,
   // The service and operation the request names, when its protocol names them. A
   // service is its shape name: `Orders` for `com.example#Orders` or `com.example.Orders`.
