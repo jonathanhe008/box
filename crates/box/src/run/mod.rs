@@ -12,7 +12,7 @@
 //! | [`configure`] | writing a validated authority to disk, for `run` |
 //! | [`decisions`] | the channel that gives a library caller each policy decision as it is made |
 //! | [`events`] | the channel that tells a library caller what happened to its run |
-//! | [`extensions`] | the host programs that observe this box's decisions, and their protocol |
+//! | [`extensions`] | the enterprise extension, which receives this box's records and may add denies, and its protocol |
 //! | [`contain`] | the ordered path from an argv to a contained process |
 //! | [`schema_box`] | the temporary box in which `policy generate-schema` lists the tools of a stdio server |
 //! | `descriptor_limit` | the box's raised open-file limit, and the limit each child starts with |

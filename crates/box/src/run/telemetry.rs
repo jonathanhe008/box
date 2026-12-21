@@ -60,6 +60,34 @@ impl PolicyIdentity {
         }
     }
 
+    /// These sources with each of `forbids` after them, named and digested the same way.
+    pub(crate) fn with_forbids(mut self, forbids: &[std::sync::Arc<policy::ForbidSource>]) -> Self {
+        if forbids.is_empty() {
+            return self;
+        }
+        let names = forbids.iter().map(|forbid| forbid.name());
+        let digests = forbids.iter().map(|forbid| forbid.digest());
+        let (subject, digest) = match self.digest {
+            None => (
+                names.collect::<Vec<_>>().join(", "),
+                digests.collect::<Vec<_>>().join(", "),
+            ),
+            Some(digest) => (
+                std::iter::once(self.subject.as_str())
+                    .chain(names)
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                std::iter::once(digest.as_str())
+                    .chain(digests)
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            ),
+        };
+        self.subject = subject;
+        self.digest = Some(digest);
+        self
+    }
+
     /// The `policy_installed` record for these sources, stating how their verdicts apply.
     pub(crate) fn installed(&self, enforcement: &'static str) -> ControlRecord {
         let record = ControlRecord::completed(ControlOperation::PolicyInstalled, &self.subject)
@@ -77,7 +105,7 @@ impl PolicyIdentity {
 }
 
 /// `text`'s SHA-256 as `sha256:` and lowercase hex, which `sha256sum` prints for the same bytes.
-fn sha256(text: &str) -> String {
+pub(crate) fn sha256(text: &str) -> String {
     use sha2::{Digest as _, Sha256};
 
     sha256_label(&Sha256::digest(text.as_bytes()))
@@ -395,8 +423,14 @@ impl EffectiveDecision {
             .correlated(self.correlation)
             .caused_by(self.cause)
             .determined_by(self.attribution.iter().map(|entry| {
-                telemetry::DeterminingPolicy::new(&policy_identifier(entry))
-                    .described(entry.description.as_deref())
+                let policy = telemetry::DeterminingPolicy::new(&policy_identifier(entry))
+                    .described(entry.description.as_deref());
+                match &entry.source {
+                    Some(source) => {
+                        policy.from_source(source.name(), source.version(), source.digest())
+                    }
+                    None => policy,
+                }
             }))
     }
 

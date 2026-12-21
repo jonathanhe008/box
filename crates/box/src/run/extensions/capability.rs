@@ -23,6 +23,8 @@ pub(crate) mod code {
     pub(crate) const METHOD_NOT_FOUND: i64 = -32601;
     /// Parameters the method refuses.
     pub(crate) const INVALID_PARAMS: i64 = -32602;
+    /// A fault inside the box, not in the request.
+    pub(crate) const INTERNAL_ERROR: i64 = -32603;
     /// A method of a capability that `initialize` did not grant.
     pub(crate) const NOT_GRANTED: i64 = -33001;
 }

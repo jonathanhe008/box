@@ -12,6 +12,9 @@
 //! | A frame's record is the record the box stores | `an_extension_receives_each_decision_with_its_fields` |
 //! | An extension dies with a box that is killed | `an_extension_dies_with_a_killed_box` |
 //! | The `acme` example writes one audit line per decision | `the_acme_example_writes_one_audit_line_per_decision` |
+//! | A forbid source denies, and each decision names its source, version, and digest | `an_extension_source_denies_and_each_decision_names_it` |
+//! | A forbid source outlives the extension that set it | `a_stopped_extensions_source_stays_in_force` |
+//! | A `permit` in a source is refused | `a_permit_in_an_extension_source_is_refused` |
 //!
 //! The suite writes its own `box.toml` rather than the fixture's, because the fixture's creating run
 //! runs `true(1)`, which some build images ship as a script.
@@ -120,11 +123,11 @@ impl Probed {
                 .map(|(name, value)| (name.to_string(), value.to_string())),
         );
         let agent_home = probed.agent_home().display().to_string();
-        // `grant` is required; a test that leaves it out grants the feed alone.
+        // `grant` is required; a test that leaves it out grants each capability this build has.
         let keys = if keys.contains("grant =") {
             keys.to_string()
         } else {
-            format!("grant = [\"feed\"]\n{keys}")
+            format!("grant = [\"feed\", \"policy\"]\n{keys}")
         };
         let config = format!(
             "name = \"probed\"\nbox_dir = {}\npolicy = \"policy.dw\"\n\n\
@@ -379,13 +382,14 @@ fn an_extension_receives_each_decision_with_its_fields() {
         messages.contains("note[B0217]: [enterprise-extension.probe]: runs ")
             && messages.contains(
                 "outside every sandbox, with `HOME`, a fixed `PATH`, and ACME_AUDIT_LOG, \
-                 BOX_EXTENSION_PROBE_*; may use feed (copies of the decision and control records"
+                 BOX_EXTENSION_PROBE_*; may use feed (copies of the decision and control records it \
+                 subscribes to), policy (deny policy it pushes"
             ),
         "{messages}"
     );
     assert!(
         messages.contains(
-            "note[B0217]: [enterprise-extension.probe] started; granted: feed; refused: policy"
+            "note[B0217]: [enterprise-extension.probe] started; granted: feed, policy; refused: ingress"
         ),
         "{messages}"
     );
@@ -407,7 +411,10 @@ fn an_extension_receives_each_decision_with_its_fields() {
     let control = probed.control_lines();
     let initialized = &control[0]["result"];
     assert_eq!(initialized["protocolVersion"], 1, "{control:?}");
-    assert_eq!(initialized["granted"], serde_json::json!(["feed"]));
+    assert_eq!(
+        initialized["granted"],
+        serde_json::json!(["feed", "policy"])
+    );
     let refused: Vec<(&str, &str)> = initialized["refused"]
         .as_array()
         .expect("a list")
@@ -421,7 +428,7 @@ fn an_extension_receives_each_decision_with_its_fields() {
         .collect();
     assert_eq!(
         refused,
-        ["policy", "ingress", "egress", "frobnicate"]
+        ["ingress", "egress", "frobnicate"]
             .map(|capability| (capability, "not supported by this box"))
     );
     assert_eq!(initialized["box"]["name"], "probed");
@@ -516,7 +523,7 @@ fn an_extension_receives_each_decision_with_its_fields() {
     );
     assert_eq!(
         attribute(&started.3, "strands.box.control.detail"),
-        Some("granted: feed")
+        Some("granted: feed, policy")
     );
     let stopped = records
         .iter()
@@ -633,11 +640,18 @@ fn an_extension_that_is_not_required_and_fails_lets_the_workload_start() {
 fn a_stalled_fd_3_reader_never_delays_a_decision() {
     needs_a_box!("a_stalled_fd_3_reader_never_delays_a_decision");
     const DECISIONS: usize = 5000;
+    let workload = format!(
+        "s=''; for i in {{1..{DECISIONS}}}; do s+='cat /x; '; done; \
+         zsh -c \"$s\" 2>/dev/null; echo done > \"$HOME/done\""
+    );
+    // The same workload beside an extension that reads every frame, on this host, now.
+    let reading = Probed::new(&workload, "", &[]);
+    let started = Instant::now();
+    let output = reading.run();
+    let baseline = started.elapsed();
+    assert!(output.status.success(), "{}", stderr(&output));
     let probed = Probed::new(
-        &format!(
-            "s=''; for i in {{1..{DECISIONS}}}; do s+='cat /x; '; done; \
-             zsh -c \"$s\" 2>/dev/null; echo done > \"$HOME/done\""
-        ),
+        &workload,
         "",
         &[
             ("BOX_EXTENSION_PROBE_MODE", "stall-fd3"),
@@ -652,7 +666,11 @@ fn a_stalled_fd_3_reader_never_delays_a_decision() {
         probed.agent_home().join("done").exists(),
         "the workload finished"
     );
-    assert!(elapsed < Duration::from_secs(120), "{elapsed:?}");
+    // A stall of even 2 ms per decision would add 10 s over the baseline.
+    assert!(
+        elapsed < baseline + baseline / 2 + Duration::from_secs(5),
+        "stalled {elapsed:?} against a reading baseline of {baseline:?}"
+    );
 
     let frames = probed.frames();
     let decisions: Vec<&Value> = frames.iter().filter(|frame| is_decision(frame)).collect();
@@ -823,5 +841,211 @@ fn the_acme_example_writes_one_audit_line_per_decision() {
     assert!(
         lines.contains("acme-audit control box_stopped"),
         "the control records reach it too: {lines}"
+    );
+}
+
+/// The `initialize` capabilities of a probe that sets a policy source.
+const WITH_POLICY: (&str, &str) = ("BOX_EXTENSION_PROBE_CAPABILITIES", "[\"feed\",\"policy\"]");
+
+/// The `policy/set` parameters of a forbid source named `fleet` at `version` that denies `echo`.
+fn no_echo(version: &str) -> String {
+    serde_json::json!({
+        "name": "fleet",
+        "version": version,
+        "text": "@id(\"fleet.no-echo\")\nforbid (principal, action == Box::Action::\"shell:exec\", resource)\nwhen { context.input.command like \"echo*\" };",
+    })
+    .to_string()
+}
+
+/// **A forbid source an extension sets denies what the operator permits, and the decision names
+/// the source, its version, and its digest**; the change is a `policy_installed` record that names
+/// the source too.
+#[test]
+fn an_extension_source_denies_and_each_decision_names_it() {
+    needs_a_box!("an_extension_source_denies_and_each_decision_names_it");
+    let probed = Probed::new(
+        "zsh -c 'echo denied' ; zsh -c 'printf permitted'; echo done > \"$HOME/done\"",
+        "",
+        &[
+            WITH_POLICY,
+            ("BOX_EXTENSION_PROBE_POLICY", &no_echo("2026-12-18.3")),
+        ],
+    );
+    let output = probed.run();
+    assert!(output.status.success(), "{}", stderr(&output));
+    let control = probed.control_lines();
+    let digest = reply(&control, 3)["result"]["digest"]
+        .as_str()
+        .unwrap_or_else(|| panic!("policy/set answers the digest: {control:?}"))
+        .to_string();
+    assert!(digest.starts_with("sha256:"), "{digest}");
+
+    let frames = probed.frames();
+    // The source the probe set before `initialized` governs the workload's first command: no
+    // `echo` was ever permitted.
+    assert!(
+        !frames.iter().any(|frame| is_decision(frame)
+            && field(frame, "strands.box.policy.resource") == "echo"
+            && field(frame, "strands.box.policy.verdict") == "permit"),
+        "{frames:#?}"
+    );
+    let denied = frames
+        .iter()
+        .find(|frame| is_decision(frame) && field(frame, "strands.box.policy.verdict") == "deny")
+        .unwrap_or_else(|| panic!("no denial: {frames:#?}"));
+    assert_eq!(field(denied, "strands.box.policy.rule"), "fleet.no-echo");
+    assert_eq!(field(denied, "strands.box.policy.origin"), "probe/fleet");
+    assert_eq!(
+        field(denied, "strands.box.policy.origin_version"),
+        "2026-12-18.3"
+    );
+    assert_eq!(field(denied, "strands.box.policy.origin_digest"), digest);
+    let permitted = frames
+        .iter()
+        .find(|frame| is_decision(frame) && field(frame, "strands.box.policy.resource") == "printf")
+        .unwrap_or_else(|| panic!("no permit: {frames:#?}"));
+    assert_eq!(field(permitted, "strands.box.policy.verdict"), "permit");
+    assert_eq!(
+        field(permitted, "strands.box.policy.origin"),
+        Value::Null,
+        "the operator's permit names no source"
+    );
+
+    let installed = probed
+        .control_records()
+        .into_iter()
+        .find(|(operation, outcome, _, attributes)| {
+            operation == "policy_installed"
+                && outcome == "ok"
+                && attribute(attributes, "strands.box.control.origin") == Some("probe/fleet")
+        })
+        .unwrap_or_else(|| panic!("no policy_installed record names the source"));
+    assert_eq!(
+        attribute(&installed.3, "strands.box.control.origin_version"),
+        Some("2026-12-18.3")
+    );
+    // The subject and digest list the operator's policy first, then the source.
+    let subjects: Vec<_> = installed.2.split(", ").collect();
+    assert!(
+        subjects.len() == 2 && subjects[0].ends_with("policy.dw") && subjects[1] == "probe/fleet",
+        "{installed:?}"
+    );
+    let digests: Vec<_> = attribute(&installed.3, "strands.box.control.digest")
+        .unwrap_or_default()
+        .split(", ")
+        .collect();
+    assert!(
+        digests.len() == 2 && digests[0].starts_with("sha256:") && digests[1] == digest,
+        "{installed:?}"
+    );
+}
+
+/// The reply to the request `id` the probe sent, from the lines Box wrote on its stdin.
+fn reply(control: &[Value], id: u64) -> &Value {
+    control
+        .iter()
+        .find(|line| line["id"] == id)
+        .unwrap_or_else(|| panic!("no reply to {id}: {control:?}"))
+}
+
+/// The attribute `key` of a stored record, as a string.
+fn stored(record: &Value, key: &str) -> String {
+    field(&serde_json::json!({ "record": record }), key)
+        .as_str()
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// **A forbid source outlives the extension that set it**: the extension exits once it has
+/// started, and a call the source forbids is still denied after its stop is recorded.
+///
+/// The workload has no view of the extension, so it waits up to 3 seconds before the call; the
+/// record order, not the wait, is what the test asserts.
+#[test]
+fn a_stopped_extensions_source_stays_in_force() {
+    needs_a_box!("a_stopped_extensions_source_stays_in_force");
+    let probed = Probed::new(
+        "SECONDS=0; while (( SECONDS < 3 )); do :; done; zsh -c 'echo late'; \
+         echo done > \"$HOME/done\"",
+        "",
+        &[
+            WITH_POLICY,
+            ("BOX_EXTENSION_PROBE_POLICY", &no_echo("1")),
+            ("BOX_EXTENSION_PROBE_MODE", "exit-after-start"),
+        ],
+    );
+    let output = probed.run();
+    let messages = stderr(&output);
+    assert!(output.status.success(), "{messages}");
+    let records = probed.stored_records();
+    let stopped = records
+        .iter()
+        .position(|record| stored(record, "strands.box.control.operation") == "extension_stopped")
+        .unwrap_or_else(|| panic!("no extension_stopped record: {messages}"));
+    let denied = records
+        .iter()
+        .position(|record| {
+            stored(record, "strands.box.policy.verdict") == "deny"
+                && stored(record, "strands.box.policy.rule") == "fleet.no-echo"
+        })
+        .unwrap_or_else(|| panic!("the late call was not denied by the source: {messages}"));
+    assert!(
+        stopped < denied,
+        "the extension's stop is recorded before the denial ({stopped} < {denied}): {messages}"
+    );
+}
+
+/// **A `permit` in a source is refused, and the box starts with the operator's policy alone.**
+#[test]
+fn a_permit_in_an_extension_source_is_refused() {
+    needs_a_box!("a_permit_in_an_extension_source_is_refused");
+    let widening = serde_json::json!({
+        "name": "widen",
+        "version": "1",
+        "text": "permit (principal, action == Box::Action::\"fs:read\", resource);",
+    })
+    .to_string();
+    let probed = Probed::new(
+        "zsh -c 'printf permitted'; echo done > \"$HOME/done\"",
+        "",
+        &[WITH_POLICY, ("BOX_EXTENSION_PROBE_POLICY", &widening)],
+    );
+    let output = probed.run();
+    assert!(output.status.success(), "{}", stderr(&output));
+    let control = probed.control_lines();
+    let refusal = &reply(&control, 3)["error"];
+    assert_eq!(refusal["code"], -33002, "{control:?}");
+    assert!(
+        refusal["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("holds only `forbid` rules")),
+        "{refusal}"
+    );
+    assert!(
+        refusal["data"]["findings"][0]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("`probe/widen` holds a `permit`")),
+        "{refusal}"
+    );
+    assert!(
+        probed
+            .control_records()
+            .iter()
+            .any(|(operation, outcome, _, attributes)| {
+                operation == "policy_refused"
+                    && outcome == "refused"
+                    && attribute(attributes, "strands.box.control.origin") == Some("probe/widen")
+                    && attribute(attributes, "strands.box.control.origin_version") == Some("1")
+            }),
+        "the refusal is recorded"
+    );
+    // The operator's policy alone decides: its permit for `printf` names no source.
+    let frames = probed.frames();
+    assert!(
+        frames.iter().any(|frame| is_decision(frame)
+            && field(frame, "strands.box.policy.resource") == "printf"
+            && field(frame, "strands.box.policy.verdict") == "permit"
+            && field(frame, "strands.box.policy.origin") == Value::Null),
+        "{frames:#?}"
     );
 }

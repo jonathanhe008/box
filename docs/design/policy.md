@@ -70,6 +70,12 @@ matches it. Adding a `permit` can only widen access. A restriction, including a 
 must therefore use a `forbid`. See [composition is
 deny-overrides](decisions.md#deny-overrides-composition-with-no-compiled-rule-tier).
 
+An [extension](../user/enterprise-extension.md#policy-sources) can add named sources after the operator's.
+The engine refuses a source that holds a `permit`, so a source can only narrow what the operator's
+policy allows. Each source's rules are tagged with the source at load, so a decision names the
+source, version, and digest of the rule that determined it. Only the operator's sources count as an
+installed policy, so a box with no operator policy still denies everything, in log-only mode too.
+
 Every other check on a mediated path can only refuse access. It can reject an operation that policy
 permits but cannot permit an operation that policy denies. See [the policy is the only decision
 authority](decisions.md#the-authored-policy-is-the-only-decision-authority).
