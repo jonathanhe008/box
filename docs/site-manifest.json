@@ -88,7 +88,7 @@
       "source": "docs/cli/plugins.md",
       "slug": "plugins",
       "title": "Box plugins",
-      "description": "What a plugin is, how to read a key from a password manager with one, and how to write one.",
+      "description": "What a plugin is, how to read a key from a password manager or run an enterprise extension with one, and how to write one.",
       "nav": {
         "group": "Use Box",
         "order": 5

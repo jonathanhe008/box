@@ -65,6 +65,13 @@ pub struct Resolved {
         skip_serializing_if = "toml::Table::is_empty"
     )]
     pub secret_source: toml::Table,
+    /// The enterprise extension table that a plugin declares, by the extension's name.
+    #[serde(
+        default,
+        rename = "enterprise-extension",
+        skip_serializing_if = "toml::Table::is_empty"
+    )]
+    pub enterprise_extension: toml::Table,
     /// The profile's `file-attributes`, or `None` when the profile leaves it to the user ID.
     #[serde(
         default,
@@ -89,6 +96,9 @@ pub struct Resolved {
     /// The plugin, or `the profile`, that declares each secret source, by scheme.
     #[serde(skip)]
     pub(crate) source_owners: BTreeMap<String, String>,
+    /// The plugin that declares the enterprise extension, by the extension's name.
+    #[serde(skip)]
+    pub extension_owners: BTreeMap<String, String>,
     #[serde(skip)]
     pub servers: crate::mcp::Servers,
     #[serde(skip)]

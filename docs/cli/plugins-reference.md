@@ -4,6 +4,8 @@ This page lists every key that a `plugin.toml` can hold, and the rules for plugi
 
 A plugin looks like an agent pack, with two differences. Its `[env]` is the program's: it goes to the plugin's program on your machine, and never to the agent ([`[env]`](#env)). Its `[protect]` says what the box keeps from the agent, each tool, and each MCP server: the credentials of your vault, and the paths where it keeps its sign-in ([`[protect]`](#protect)).
 
+A plugin is one of two kinds. A secret source, such as the one below, reads a secret for each reference in its scheme when the box starts. An enterprise extension runs for the whole run ([An enterprise extension](#an-enterprise-extension)).
+
 ```toml
 [plugin]
 name    = "1password"
@@ -33,13 +35,13 @@ A plugin is a `plugin.toml` in a folder of its own. Every key is in a table, the
 
 | Key | What it holds |
 | --- | --- |
-| `[plugin]` | The [header](#plugin): name, version, kind, and the scheme of the references that the plugin reads. Required, and first. |
+| `[plugin]` | The [header](#plugin): name, version, kind, and, for a secret source, the scheme of the references that the plugin reads. Required, and first. |
 | `[inputs.<name>]` | The [inputs](#inputs) of the plugin. One of them is its program. |
-| `[run]` | The [program and its arguments](#run), and how the box reads what the program prints. Required. |
+| `[run]` | The [program and its arguments](#run), and how the box reads what the program prints, or what Box may grant an enterprise extension. Required. |
 | `[env]` | The [variables of your shell](#env) that the program gets. |
 | `[protect]` | What the box [keeps from the agent](#protect): the credentials of your vault, and the paths where it keeps its sign-in. |
 
-`box` checks the shape of the file. Box checks what a source may hold when the box starts, and its message names other keys ([A message from Box Core](#a-message-from-box-core)).
+`box` checks the shape of the file. Box checks what a source or an enterprise extension may hold when the box starts, and its message names other keys ([A message from Box Core](#a-message-from-box-core)).
 
 ## `[plugin]`
 
@@ -47,8 +49,8 @@ A plugin is a `plugin.toml` in a folder of its own. Every key is in a table, the
 
 | Key | What it holds |
 | --- | --- |
-| `kind` | `"secret-source"`, the one kind of plugin. |
-| `scheme` | The part of a reference before `://`, such as `op` for `op://Personal/GitHub/token`. |
+| `kind` | `"secret-source"` or `"enterprise-extension"`. |
+| `scheme` | The part of a reference before `://`, such as `op` for `op://Personal/GitHub/token`. Required for a secret source. An enterprise extension reads no reference, so it has no `scheme`. |
 
 ## Inputs
 
@@ -60,7 +62,7 @@ A plugin is a `plugin.toml` in a folder of its own. Every key is in a table, the
 
 ## `[run]`
 
-How the box starts the program for each reference in the plugin's scheme. The program runs on your machine, outside the box, when the box starts.
+How the box starts the program for each reference in the plugin's scheme. The program runs on your machine, outside the box, when the box starts. An enterprise extension's program starts once, before the agent, and runs until the box stops.
 
 ```toml
 [run]
@@ -70,8 +72,9 @@ output  = "json"
 
 | Key | What it holds |
 | --- | --- |
-| `command` | The program, then its arguments, each as a string. The first element must be the program input, such as `${{ inputs.onepassword.path }}`, and any other input in `command` needs a `pattern` or `values`. The box replaces `{ref}` in an argument with the part of the reference after `scheme://`, without a `#FIELD` at its end. |
-| `output` | How the box reads what the program prints: `text`, the default, or `json`, where the program prints one JSON string. |
+| `command` | The program, then its arguments, each as a string. The first element must be the program input, such as `${{ inputs.onepassword.path }}`, and any other input in `command` needs a `pattern` or `values`. In a secret source, the box replaces `{ref}` in an argument with the part of the reference after `scheme://`, without a `#FIELD` at its end. |
+| `output` | A secret source only. How the box reads what the program prints: `text`, the default, or `json`, where the program prints one JSON string. |
+| `capabilities` | An enterprise extension only, and required. The most that Box may grant it, as a list of literal names, such as `["feed"]`. `box` writes it as `grant`, and Box's [grant table](../user/config.md#enterprise-extensionname) says what each name lets the program see. |
 
 A plugin's `[run]` takes no other key, and no element of `command` takes a `when`.
 
@@ -116,7 +119,7 @@ Each entry of `paths` is a string that names one path: `${{ home }}/...`, `~/...
 
 ## A message from Box Core
 
-`box` writes a plugin into the run's configuration as one `[secret-source.<scheme>]` table, with the real path of the program. Box reads that table when the box starts, and it checks what a source may hold: the scheme, the `{ref}` in `command`, the value of `output`, each name in `[env]`, and each path. So a message from Box names that table and its keys, not the keys of your plugin:
+`box` writes a secret source plugin into the run's configuration as one `[secret-source.<scheme>]` table, with the real path of the program. Box reads that table when the box starts, and it checks what a source may hold: the scheme, the `{ref}` in `command`, the value of `output`, each name in `[env]`, and each path. So a message from Box names that table and its keys, not the keys of your plugin:
 
 | In the message | In your plugin |
 | --- | --- |
@@ -131,6 +134,36 @@ A plugin's paths all go to `deny`. A [source of your own](profiles-reference.md#
 
 Box's [`[secret-source.<scheme>]` reference](../user/config.md#secret-sourcescheme) lists what each key may hold.
 
+An enterprise extension plugin becomes one `[enterprise-extension.<name>]` table, where `<name>` is the plugin's name without its scope, such as `audit` for `@acme/audit`. Its keys map as a source's do, and `capabilities` becomes `grant`. When Box refuses the name, `box` names the plugin. Box's [`[enterprise-extension.<name>]` reference](../user/config.md#enterprise-extensionname) lists what each key may hold.
+
+## An enterprise extension
+
+An enterprise extension plugin names a host program that runs beside the box, such as a program that sends each decision to your organization's audit store. Box's [Enterprise extension](../user/enterprise-extension.md) describes what the program receives, the protocol it speaks, and what Box prints for it.
+
+```toml
+[plugin]
+name    = "@acme/audit"
+version = 1
+kind    = "enterprise-extension"
+
+[inputs.acme-audit.path]
+type    = "program"
+program = "acme-box-audit"
+
+[run]
+command      = ["${{ inputs.acme-audit.path }}"]
+capabilities = ["feed"]              # the most that Box may grant it
+
+[env]
+ACME_AUDIT_URL   = { from = "env:ACME_AUDIT_URL" }
+ACME_AUDIT_TOKEN = { from = "env:ACME_AUDIT_TOKEN" }
+
+[protect]
+env = ["ACME_AUDIT_TOKEN"]
+```
+
+Its `[inputs]`, `[env]`, and `[protect]` follow the rules of a secret source above, and its program passes the same checks. `box` writes no `required`, so Box's default holds.
+
 ## Rules
 
 A plugin names a program that runs on your machine, outside the box, with your own sign-in. So a plugin follows stricter rules than a pack:
@@ -138,6 +171,7 @@ A plugin names a program that runs on your machine, outside the box, with your o
 - Only your profile lists a plugin, in `plugins`. A pack can't pull one in with `extend` or `include`, and `packs` refuses one.
 - Only a plugin, or your profile itself, declares a secret source. A pack can't. A source in your profile is a [`[secret-source.<scheme>]`](profiles-reference.md#what-a-profile-holds) table.
 - One scheme, such as `op`, comes from one plugin. Two plugins, or a plugin and your profile, that declare the same scheme stop the run.
+- Only a plugin declares the enterprise extension, and a box runs one. A pack or your profile that holds an `[enterprise-extension.<name>]` table stops the run, and so does a profile that lists two enterprise extension plugins.
 - A pack, or a second plugin, can't declare an input of a plugin, so it can't choose which program the plugin runs. Your profile sets a plugin's input in `[options]`.
 - A plugin reads no `${{ root }}` or `${{ tool.<name>.root }}`, the folder of a program that a pack finds.
 - Only your profile names a reference in a plugin's scheme. A pack that writes one stops the run, so a pack can't choose which item of your vault the box reads. To read a pack's key from your vault, set it on the pack's route in your profile ([Use a plugin](plugins.md#use-a-plugin)).

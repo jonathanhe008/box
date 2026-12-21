@@ -87,7 +87,7 @@ after a run:
 | `.envrc` | `direnv`, as soon as you `cd` into the project. |
 | `.vscode/` (`tasks.json`, `settings.json`, `launch.json`) | VS Code. |
 | A project file that an MCP server's `args` name in your agent's MCP settings, and the files its launcher (such as `npx`) reads, such as `package.json` | Your agent, the next time you run it outside the box, because it starts the server there. |
-| A program, its `#!` interpreter, or a file that a [secret source](plugins.md) of one of your profiles names | Box Core, outside the box, when a box with that profile starts in another folder. `box` refuses such a program only in the project of the run, so keep it outside every project. |
+| A program, its `#!` interpreter, or a file that a [secret source or an enterprise extension](plugins.md) of one of your profiles names | Box Core, outside the box, when a box with that profile starts in another folder. `box` refuses such a program only in the project of the run, so keep it outside every project. |
 
 The table isn't complete, and the check below can miss a change, such as one hidden in `.git`. If
 you don't trust the work, run the agent in [a clone](#run-the-agent-in-a-clone), or give it
