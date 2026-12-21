@@ -8,14 +8,20 @@
 //! | [`session`] | one extension's process, control channel, handshake, and dispatch |
 //! | [`data`] | fd 3: the bounded frame queues that never wait, and their writer |
 //! | [`feed`] | the `feed` capability: decision and control frames |
+//! | [`ingress_tap`] | the `ingress` capability: each inbound HTTP request and its response head |
+//! | [`egress_tap`] | the `egress` capability: each exchange the gateway relays to a tapped host |
+//! | [`tap`] | what the two taps share: frame rendering, headers, and host patterns |
 //! | [`programs`] | startup: the checked programs, their disclosure, and the left-out extensions |
 
 pub(crate) mod capability;
 pub(crate) mod data;
+pub(crate) mod egress_tap;
 pub(crate) mod feed;
+pub(crate) mod ingress_tap;
 pub(crate) mod policy_sources;
 pub(crate) mod programs;
 pub(crate) mod session;
+pub(crate) mod tap;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -50,6 +56,8 @@ pub(crate) struct ExtensionHub {
     registry: Arc<Registry>,
     feed: Arc<feed::Feed>,
     policy: Arc<policy_sources::PolicyDoor>,
+    ingress: Arc<ingress_tap::IngressTap>,
+    egress: Arc<egress_tap::EgressTap>,
     controls: ControlSink,
     sessions: Mutex<Vec<Arc<Session>>>,
     /// The task that watches each started extension, which a stop awaits.
@@ -64,9 +72,13 @@ impl ExtensionHub {
     pub(crate) fn new(id: &str, name: &str, run: &str, controls: ControlSink) -> Arc<Self> {
         let feed = Arc::new(feed::Feed::default());
         let policy = Arc::new(policy_sources::PolicyDoor::default());
+        let ingress = Arc::new(ingress_tap::IngressTap::new());
+        let egress = Arc::new(egress_tap::EgressTap::new());
         let capabilities: Vec<Arc<dyn Capability>> = vec![
             Arc::clone(&feed) as Arc<dyn Capability>,
             Arc::clone(&policy) as Arc<dyn Capability>,
+            Arc::clone(&ingress) as Arc<dyn Capability>,
+            Arc::clone(&egress) as Arc<dyn Capability>,
         ];
         Arc::new(Self {
             registry: Arc::new(Registry {
@@ -80,6 +92,8 @@ impl ExtensionHub {
             }),
             feed,
             policy,
+            ingress,
+            egress,
             controls,
             sessions: Mutex::new(Vec::new()),
             watchers: Mutex::new(Vec::new()),
@@ -127,6 +141,21 @@ impl ExtensionHub {
     /// Stop serving the `policy` capability, so the engine closes with the run that opened it.
     pub(crate) fn detach_policy(&self) {
         self.policy.detach();
+    }
+
+    /// The tap an HTTP ingress reports each request to.
+    pub(crate) fn ingress_tap(&self) -> Arc<dyn ingress::Tap> {
+        Arc::clone(&self.ingress) as Arc<dyn ingress::Tap>
+    }
+
+    /// The tap the egress gateway hands each exchange to a tapped host, stamping each from the
+    /// run's `invocations`.
+    pub(crate) fn exchange_tap(
+        &self,
+        invocations: Arc<ingress::Invocations>,
+    ) -> Arc<dyn egress_gateway::ExchangeTap> {
+        self.egress.read_invocations(invocations);
+        Arc::clone(&self.egress) as Arc<dyn egress_gateway::ExchangeTap>
     }
 
     /// Queue the notification `method` to each running extension without waiting; answer how

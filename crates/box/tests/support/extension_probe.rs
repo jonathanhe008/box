@@ -1,14 +1,17 @@
-//! An extension that speaks the extension protocol for `box_extensions`: `initialize`, one
-//! `feed/subscribe`, then `initialized`, and each fd 3 frame copied to a file.
+//! An extension that speaks the extension protocol for `box_extensions` and `box_credentials`:
+//! `initialize`, one `feed/subscribe`, the taps it is asked for, then `initialized`, and each fd 3
+//! frame copied to a file.
 //!
 //! | Variable | Says |
 //! |---|---|
 //! | `BOX_EXTENSION_PROBE_FRAMES` | the file each fd 3 line is appended to |
 //! | `BOX_EXTENSION_PROBE_LOG` | the file each line Box writes on stdin is appended to |
-//! | `BOX_EXTENSION_PROBE_MODE` | `normal`, `crash` (exit 3 at once), `no-initialized` (never sends it), `stall-fd3` (reads fd 3 only once stdin ends), `linger` (outlives stdin and fd 3 until killed), or `exit-after-start` (exits once it sent `initialized`) |
+//! | `BOX_EXTENSION_PROBE_MODE` | `normal`, `crash` (exit 3 at once), `no-initialized` (never sends it), `stall-fd3` (reads fd 3 only once stdin ends), `stall-fd3-until-file` (reads fd 3 once `BOX_EXTENSION_PROBE_STALL_FILE` exists), `linger` (outlives stdin and fd 3 until killed), or `exit-after-start` (exits once it sent `initialized`) |
 //! | `BOX_EXTENSION_PROBE_POLICY` | the JSON parameters of one `policy/set` it sends before `initialized`, when set |
 //! | `BOX_EXTENSION_PROBE_CAPABILITIES` | the JSON list `initialize` requests; default `["feed"]` |
 //! | `BOX_EXTENSION_PROBE_QUEUE` | the `queue` of the subscription, when set |
+//! | `BOX_EXTENSION_PROBE_INGRESS` | when set, `ingress/tap {}` after the subscription |
+//! | `BOX_EXTENSION_PROBE_EGRESS_HOSTS` | when set, the JSON list `egress/tap` names after the subscription |
 //! | `BOX_EXTENSION_PROBE_ENV` | the file the probe writes the names of its environment to, when set |
 //! | `BOX_EXTENSION_PROBE_PID` | the file the probe writes its process id to once it runs, when set |
 
@@ -95,6 +98,20 @@ fn main() {
             return;
         }
     }
+    if std::env::var_os("BOX_EXTENSION_PROBE_INGRESS").is_some() {
+        send("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"ingress/tap\",\"params\":{}}");
+        if receive(&mut stdin, &mut log).is_none() {
+            return;
+        }
+    }
+    if let Ok(hosts) = std::env::var("BOX_EXTENSION_PROBE_EGRESS_HOSTS") {
+        send(&format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"egress/tap\",\"params\":{{\"hosts\":{hosts}}}}}"
+        ));
+        if receive(&mut stdin, &mut log).is_none() {
+            return;
+        }
+    }
     if mode == "no-initialized" {
         while receive(&mut stdin, &mut log).is_some() {}
         return;
@@ -117,6 +134,19 @@ fn main() {
     if mode == "stall-fd3" {
         while receive(&mut stdin, &mut log).is_some() {}
         copy_frames(frames);
+        return;
+    }
+    if mode == "stall-fd3-until-file" {
+        let until = std::env::var_os("BOX_EXTENSION_PROBE_STALL_FILE")
+            .expect("BOX_EXTENSION_PROBE_STALL_FILE is set");
+        let copying = std::thread::spawn(move || {
+            while !std::path::Path::new(&until).exists() {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            copy_frames(frames);
+        });
+        while receive(&mut stdin, &mut log).is_some() {}
+        copying.join().expect("the frame copier");
         return;
     }
     let copying = std::thread::spawn(move || copy_frames(frames));

@@ -1,6 +1,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use crate::http::Watcher;
 use crate::workload::ConnectError;
 use crate::{IngressConfig, IngressError};
 
@@ -22,6 +23,7 @@ impl Ingress {
             source,
             workload,
             connection_limit,
+            http,
         } = config;
         let mut callers = source.open()?;
         let workload = Arc::new(workload);
@@ -59,6 +61,7 @@ impl Ingress {
                 };
                 let workload = Arc::clone(&workload);
                 let refusing = Arc::clone(&refusing);
+                let http = http.clone();
                 tokio::spawn(async move {
                     let _permit = permit;
                     // A caller the workload cannot take sees a closed connection, and retries.
@@ -78,7 +81,16 @@ impl Ingress {
                             return;
                         }
                     };
-                    let _ = tokio::io::copy_bidirectional(&mut caller, &mut connection).await;
+                    match http {
+                        None => {
+                            let _ =
+                                tokio::io::copy_bidirectional(&mut caller, &mut connection).await;
+                        }
+                        Some(http) => {
+                            let watcher = Watcher::new(workload.port(), http.invocations, http.tap);
+                            relay_watched(&mut caller, &mut connection, watcher).await;
+                        }
+                    }
                 });
             }
         });
@@ -86,6 +98,70 @@ impl Ingress {
             shutdown: Some(shutdown),
             task: Some(task),
         })
+    }
+}
+
+/// The bytes one read of an HTTP-mode relay takes at most.
+const WATCHED_READ_BYTES: usize = 16 * 1024;
+
+/// Relay `caller` and `workload` both ways until either fails or both end, as
+/// `copy_bidirectional` does, while `watcher` reads each chunk before it is written.
+async fn relay_watched(
+    caller: &mut tokio::net::TcpStream,
+    workload: &mut tokio::net::TcpStream,
+    watcher: Watcher,
+) {
+    let watcher = std::sync::Mutex::new(watcher);
+    let (caller_read, caller_write) = caller.split();
+    let (workload_read, workload_write) = workload.split();
+    let requests = pump(
+        caller_read,
+        workload_write,
+        |chunk| {
+            if let Ok(mut watcher) = watcher.lock() {
+                watcher.requested(chunk);
+            }
+        },
+        || {},
+    );
+    let responses = pump(
+        workload_read,
+        caller_write,
+        |chunk| {
+            if let Ok(mut watcher) = watcher.lock() {
+                watcher.responded(chunk);
+            }
+        },
+        || {
+            if let Ok(mut watcher) = watcher.lock() {
+                watcher.response_ended();
+            }
+        },
+    );
+    let _ = tokio::try_join!(requests, responses);
+    if let Ok(mut watcher) = watcher.lock() {
+        watcher.closed();
+    }
+}
+
+/// Copy `from` to `to` until `from` ends, then end `to`'s writing; `read` sees each chunk before
+/// it is written, and `ended` runs once `from` ends.
+async fn pump(
+    mut from: impl tokio::io::AsyncRead + Unpin,
+    mut to: impl tokio::io::AsyncWrite + Unpin,
+    mut read: impl FnMut(&[u8]),
+    ended: impl FnOnce(),
+) -> std::io::Result<()> {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let mut buffer = vec![0u8; WATCHED_READ_BYTES];
+    loop {
+        let count = from.read(&mut buffer).await?;
+        if count == 0 {
+            ended();
+            return to.shutdown().await;
+        }
+        read(&buffer[..count]);
+        to.write_all(&buffer[..count]).await?;
     }
 }
 
@@ -390,6 +466,370 @@ mod tests {
             output.status.success(),
             "{rest}\n{}",
             String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    /// A workload that, for each `(bytes, piece)` of `script`, reads until it holds `bytes` bytes in
+    /// all and then writes `piece` once `go` lets it, and answers what it received.
+    fn scripted_server(
+        script: Vec<(usize, Vec<u8>)>,
+        go: std::sync::mpsc::Receiver<()>,
+    ) -> (u16, std::thread::JoinHandle<Vec<u8>>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind workload");
+        let port = listener.local_addr().expect("address").port();
+        let served = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("the relay connects");
+            let mut received = Vec::new();
+            let mut buffer = [0u8; 16 * 1024];
+            for (expect, piece) in script {
+                while received.len() < expect {
+                    let read = stream.read(&mut buffer).expect("read");
+                    if read == 0 {
+                        break;
+                    }
+                    received.extend_from_slice(&buffer[..read]);
+                }
+                if go.recv().is_err() {
+                    break;
+                }
+                stream.write_all(&piece).expect("write");
+            }
+            received
+        });
+        (port, served)
+    }
+
+    /// A script that reads all of `request`, then writes each piece of `reply`.
+    fn after(request: &[u8], reply: Vec<Vec<u8>>) -> Vec<(usize, Vec<u8>)> {
+        reply
+            .into_iter()
+            .map(|piece| (request.len(), piece))
+            .collect()
+    }
+
+    fn start_http(workload: Workload) -> (Ingress, u16, Arc<crate::http::tests::Recorder>) {
+        start_http_in(workload, Arc::new(crate::Invocations::new()))
+    }
+
+    /// [`start_http`], opening each request in `invocations`.
+    fn start_http_in(
+        workload: Workload,
+        invocations: Arc<crate::Invocations>,
+    ) -> (Ingress, u16, Arc<crate::http::tests::Recorder>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind source");
+        let port = listener.local_addr().expect("address").port();
+        let recorder = Arc::new(crate::http::tests::Recorder::default());
+        let tap: Arc<dyn crate::Tap> = recorder.clone();
+        let config =
+            IngressConfig::new(Source::tcp(listener), workload).http(invocations, Some(tap));
+        (Ingress::start(config).expect("start"), port, recorder)
+    }
+
+    /// **Each edge the reader follows or stops at is relayed byte for byte**: an interim `1xx`, a
+    /// `HEAD`, a `204`, a `304`, bytes that are not HTTP, a `CONNECT` tunnel, and a `101` no
+    /// upgrade asked for, each with the statuses the tap saw and the reason its close names.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn each_edge_of_the_reader_is_relayed_byte_for_byte() {
+        type Case = (
+            &'static [u8],
+            &'static [u8],
+            &'static [u16],
+            Option<&'static str>,
+        );
+        let cases: [Case; 7] = [
+            (
+                b"POST /a HTTP/1.1\r\nExpect: 100-continue\r\nContent-Length: 1\r\n\r\nx",
+                b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok",
+                &[200],
+                None,
+            ),
+            (
+                b"HEAD /a HTTP/1.1\r\n\r\n",
+                b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n",
+                &[200],
+                None,
+            ),
+            (
+                b"DELETE /a HTTP/1.1\r\n\r\n",
+                b"HTTP/1.1 204 No Content\r\nContent-Length: 5\r\n\r\n",
+                &[204],
+                None,
+            ),
+            (
+                b"GET /a HTTP/1.1\r\nIf-None-Match: \"x\"\r\n\r\n",
+                b"HTTP/1.1 304 Not Modified\r\nContent-Length: 5\r\n\r\n",
+                &[304],
+                None,
+            ),
+            (
+                b"\x16\x03\x01\x00\x05hello GET / HTTP/1.1\r\n\r\n",
+                b"\x15\x03\x01\x00\x02\x02\x28",
+                &[],
+                None,
+            ),
+            (
+                b"CONNECT example.com:443 HTTP/1.1\r\n\r\n\x16\x03\x01\x00\x01\x01",
+                b"HTTP/1.1 200 Connection Established\r\n\r\n\x16\x03\x03\x00\x01\x02",
+                &[200],
+                Some("the connection became a CONNECT tunnel"),
+            ),
+            (
+                b"GET /a HTTP/1.1\r\n\r\n",
+                b"HTTP/1.1 101 Switching Protocols\r\n\r\n\x81\x00",
+                &[101],
+                Some("a 101 answered a request that asked for no upgrade"),
+            ),
+        ];
+        for (request, reply, statuses, reason) in cases {
+            let (go, gate) = std::sync::mpsc::channel();
+            go.send(()).expect("the answer");
+            let (workload_port, served) =
+                scripted_server(after(request, vec![reply.to_vec()]), gate);
+            let (_ingress, port, recorder) = start_http(workload_at(workload_port, 0));
+            let caption = String::from_utf8_lossy(request).into_owned();
+            assert_eq!(
+                send_in_pieces(port, request.to_vec(), 3).await,
+                reply,
+                "{caption}"
+            );
+            assert_eq!(served.join().expect("the workload"), request, "{caption}");
+            assert_eq!(recorder.statuses(), statuses, "{caption}");
+            // A tunnel's close comes once the relay has seen both sides end.
+            let closes = recorder.wait_for_closes(statuses.len());
+            assert_eq!(closes.len(), statuses.len(), "{caption}: {closes:?}");
+            if let Some((_, closed)) = closes.first() {
+                assert_eq!(closed.as_deref(), reason, "{caption}");
+            }
+        }
+    }
+
+    /// **A response with no length ends when the agent closes its side**, which closes the
+    /// invocation while the caller still holds the connection open.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_response_with_no_length_closes_its_invocation_when_the_agent_closes() {
+        let request = b"GET /stream HTTP/1.1\r\n\r\n".to_vec();
+        let reply = b"HTTP/1.1 200 OK\r\n\r\nuntil the close".to_vec();
+        let (go, gate) = std::sync::mpsc::channel();
+        go.send(()).expect("the answer");
+        let (workload_port, served) = scripted_server(after(&request, vec![reply.clone()]), gate);
+        let invocations = Arc::new(crate::Invocations::new());
+        let (_ingress, port, recorder) =
+            start_http_in(workload_at(workload_port, 0), Arc::clone(&invocations));
+        let held = tokio::task::spawn_blocking(move || {
+            let mut caller = std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect");
+            caller.write_all(&request).expect("write");
+            let mut received = Vec::new();
+            caller
+                .read_to_end(&mut received)
+                .expect("read to the agent's close");
+            (caller, received)
+        });
+        let (caller, received) = tokio::time::timeout(Duration::from_secs(30), held)
+            .await
+            .expect("the agent's close arrives")
+            .expect("the caller");
+        assert_eq!(received, reply);
+        served.join().expect("the workload");
+        assert_eq!(
+            invocations.only(),
+            None,
+            "the invocation closed with the response"
+        );
+        assert_eq!(
+            recorder.closes().len(),
+            1,
+            "closed before the caller closes"
+        );
+        drop(caller);
+    }
+
+    /// Send `request` in pieces of `piece` bytes as a caller to `port`, and return all it received
+    /// before the relay closed.
+    async fn send_in_pieces(port: u16, request: Vec<u8>, piece: usize) -> Vec<u8> {
+        let reply = tokio::task::spawn_blocking(move || {
+            let mut caller = std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect");
+            for piece in request.chunks(piece) {
+                caller.write_all(piece).expect("write");
+            }
+            let mut reply = Vec::new();
+            let _ = caller.read_to_end(&mut reply);
+            reply
+        });
+        tokio::time::timeout(Duration::from_secs(30), reply)
+            .await
+            .expect("the relay finishes")
+            .expect("the caller")
+    }
+
+    /// **The HTTP relay carries every byte exactly with the tap on**: two keep-alive requests, the
+    /// first with a 3 MiB body and the second chunked, answered by a sized response and a chunked
+    /// one. The tap reads both request bodies at ordered offsets, without their coding.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_http_relay_carries_keep_alive_chunked_and_large_bodies_byte_for_byte() {
+        let large: Vec<u8> = (0..3 * 1024 * 1024)
+            .map(|index| (index % 251) as u8)
+            .collect();
+        let mut first = format!(
+            "POST /invocations HTTP/1.1\r\nHost: agent\r\nContent-Length: {}\r\n\r\n",
+            large.len()
+        )
+        .into_bytes();
+        first.extend_from_slice(&large);
+        let second = b"POST /second HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n\
+              4\r\nabcd\r\n3\r\nefg\r\n0\r\n\r\n"
+            .to_vec();
+        let answer = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nfirst".to_vec();
+        let request = [first.clone(), second.clone()].concat();
+        let script = vec![
+            (first.len(), answer.clone()),
+            (
+                request.len(),
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n6\r\nstream\r\n".to_vec(),
+            ),
+            (request.len(), b"4\r\ned!!\r\n0\r\n\r\n".to_vec()),
+        ];
+        let expected_reply: Vec<u8> = script.iter().flat_map(|(_, piece)| piece.clone()).collect();
+        let (go, gate) = std::sync::mpsc::channel();
+        for _ in 0..script.len() {
+            go.send(()).expect("open the gate");
+        }
+        let (workload_port, served) = scripted_server(script, gate);
+        let (_ingress, port, recorder) = start_http(workload_at(workload_port, 0));
+        // The second request follows the first's response, as a keep-alive caller sends it.
+        let caller = tokio::task::spawn_blocking(move || {
+            let mut caller = std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect");
+            for piece in first.chunks(7919) {
+                caller.write_all(piece).expect("write");
+            }
+            let mut reply = vec![0u8; answer.len()];
+            caller.read_exact(&mut reply).expect("the first response");
+            for piece in second.chunks(3) {
+                caller.write_all(piece).expect("write");
+            }
+            let mut rest = Vec::new();
+            let _ = caller.read_to_end(&mut rest);
+            reply.extend_from_slice(&rest);
+            reply
+        });
+        let reply = tokio::time::timeout(Duration::from_secs(30), caller)
+            .await
+            .expect("the relay finishes")
+            .expect("the caller");
+        assert!(
+            reply == expected_reply,
+            "the caller receives the reply exactly"
+        );
+        assert!(
+            served.join().expect("the workload") == request,
+            "the workload receives the request exactly"
+        );
+        let ids = recorder.invocations();
+        assert_eq!(ids.len(), 2, "{ids:?}");
+        assert!(recorder.body(&ids[0]) == large);
+        assert_eq!(recorder.body(&ids[1]), b"abcdefg");
+        assert_eq!(recorder.statuses(), [200, 200]);
+        assert_eq!(recorder.closes().len(), 2);
+    }
+
+    /// **A pipelined request is relayed byte for byte as bytes alone**: the second request reaches
+    /// the workload exactly, and only the first is read.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_pipelined_request_is_relayed_exactly_as_bytes_alone() {
+        let request = b"GET /a HTTP/1.1\r\nHost: agent\r\n\r\n\
+                        POST /b HTTP/1.1\r\nContent-Length: 3\r\n\r\nxyz"
+            .to_vec();
+        let reply = vec![
+            b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\na\
+              HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nb"
+                .to_vec(),
+        ];
+        let expected_reply = reply.concat();
+        let (go, gate) = std::sync::mpsc::channel();
+        go.send(()).expect("the answers");
+        let (workload_port, served) = scripted_server(after(&request, reply), gate);
+        let (_ingress, port, recorder) = start_http(workload_at(workload_port, 0));
+        assert_eq!(
+            send_in_pieces(port, request.clone(), 5).await,
+            expected_reply
+        );
+        assert_eq!(served.join().expect("the workload"), request);
+        assert_eq!(recorder.invocations().len(), 1);
+        assert_eq!(
+            recorder.wait_for_closes(1)[0].1.as_deref(),
+            Some("a request was sent before the one before it was answered")
+        );
+    }
+
+    /// **A streamed response reaches the caller chunk by chunk**: the workload sends its second
+    /// chunk only after the caller has read the first.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_streamed_response_reaches_the_caller_before_it_ends() {
+        let request = b"POST /stream HTTP/1.1\r\nContent-Length: 0\r\n\r\n".to_vec();
+        let reply = vec![
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nfirst\r\n".to_vec(),
+            b"6\r\nsecond\r\n0\r\n\r\n".to_vec(),
+        ];
+        let (go, gate) = std::sync::mpsc::channel();
+        go.send(()).expect("the head and first chunk");
+        let (workload_port, served) = scripted_server(after(&request, reply), gate);
+        let (_ingress, port, recorder) = start_http(workload_at(workload_port, 0));
+        let exchange = tokio::task::spawn_blocking(move || {
+            let mut caller = std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect");
+            caller.write_all(&request).expect("write");
+            let mut reply = Vec::new();
+            let mut buffer = [0u8; 1024];
+            while !reply.ends_with(b"first\r\n") {
+                let read = caller.read(&mut buffer).expect("read");
+                assert!(read > 0, "the first chunk arrives before the end");
+                reply.extend_from_slice(&buffer[..read]);
+            }
+            assert_eq!(recorder.statuses(), [200], "the head was read as it passed");
+            go.send(()).expect("the rest");
+            let _ = caller.read_to_end(&mut reply);
+            assert!(reply.ends_with(b"6\r\nsecond\r\n0\r\n\r\n"));
+            assert_eq!(recorder.closes().len(), 1);
+        });
+        tokio::time::timeout(Duration::from_secs(30), exchange)
+            .await
+            .expect("the relay finishes")
+            .expect("the caller");
+        served.join().expect("the workload");
+    }
+
+    /// **A WebSocket upgrade is relayed as bytes alone after its 101**, both ways, exactly.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_websocket_upgrade_falls_back_to_a_byte_relay() {
+        let mut request =
+            b"GET /ws HTTP/1.1\r\nHost: agent\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n"
+                .to_vec();
+        // Frames of the other protocol, which are not HTTP.
+        request.extend_from_slice(b"\x81\x85\x00\x00\x00\x00hello GET / HTTP/1.1\r\n\r\n");
+        let reply = vec![
+            b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n\x81\x02ok"
+                .to_vec(),
+        ];
+        let expected_reply = reply.concat();
+        let (go, gate) = std::sync::mpsc::channel();
+        go.send(()).expect("the answer");
+        let (workload_port, served) = scripted_server(after(&request, reply), gate);
+        let (_ingress, port, recorder) = start_http(workload_at(workload_port, 0));
+        assert_eq!(
+            send_in_pieces(port, request.clone(), request.len()).await,
+            expected_reply
+        );
+        assert_eq!(served.join().expect("the workload"), request);
+        assert_eq!(
+            recorder.invocations().len(),
+            1,
+            "only the upgrade request is read"
+        );
+        assert_eq!(recorder.statuses(), [101]);
+        assert_eq!(
+            recorder.wait_for_closes(1),
+            [(
+                recorder.invocations()[0].clone(),
+                Some("the connection was upgraded".to_string())
+            )]
         );
     }
 
