@@ -67,7 +67,9 @@ An interceptor can hold a request for an approver: its `claim` answers `Claim::H
 `HeldEffect`, decided once. The gateway waits for the interceptor's `approval_gate` on that
 connection's own task, ends the wait at the ticket's time to live or when the workload leaves, and
 calls `HeldEffect::resolve` once with the `ApprovalVerdict`. Nothing reaches the upstream before
-`resolve` grants a permit. With no gate, the verdict is `Unavailable` at once.
+`resolve` grants a permit. With no gate, the verdict is `Unavailable` at once. An approved request
+is sent on a new connection to the address its `net:connect` permit admitted, because the
+connection opened or reused before the wait may have idled past the upstream's own timeout.
 
 The seam speaks `std::io::Result`, not `ProxyError`. There are three attempt
 kinds, and the proxy presents each one immediately before its effect:

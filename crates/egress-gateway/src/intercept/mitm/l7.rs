@@ -555,9 +555,10 @@ async fn run_l7_legs(
     let mut request_permit =
         match claim_request(state, &request_attempt, upstream.departure()).await {
             Ok((permit, held)) => {
-                // The exchange deadline covers the exchange, not the wait for an approver.
+                // The exchange deadline covers the exchange, not the wait for an approver, and the
+                // exchange gets a connection that did not idle through the wait.
                 if held {
-                    upstream.restart_deadline(state);
+                    upstream.admit_after_hold(state);
                 }
                 permit
             }

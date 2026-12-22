@@ -34,6 +34,8 @@ pub(crate) struct Upstream<'a> {
     tls: Option<ServerName<'static>>,
     deadline: Instant,
     completion: &'a ResponseCompletion,
+    /// Whether the request was held for an approver, so its socket has idled for the whole wait.
+    held: bool,
 }
 
 /// Why an exchange got no response head, and the I/O kind to record.
@@ -70,12 +72,20 @@ impl<'a> Upstream<'a> {
             tls,
             deadline: Instant::now() + state.config.upstream_read_deadline,
             completion,
+            held: false,
         }
     }
 
-    /// Start the exchange deadline again from now, once a request held for an approver is admitted.
-    pub(crate) fn restart_deadline(&mut self, state: &SharedState) {
+    /// Once a request held for an approver is admitted: start the exchange deadline again from now,
+    /// and send on a new connection to the same address.
+    ///
+    /// The wait can outlast the time an upstream keeps an idle connection, and the socket opened or
+    /// taken from the pool before the hold idled for all of it. Nothing of the request has been
+    /// written yet, so a new connection to the address its `net:connect` permit admitted takes the
+    /// socket's place, and the request is still sent exactly once.
+    pub(crate) fn admit_after_hold(&mut self, state: &SharedState) {
         self.deadline = Instant::now() + state.config.upstream_read_deadline;
+        self.held = true;
     }
 
     /// Whether the workload left the connection this exchange answers.
@@ -97,16 +107,29 @@ impl<'a> Upstream<'a> {
             tls,
             deadline,
             completion,
+            held,
         } = self;
         let writes = WriteCount::default();
         let status = Cell::new(None);
         let UpstreamSocket { tcp, session, key } = socket;
+        let address = key.address;
         let pool = state.pool.clone();
         let exchange = async {
             let lost = |what: &str, error: io::Error| {
                 (error.kind(), ProxyError::Io(format!("{what}: {error}")))
             };
-            let tcp = tcp.into_async().map_err(|e| lost("upstream socket", e))?;
+            let (tcp, session) = if held {
+                drop((tcp, session));
+                let tcp = tokio::net::TcpStream::connect(address)
+                    .await
+                    .map_err(|e| lost("upstream connect", e))?;
+                // Best-effort, as for the first dial.
+                let _ = tcp.set_nodelay(true);
+                (tcp, None)
+            } else {
+                let tcp = tcp.into_async().map_err(|e| lost("upstream socket", e))?;
+                (tcp, session)
+            };
             let request = (method, head, body, handshake);
             match tls {
                 None => {
