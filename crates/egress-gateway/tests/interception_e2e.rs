@@ -1017,7 +1017,11 @@ fn chunked_http1_is_normalized_across_tls_interception() {
     let seen = upstream.last_request();
     assert!(seen.raw.ends_with("chunked-request"));
     assert_eq!(seen.header("content-length").as_deref(), Some("15"));
-    assert_eq!(seen.header("connection").as_deref(), Some("close"));
+    assert_eq!(
+        seen.header("connection"),
+        None,
+        "the upstream connection stays persistent"
+    );
     for removed in ["transfer-encoding", "x-client-hop", "trailer"] {
         assert_eq!(
             seen.header(removed),

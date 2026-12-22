@@ -3,7 +3,6 @@
 use std::cell::{Cell, RefCell};
 use std::future::Future;
 use std::io;
-use std::net::TcpStream;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::Poll;
@@ -19,6 +18,7 @@ use tokio_rustls::TlsAcceptor;
 
 use crate::audit::{Decision as AuditDecision, RequestId};
 use crate::client::http::{ResponseCompletion, ResponseProgress, ResponseState};
+use crate::client::pool::UpstreamSocket;
 use crate::error::{ProxyError, Result};
 use crate::intercept::mitm::body::ResponseBody;
 use crate::intercept::mitm::connect::{self, ConnectRequest, Invited, Uninvited};
@@ -60,7 +60,7 @@ pub(crate) fn serve_connection<C: Socket>(
 struct Tunnel {
     upgrade: OnUpgrade,
     connect: ConnectRequest,
-    upstream: TcpStream,
+    upstream: UpstreamSocket,
     /// The backend the upstream leg presents, or `None` when the dial stays on the original
     /// destination.
     backend: Option<BackendDial>,
@@ -99,7 +99,7 @@ async fn first_request(
         };
         let correlation = RequestId::unique();
         // Open the upstream before the CONNECT ack, so a denial opens no socket.
-        let (upstream, backend) = match admit(state, &connect, &correlation, None, invited) {
+        let (upstream, backend) = match admit(state, &connect, &correlation, None, invited, true) {
             Ok(opened) => opened,
             Err(refusal) => return Ok(*refusal),
         };
@@ -149,7 +149,8 @@ async fn first_request(
     let refused = refused
         .as_ref()
         .map(|(method, path)| (method.as_str(), path.as_str()));
-    let (upstream, backend) = match admit(state, &connect, &correlation, refused, invited) {
+    let (upstream, backend) = match admit(state, &connect, &correlation, refused, invited, upgraded)
+    {
         Ok(opened) => opened,
         Err(refusal) => return Ok(*refusal),
     };
@@ -206,14 +207,15 @@ fn challenge(state: &SharedState, connect: &ConnectRequest, caller: Uninvited) -
 
 /// The connect decisions, then the pinned upstream socket, for a caller that passed the caller
 /// check. The optional [`BackendDial`] names the backend the upstream leg must present when the
-/// destination re-routes.
+/// destination re-routes; `tls_without_backend` is whether the leg speaks TLS when none does.
 fn admit(
     state: &SharedState,
     connect: &ConnectRequest,
     correlation: &RequestId,
     plain_handshake: Option<(&str, &str)>,
     invited: Invited,
-) -> std::result::Result<(TcpStream, Option<BackendDial>), Box<WorkloadResponse>> {
+    tls_without_backend: bool,
+) -> std::result::Result<(UpstreamSocket, Option<BackendDial>), Box<WorkloadResponse>> {
     if let Some(request) = plain_handshake {
         return Err(Box::new(l7::deny(
             state,
@@ -224,7 +226,7 @@ fn admit(
             WorkloadResponse::refusal(403, b"WebSocket requires TLS"),
         )));
     }
-    open_governed_upstream(state, connect, correlation, invited)
+    open_governed_upstream(state, connect, correlation, invited, tls_without_backend)
         .map_err(|error| Box::new(error.response()))
 }
 

@@ -84,6 +84,8 @@ impl Gateway {
             reply_copies: Arc::new(body::CopyBudget::for_limit(1024)),
             listening: None,
             holds: crate::intercept::mitm::HoldSlots::for_connections(max),
+            pool: Arc::default(),
+            dns: Default::default(),
         });
         let connections = Arc::new(Connections::new(max));
         let worker_connections = connections.clone();

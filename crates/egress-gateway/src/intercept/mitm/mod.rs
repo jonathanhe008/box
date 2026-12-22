@@ -19,8 +19,10 @@ use rustls::ClientConfig;
 
 use self::ca::EphemeralCa;
 use self::handle::BoundTransport;
+use self::resolve::DnsCache;
 use crate::audit::EgressDecision;
 use crate::capability::CapabilitySet;
+use crate::client::pool::IdlePool;
 use crate::effect::EffectInterceptor;
 use crate::error::{ProxyError, Result};
 use crate::seams::Emitter;
@@ -222,6 +224,10 @@ pub(crate) struct SharedState {
     pub(crate) listening: Option<SocketAddr>,
     /// The calls held for an approver at once, each of which keeps its connection.
     pub(crate) holds: HoldSlots,
+    /// Idle upstream connections a later request to the same decided address can reuse.
+    pub(crate) pool: Arc<IdlePool>,
+    /// Recent resolver answers, consulted only after the host decision.
+    dns: DnsCache,
 }
 
 /// The calls a gateway holds for an approver at once: at most a quarter of its connections, so
@@ -478,6 +484,8 @@ impl MitmInterceptor {
                 Bound::Unix(..) => None,
             },
             holds: HoldSlots::for_connections(config.max_connections),
+            pool: Arc::default(),
+            dns: DnsCache::default(),
         });
 
         let connections = Arc::new(listener::Connections::new(config.max_connections));

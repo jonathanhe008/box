@@ -2,8 +2,8 @@
 
 use std::cell::Cell;
 use std::io;
-use std::net::TcpStream;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker, ready};
 
@@ -13,11 +13,13 @@ use hyper::body::{Body, Bytes, Frame, Incoming, SizeHint};
 use hyper::client::conn::http1::SendRequest;
 use hyper_util::rt::TokioIo;
 use rustls::pki_types::ServerName;
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::time::{Instant, Sleep, timeout_at};
 use tokio_rustls::TlsConnector;
+use tokio_rustls::client::TlsStream;
 use zeroize::Zeroizing;
 
+use super::pool::{Rebind, UpstreamSocket};
 use crate::effect::{ClaimedEffectPermit, EffectOutcome};
 use crate::error::{ProxyError, Result};
 use crate::intercept::mitm::SharedState;
@@ -27,7 +29,7 @@ use crate::transport::socket::{self, Counted, MAX_HEAD_BYTES, Socket, WriteCount
 
 /// The pinned upstream socket, and the deadline of the one exchange on it.
 pub(crate) struct Upstream<'a> {
-    socket: TcpStream,
+    socket: UpstreamSocket,
     /// The name to verify, when the exchange runs inside TLS.
     tls: Option<ServerName<'static>>,
     deadline: Instant,
@@ -36,6 +38,9 @@ pub(crate) struct Upstream<'a> {
 
 /// Why an exchange got no response head, and the I/O kind to record.
 type NoResponse = (io::ErrorKind, ProxyError);
+
+/// Where a connection goes once its exchange ends cleanly and the upstream keeps it open.
+type Park<S> = Box<dyn FnOnce(S) + Send>;
 
 /// The request body the upstream receives: bytes the gateway holds, or a body it streams.
 pub(crate) enum RequestBody {
@@ -52,9 +57,10 @@ impl From<Zeroizing<Vec<u8>>> for RequestBody {
 }
 
 impl<'a> Upstream<'a> {
-    /// `socket` is the pinned socket the listener opened. A TLS failure drops the exchange.
+    /// `socket` is the pinned socket the listener opened or took from the pool. A TLS failure
+    /// drops the exchange.
     pub(crate) fn new(
-        socket: TcpStream,
+        socket: UpstreamSocket,
         tls: Option<ServerName<'static>>,
         state: &SharedState,
         completion: &'a ResponseCompletion,
@@ -94,22 +100,52 @@ impl<'a> Upstream<'a> {
         } = self;
         let writes = WriteCount::default();
         let status = Cell::new(None);
+        let UpstreamSocket { tcp, session, key } = socket;
+        let pool = state.pool.clone();
         let exchange = async {
             let lost = |what: &str, error: io::Error| {
                 (error.kind(), ProxyError::Io(format!("{what}: {error}")))
             };
-            let tcp = socket
-                .into_async()
-                .map_err(|e| lost("upstream socket", e))?;
+            let tcp = tcp.into_async().map_err(|e| lost("upstream socket", e))?;
             let request = (method, head, body, handshake);
             match tls {
-                None => round_trip(tcp, &writes, request, &status, deadline).await,
+                None => {
+                    let park: Park<tokio::net::TcpStream> = Box::new(move |tcp| {
+                        if let Ok(tcp) = tcp.into_std() {
+                            pool.checkin(UpstreamSocket {
+                                tcp,
+                                session: None,
+                                key,
+                            });
+                        }
+                    });
+                    round_trip(tcp, &writes, request, &status, deadline, Some(park)).await
+                }
                 Some(name) => {
-                    let tls = TlsConnector::from(state.upstream_config.clone())
-                        .connect(name, tcp)
-                        .await
-                        .map_err(|e| lost("upstream TLS handshake", e))?;
-                    round_trip(tls, &writes, request, &status, deadline).await
+                    // A kept session skips the handshake: its certificate was verified for this
+                    // key's name when the connection was opened.
+                    let tls = match session {
+                        Some(mut session) => {
+                            session.get_mut().0.0 = Some(tcp);
+                            *session
+                        }
+                        None => TlsConnector::from(state.upstream_config.clone())
+                            .connect(name, Rebind(Some(tcp)))
+                            .await
+                            .map_err(|e| lost("upstream TLS handshake", e))?,
+                    };
+                    let park: Park<TlsStream<Rebind>> = Box::new(move |mut tls| {
+                        if let Some(tcp) = tls.get_mut().0.0.take()
+                            && let Ok(tcp) = tcp.into_std()
+                        {
+                            pool.checkin(UpstreamSocket {
+                                tcp,
+                                session: Some(Box::new(tls)),
+                                key,
+                            });
+                        }
+                    });
+                    round_trip(tls, &writes, request, &status, deadline, Some(park)).await
                 }
             }
         };
@@ -216,13 +252,15 @@ impl ResponseProgress {
 }
 
 /// Send `request` through hyper. hyper never wipes its buffers, so it gets a stand-in, and
-/// [`Prepared`] writes the real bytes.
+/// [`Prepared`] writes the real bytes. Once a keep-alive response is fully received, `park` takes
+/// the connection back; a WebSocket handshake never returns it.
 async fn round_trip<S>(
     upstream: S,
     writes: &WriteCount,
     (method, head, body, handshake): (&str, Zeroizing<String>, RequestBody, Option<Upgrade>),
     status: &Cell<Option<u16>>,
     deadline: Instant,
+    park: Option<Park<S>>,
 ) -> std::result::Result<UpstreamResponse, NoResponse>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -247,9 +285,29 @@ where
         .handshake(TokioIo::new(upstream))
         .await
         .map_err(lost)?;
-    let mut driver = ConnectionDriver(Some(Box::pin(async move {
-        let _ = connection.with_upgrades().await;
-    })));
+    let reusable = Arc::new(AtomicBool::new(false));
+    let driver: Pin<Box<dyn Future<Output = ()> + Send>> = match park {
+        Some(park) if handshake.is_none() => {
+            let reusable = reusable.clone();
+            // hyper ends the connection without closing it once the response is received and no
+            // request can follow, which happens when the response body drops `sender`.
+            Box::pin(async move {
+                let Ok(parts) = connection.without_shutdown().await else {
+                    return;
+                };
+                let mut io = parts.io.into_inner();
+                if reusable.load(Ordering::Relaxed) && parts.read_buf.is_empty() && io.is_idle() {
+                    park(io.into_inner());
+                } else {
+                    let _ = io.shutdown().await;
+                }
+            })
+        }
+        _ => Box::pin(async move {
+            let _ = connection.with_upgrades().await;
+        }),
+    };
+    let mut driver = ConnectionDriver(Some(driver));
     let mut response = {
         let mut response = std::pin::pin!(sender.send_request(stand_in));
         std::future::poll_fn(|cx| {
@@ -260,6 +318,8 @@ where
         .map_err(lost)?
     };
     status.set(Some(response.status().as_u16()));
+    // Read before `read_response_head` strips `Connection`.
+    reusable.store(keeps_alive(&response, method), Ordering::Relaxed);
     let upgrade = (response.status() == hyper::StatusCode::SWITCHING_PROTOCOLS)
         .then(|| hyper::upgrade::on(&mut response));
     let (head, body, switched) =
@@ -286,13 +346,47 @@ where
         body: UpstreamBody(Arc::new(Mutex::new(ResponseReader {
             body,
             driver,
-            _sender: sender,
+            sender: Some(sender),
             progress,
             deadline: Box::pin(tokio::time::sleep_until(deadline)),
             request: None,
         }))),
         relay,
     })
+}
+
+/// Whether the upstream may take another request on this connection once `response`'s body ends:
+/// HTTP/1.1, no `close`, and a body whose end is framed rather than marked by the upstream closing.
+fn keeps_alive<B>(response: &hyper::Response<B>, method: &str) -> bool {
+    use hyper::header::{CONNECTION, CONTENT_LENGTH, TRANSFER_ENCODING};
+    let headers = response.headers();
+    let status = response.status().as_u16();
+    let tokens = |value: &hyper::header::HeaderValue| {
+        value
+            .to_str()
+            .unwrap_or("close")
+            .split(',')
+            .map(|token| token.trim().to_ascii_lowercase())
+            .collect::<Vec<_>>()
+    };
+    let closes = headers
+        .get_all(CONNECTION)
+        .iter()
+        .any(|value| tokens(value).iter().any(|token| token == "close"));
+    let chunked = headers
+        .get_all(TRANSFER_ENCODING)
+        .iter()
+        .next_back()
+        .is_some_and(|value| tokens(value).last().is_some_and(|last| last == "chunked"));
+    let framed = chunked
+        || headers.contains_key(CONTENT_LENGTH)
+        || matches!(status, 204 | 304)
+        || method.eq_ignore_ascii_case("HEAD");
+    response.version() == hyper::Version::HTTP_11
+        && !matches!(status, 101)
+        && !method.eq_ignore_ascii_case("CONNECT")
+        && !closes
+        && framed
 }
 
 /// The upstream connection future, polled only when its response is requested.
@@ -360,7 +454,8 @@ impl Body for UpstreamBody {
 struct ResponseReader {
     body: Incoming,
     driver: ConnectionDriver,
-    _sender: SendRequest<Empty<Bytes>>,
+    /// Held until the response is received, so the connection waits for no further request.
+    sender: Option<SendRequest<Empty<Bytes>>>,
     pub(crate) progress: ResponseProgress,
     deadline: Pin<Box<Sleep>>,
     request: Option<(ClaimedEffectPermit, EffectOutcome)>,
@@ -387,12 +482,27 @@ impl ResponseReader {
         }
         Ok(())
     }
+
+    /// Once the response is received, let the connection end so a keep-alive one returns to the
+    /// pool. A failed or unfinished response keeps `sender`, and its connection closes on drop.
+    fn release_received(&mut self, cx: &mut Context<'_>) {
+        if matches!(self.progress.state(), ResponseState::Received) && self.sender.is_some() {
+            self.sender = None;
+            self.driver.poll(cx);
+        }
+    }
 }
 
 impl Drop for ResponseReader {
     fn drop(&mut self) {
         if self.record_request_outcome().is_err() {
             diagnostics::diag!(P0301, "recording upstream request outcome failed");
+        }
+        // hyper finishes an idle connection in the poll after `sender` drops, so one poll with no
+        // waker is enough; a connection that is not finished then closes.
+        if matches!(self.progress.state(), ResponseState::Received) {
+            self.sender = None;
+            self.driver.poll(&mut Context::from_waker(Waker::noop()));
         }
     }
 }
@@ -448,6 +558,7 @@ impl Body for ResponseReader {
             this.progress.fail(error.kind());
             return Poll::Ready(Some(Err(error)));
         }
+        this.release_received(cx);
         Poll::Ready(frame)
     }
 
@@ -470,6 +581,8 @@ struct Prepared<S> {
     sent: usize,
     flushed: bool,
     reader: Option<Waker>,
+    /// Whether a read failed or reached the end of the stream.
+    ended: bool,
 }
 
 /// A streamed body's unread frames, the chunk being written, and the bytes still owed.
@@ -534,7 +647,19 @@ impl<S> Prepared<S> {
             sent: 0,
             flushed: false,
             reader: None,
+            ended: false,
         }
+    }
+
+    /// Whether the whole request was written and the upstream has not ended the stream.
+    fn is_idle(&self) -> bool {
+        self.flushed && !self.ended
+    }
+}
+
+impl<S> Prepared<Counted<S>> {
+    fn into_inner(self) -> S {
+        self.inner.into_inner()
     }
 }
 
@@ -549,7 +674,12 @@ impl<S: AsyncRead + Unpin> AsyncRead for Prepared<S> {
             this.reader = Some(cx.waker().clone());
             return Poll::Pending;
         }
-        Pin::new(&mut this.inner).poll_read(cx, buf)
+        let (room, before) = (buf.remaining() > 0, buf.filled().len());
+        let result = ready!(Pin::new(&mut this.inner).poll_read(cx, buf));
+        if result.is_err() || (room && buf.filled().len() == before) {
+            this.ended = true;
+        }
+        Poll::Ready(result)
     }
 }
 
@@ -624,6 +754,19 @@ mod tests {
         Option<u16>,
         usize,
     ) {
+        answered_with_park(response, None)
+    }
+
+    /// [`answered_with`], handing the connection to `park` if the exchange leaves it reusable.
+    fn answered_with_park(
+        response: &[u8],
+        park: Option<Park<tokio::io::DuplexStream>>,
+    ) -> (
+        Vec<u8>,
+        std::result::Result<Vec<u8>, NoResponse>,
+        Option<u16>,
+        usize,
+    ) {
         socket::block_on(async {
             let (gateway, mut upstream) = tokio::io::duplex(256 * 1024);
             let status = Cell::new(None);
@@ -650,6 +793,7 @@ mod tests {
                     ),
                     &status,
                     Instant::now() + std::time::Duration::from_secs(5),
+                    park,
                 )
                 .await?;
                 http1::collect(response.body, 1024)
@@ -766,5 +910,140 @@ mod tests {
     fn a_streamed_body_that_ends_before_its_declared_length_fails() {
         let error = drain(streaming(9, b"hello")).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+    }
+
+    /// One exchange on `gateway` against an upstream that answers `response` and keeps its end
+    /// open, returning the body and the connection if `park` received it.
+    async fn exchange_keeping_open(
+        gateway: tokio::io::DuplexStream,
+        upstream: &mut tokio::io::DuplexStream,
+        response: &[u8],
+    ) -> (Vec<u8>, Option<tokio::io::DuplexStream>) {
+        let parked = Arc::new(Mutex::new(None));
+        let park: Park<tokio::io::DuplexStream> = {
+            let parked = parked.clone();
+            Box::new(move |io| *parked.lock().unwrap() = Some(io))
+        };
+        let status = Cell::new(None);
+        let writes = WriteCount::default();
+        let server = async {
+            let mut seen = vec![0u8; HEAD.len() + 2];
+            upstream.read_exact(&mut seen).await.unwrap();
+            upstream.write_all(response).await.unwrap();
+        };
+        let client = async {
+            let response = round_trip(
+                gateway,
+                &writes,
+                (
+                    "POST",
+                    Zeroizing::new(std::str::from_utf8(HEAD).unwrap().to_string()),
+                    Zeroizing::new(b"ok".to_vec()).into(),
+                    None,
+                ),
+                &status,
+                Instant::now() + std::time::Duration::from_secs(5),
+                Some(park),
+            )
+            .await
+            .map_err(|(_, error)| error)
+            .unwrap();
+            http1::collect(response.body, 1024).await.unwrap()
+        };
+        let (body, ()) = tokio::join!(client, server);
+        let parked = parked.lock().unwrap().take();
+        (body, parked)
+    }
+
+    /// hyper hands the connection back once the body is received and the sender drops, and the
+    /// returned connection carries a second exchange.
+    #[test]
+    fn a_received_keep_alive_response_returns_its_connection_for_the_next_exchange() {
+        socket::block_on(async {
+            let (gateway, mut upstream) = tokio::io::duplex(64 * 1024);
+            let ok = b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nyes";
+            let (body, parked) = exchange_keeping_open(gateway, &mut upstream, ok).await;
+            assert_eq!(body, b"yes");
+            let gateway = parked.expect("a keep-alive exchange returns its connection");
+
+            let chunked =
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nno\r\n0\r\n\r\n";
+            let (body, parked) = exchange_keeping_open(gateway, &mut upstream, chunked).await;
+            assert_eq!(body, b"no", "the second exchange reads its own reply");
+            assert!(parked.is_some(), "a chunked reply is framed too");
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn a_closing_or_unframed_or_old_response_does_not_return_its_connection() {
+        for response in [
+            &b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 3\r\n\r\nyes"[..],
+            b"HTTP/1.1 200 OK\r\nConnection: keep-alive, Close\r\nContent-Length: 3\r\n\r\nyes",
+            b"HTTP/1.0 200 OK\r\nContent-Length: 3\r\n\r\nyes",
+        ] {
+            let parked = socket::block_on(async {
+                let (gateway, mut upstream) = tokio::io::duplex(64 * 1024);
+                exchange_keeping_open(gateway, &mut upstream, response)
+                    .await
+                    .1
+                    .is_some()
+            })
+            .unwrap();
+            assert!(!parked, "{}", String::from_utf8_lossy(response));
+        }
+        let (_, result, _, _) = answered_with_park(
+            b"HTTP/1.1 200 OK\r\n\r\nclose-delimited",
+            Some(Box::new(|_| {
+                panic!("a close-delimited reply is never parked")
+            })),
+        );
+        assert_eq!(result.unwrap(), b"close-delimited");
+        let (_, result, _, _) = answered_with_park(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nyes",
+            Some(Box::new(|_| {
+                panic!("a connection the upstream closed is never parked")
+            })),
+        );
+        assert_eq!(result.unwrap(), b"yes");
+    }
+
+    #[test]
+    fn keep_alive_needs_http11_framing_and_no_close() {
+        let response = |version, status: u16, headers: &[(&str, &str)]| {
+            let mut builder = hyper::Response::builder().version(version).status(status);
+            for (name, value) in headers {
+                builder = builder.header(*name, *value);
+            }
+            builder.body(()).unwrap()
+        };
+        let http11 = hyper::Version::HTTP_11;
+        let length = [("content-length", "3")];
+        assert!(keeps_alive(&response(http11, 200, &length), "GET"));
+        assert!(keeps_alive(
+            &response(http11, 200, &[("transfer-encoding", "gzip, chunked")]),
+            "GET"
+        ));
+        assert!(keeps_alive(&response(http11, 204, &[]), "DELETE"));
+        assert!(keeps_alive(&response(http11, 200, &[]), "HEAD"));
+        assert!(!keeps_alive(&response(http11, 200, &[]), "GET"));
+        assert!(!keeps_alive(
+            &response(http11, 200, &[("transfer-encoding", "chunked, gzip")]),
+            "GET"
+        ));
+        assert!(!keeps_alive(
+            &response(
+                http11,
+                200,
+                &[("content-length", "3"), ("connection", "close")]
+            ),
+            "GET"
+        ));
+        assert!(!keeps_alive(
+            &response(hyper::Version::HTTP_10, 200, &length),
+            "GET"
+        ));
+        assert!(!keeps_alive(&response(http11, 101, &[]), "GET"));
+        assert!(!keeps_alive(&response(http11, 200, &length), "CONNECT"));
     }
 }
