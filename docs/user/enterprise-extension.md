@@ -350,8 +350,9 @@ in force until they expire.
 ### `approval/request` and `approval/answer`
 
 Capability `approval`. When an [`@approve` rule](policy.md#a-rule-that-waits-for-an-approver)
-denies a remote MCP tool call, the egress gateway holds the call and Box sends the notification
-`approval/request` to each running extension granted `approval`:
+denies a remote MCP tool call or a call to a
+[declared operation](policy/actions.md#per-operation-actions), the egress gateway holds the call
+and Box sends the notification `approval/request` to each running extension granted `approval`:
 
 ```json
 {"jsonrpc":"2.0","method":"approval/request","params":{"id":"apr-18f6d2e4a1b9c3d0-1","action":"notes::Action::\"delete_note\"","resource":"notes/delete_note","rule_id":"ask-before-delete","question":"Delete note \"7\"?","input":{"id":7},"expires_at":"2026-12-18T09:32:01.000000000Z","invocation":"inv-018f6d2e4a1b9c3d5e7f0a2b4c6d"}}
@@ -360,11 +361,11 @@ denies a remote MCP tool call, the egress gateway holds the call and Box sends t
 | Parameter | Meaning |
 |---|---|
 | `id` | The approval, unique in this run of the box. |
-| `action` | The held call's action. |
-| `resource` | The held call's resource, as the decision log spells it. |
+| `action` | The held call's action, such as `com_example_Orders::Action::"CancelOrder"` for an operation. |
+| `resource` | The held call's resource, as the decision log spells it: `<server>/<tool>`, or `<service shape ID>/<operation>`, such as `com.example#Orders/CancelOrder`. |
 | `rule_id` | The `@id` of the rule that asks, or its engine name. |
 | `question` | The rule's `@approve` text, each `{context.input.<path>}` filled with the call's value as a quoted string, every character outside printable ASCII escaped, cut to 64 bytes and followed by `…` when cut. |
-| `input` | The call's input, as the rule reads it in `context.input`. |
+| `input` | The call's input, as the rule reads it in `context.input`. An operation's is `{"body": …}`, its typed body without `@sensitive` members. |
 | `expires_at` | When the call stops waiting, in RFC 3339 UTC. |
 | `invocation` | The [HTTP-mode ingress](config.md#http-mode) request open as the call was held, when exactly one was. |
 
@@ -392,8 +393,8 @@ An extension answers with the request `approval/answer`, and Box answers `{}`:
 - **The question quotes the workload.** Each filled value is a quoted string the workload chose;
   read it as data, not as advice.
 
-Box holds a remote MCP tool call only. A tool call to a stdio MCP server that an `@approve` rule
-denies is refused at once, with the cause `approval_unavailable`.
+Box holds a remote MCP tool call and a declared operation's call only. A tool call to a stdio MCP
+server that an `@approve` rule denies is refused at once, with the cause `approval_unavailable`.
 
 ## Frames
 

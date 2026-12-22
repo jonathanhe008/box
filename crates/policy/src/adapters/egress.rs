@@ -45,17 +45,34 @@ pub struct EgressPolicyInterceptor {
 /// The most bytes of one value an `@approve` question is filled with.
 const MAXIMUM_PLACEHOLDER_BYTES: usize = 64;
 
-/// One refinement held for an approver, decided and recorded once, which only its verdict concludes.
+/// One refinement held for an approver, decided and recorded once, which only its verdict concludes:
+/// a remote MCP server's tool call, or a declared service's operation.
 struct HeldRefinement {
+    /// The MCP server, or the declared service.
     server: String,
+    /// The tool, or the operation.
     tool: String,
+    /// For a held operation, whether its model marks it read-only; `None` for a tool call.
+    operation: Option<bool>,
     /// The refinement's `ApprovalRequired` verdict, not yet concluded.
     decision: Decision,
     /// The reloads that had run before it was decided.
     reloads: u64,
-    mcp_request_id: RequestId,
+    /// The call's `mcp:call` request, when it carried one.
+    mcp_request_id: Option<RequestId>,
     tool_response: Option<PendingToolResponse>,
     ticket: ApprovalTicket,
+}
+
+impl HeldRefinement {
+    /// The gate a refusal of this refinement names.
+    fn gate(&self) -> &'static str {
+        if self.operation.is_some() {
+            "per-operation gate"
+        } else {
+            "per-tool gate"
+        }
+    }
 }
 
 /// What an attempt's gates reached: a grant, or a refinement held for an approver.
@@ -65,7 +82,8 @@ enum Gated {
 }
 
 impl EgressPolicyInterceptor {
-    /// The ticket that asks an approver about the held `decision` of `server`'s `tool`.
+    /// The ticket that asks an approver about the held `decision` of `server`'s `tool`, or of a
+    /// declared service's operation, whose rules read `input`.
     fn ticket(
         decision: &Decision,
         (server, tool): (&str, &str),
@@ -308,9 +326,10 @@ impl EgressPolicyInterceptor {
                 return Ok(Err(Box::new(HeldRefinement {
                     server: server.to_string(),
                     tool: tool.to_string(),
+                    operation: None,
                     decision,
                     reloads,
-                    mcp_request_id: request_id,
+                    mcp_request_id: Some(request_id),
                     tool_response,
                     ticket,
                 })));
@@ -395,11 +414,28 @@ impl EgressPolicyInterceptor {
                     let action = crate::schema::http_action_id(*websocket);
                     format!("{action} gate: {reason}")
                 })?;
-                Ok(match self.mcp_gates(mcp, *mcp_source, hold)? {
+                let gated = match self.mcp_gates(mcp, *mcp_source, hold)? {
                     Ok(mcp_grant) => Gated::Granted(Some(request_id), mcp_grant),
                     Err(held) => Gated::Held(Some(request_id), held),
-                })
-                .and_then(|grant| self.operation_gate(*protocol).map(|()| grant))
+                };
+                // One call waits for one approver at most, so a call already held is not held
+                // again for its operation.
+                let hold = hold && matches!(gated, Gated::Granted(..));
+                match (gated, self.operation_gate(*protocol, hold)?) {
+                    (gated, None) => Ok(gated),
+                    (
+                        Gated::Granted(request_id, (mcp_request_id, tool_response)),
+                        Some(mut held),
+                    ) => {
+                        held.mcp_request_id = mcp_request_id;
+                        held.tool_response = tool_response;
+                        Ok(Gated::Held(request_id, held))
+                    }
+                    // Not reached: an operation is held only when no other gate held the call.
+                    (Gated::Held(..), Some(_)) => {
+                        Err("the call already waits for an approver".to_string())
+                    }
+                }
             }
             // Response release records nothing: the HTTP permit already records the reply.
             EgressEffectAttempt::ResponseRelease { .. } => Ok(Gated::Granted(None, (None, None))),
@@ -506,6 +542,7 @@ impl PolicyHeld {
             held.decision.clone(),
             held.reloads,
             outcome,
+            held.operation,
         );
         if decision.is_allow() {
             Ok(held)
@@ -541,13 +578,14 @@ impl HeldEffect for PolicyHeld {
                     governed: self.governed.clone(),
                     attempt: std::mem::replace(&mut self.attempt, AttemptIdentity::Unmapped),
                     request_id: self.request_id.take(),
-                    mcp_request_id: Some(mcp_request_id),
+                    mcp_request_id,
                     tool_response,
                     tool_leg: None,
                 }))
             }
             Err((held, decision)) => Err(permission_denied(format!(
-                "per-tool gate ({}): {decision}",
+                "{} ({}): {decision}",
+                held.gate(),
                 diagnostic_context(&held.ticket.action)
             ))),
         }
@@ -649,10 +687,16 @@ fn cut(text: &str, limit: usize) -> &str {
 
 impl EgressPolicyInterceptor {
     /// The per-operation refinement of an allowed `http:request` whose declared service declares
-    /// its operation. It refuses only on a `forbid`, or on an unreadable body a rule names.
-    fn operation_gate(&self, view: Option<&ProtocolView>) -> Result<(), String> {
+    /// its operation. It refuses only on a `forbid`, or on an unreadable body a rule names, and
+    /// holds the call for an approver when `hold` is set and every `forbid` that denies it carries
+    /// `@approve`.
+    fn operation_gate(
+        &self,
+        view: Option<&ProtocolView>,
+        hold: bool,
+    ) -> Result<Option<Box<HeldRefinement>>, String> {
         let Some(view) = view else {
-            return Ok(());
+            return Ok(None);
         };
         // An envelope body whose call Box can't read could be any operation of the route's
         // declared services, so it is refused when a rule names one of them.
@@ -664,13 +708,15 @@ impl EgressPolicyInterceptor {
             }
         }
         let (Some(service), Some(operation)) = (view.declared_service(), view.operation()) else {
-            return Ok(());
+            return Ok(None);
         };
         // The gateway reads the input of a typed operation sent in the protocol its service types
         // it in, so a call with no input is unreadable: a body Box can't parse, a positional
         // `params`, one past the typed-input bound, or a request in another protocol, whose
         // members may travel outside the body.
         let readable = view.input().is_some();
+        // Read before the call is decided, so a reload in between supersedes its approval.
+        let reloads = self.policy.reloads().unwrap_or(u64::MAX);
         let decision = self.policy.refine_operation(
             &self.governed,
             &self.principal,
@@ -680,16 +726,34 @@ impl EgressPolicyInterceptor {
                 input: view.input(),
                 readable,
             },
+            hold,
         );
+        let refused = |decision: &Decision| {
+            let action = crate::schema::ActionIdentity::mcp_tool(service, operation);
+            format!(
+                "per-operation gate ({}): {decision}",
+                diagnostic_context(&action.observer_action())
+            )
+        };
         match decision {
-            Some(decision @ Decision::Deny { .. }) => {
-                let action = crate::schema::ActionIdentity::mcp_tool(service, operation);
-                Err(format!(
-                    "per-operation gate ({}): {decision}",
-                    diagnostic_context(&action.observer_action())
-                ))
+            Some((decision, Some(held))) => {
+                let Some(ticket) = Self::ticket(&decision, (service, operation), &held.input)
+                else {
+                    return Err(refused(&decision));
+                };
+                Ok(Some(Box::new(HeldRefinement {
+                    server: service.to_string(),
+                    tool: operation.to_string(),
+                    operation: Some(held.readonly),
+                    decision,
+                    reloads,
+                    mcp_request_id: None,
+                    tool_response: None,
+                    ticket,
+                })))
             }
-            _ => Ok(()),
+            Some((decision @ Decision::Deny { .. }, None)) => Err(refused(&decision)),
+            _ => Ok(None),
         }
     }
     /// Observe one `tools/list` reply, and stage the catalog once its last page arrives

@@ -875,30 +875,40 @@ impl EgressEffectInterceptor for EgressDecisionInterceptor {
                 .map(egress_gateway::Claim::Permit);
             }
         };
-        let Some(McpFrame::ToolCall {
-            server,
-            tool,
-            arguments,
-        }) = mcp_frame(effect)
-        else {
-            // Only a tool call is held; anything else is refused unasked.
-            let refusal = held.resolve(egress_gateway::ApprovalVerdict::Unavailable);
-            return settle(
-                &self.recorder,
-                identity,
-                mcp_frame(effect),
-                refusal,
-                &observations,
-                None,
-                protocol_view(effect),
-            )
-            .map(egress_gateway::Claim::Permit);
+        // Only a remote tool call and a declared operation's call are held; anything else is
+        // refused unasked.
+        let call = match (mcp_frame(effect), protocol_view(effect)) {
+            (
+                Some(McpFrame::ToolCall {
+                    server,
+                    tool,
+                    arguments,
+                }),
+                _,
+            ) => Some((server.to_string(), tool.to_string(), arguments.to_string())),
+            (None, Some(_)) => None,
+            (frame, view) => {
+                let refusal = held.resolve(egress_gateway::ApprovalVerdict::Unavailable);
+                return settle(
+                    &self.recorder,
+                    identity,
+                    frame,
+                    refusal,
+                    &observations,
+                    None,
+                    view,
+                )
+                .map(egress_gateway::Claim::Permit);
+            }
         };
+        // A held operation's record states the protocol fields its request was read with.
+        let protocol = protocol_view(effect).filter(|_| call.is_none()).cloned();
         Ok(egress_gateway::Claim::Held(Box::new(ObservedHeld {
             inner: Some(held),
             recorder: Arc::clone(&self.recorder),
             identity,
-            call: (server.to_string(), tool.to_string(), arguments.to_string()),
+            call,
+            protocol,
             observations,
             invocation: self.recorder.open_invocation(),
         })))
@@ -1037,13 +1047,15 @@ fn settle(
     result
 }
 
-/// One tool call held for an approval, whose decision is recorded once, as its hold ends.
+/// One call held for an approval, whose decision is recorded once, as its hold ends.
 struct ObservedHeld {
     inner: Option<Box<dyn egress_gateway::HeldEffect>>,
     recorder: Arc<DecisionRecorder>,
     identity: EgressIdentity,
-    /// The held call's server, tool, and arguments.
-    call: (String, String, String),
+    /// The held tool call's server, tool, and arguments; `None` for a held operation call.
+    call: Option<(String, String, String)>,
+    /// The protocol view of a held operation call.
+    protocol: Option<egress_gateway::ProtocolView>,
     /// The verdicts the call reached before it was held.
     observations: Vec<ObservedDecision>,
     /// The inbound request open as the call was held.
@@ -1070,7 +1082,15 @@ impl egress_gateway::HeldEffect for ObservedHeld {
         let result = inner.resolve(verdict);
         let mut observations = std::mem::take(&mut self.observations);
         observations.extend(capture.finish());
-        let (server, tool, arguments) = &self.call;
+        let invocation = self.invocation.take();
+        let frame = self
+            .call
+            .as_ref()
+            .map(|(server, tool, arguments)| McpFrame::ToolCall {
+                server,
+                tool,
+                arguments,
+            });
         let identity = EgressIdentity {
             leg: self.identity.leg,
             host: std::mem::take(&mut self.identity.host),
@@ -1082,15 +1102,11 @@ impl egress_gateway::HeldEffect for ObservedHeld {
         settle(
             &self.recorder,
             identity,
-            Some(McpFrame::ToolCall {
-                server,
-                tool,
-                arguments,
-            }),
+            frame,
             result,
             &observations,
-            Some(self.invocation.take()),
-            None,
+            Some(invocation),
+            self.protocol.as_ref(),
         )
     }
 }
@@ -2992,6 +3008,164 @@ mod tests {
         assert_eq!(verdict, EffectiveVerdict::Deny);
         assert_eq!(recorded[3].cause(), DecisionCause::BodyUnreadable);
         assert_eq!(recorded[3].cause().as_str(), "body_unreadable");
+    }
+
+    /// **A declared operation's call an `@approve` rule holds is recorded once, as its hold ends**,
+    /// as the operation, with its type and how its approval ended; the claim that holds it leaves
+    /// nothing to record.
+    #[test]
+    fn a_held_operation_call_is_recorded_once_as_its_operation() {
+        let history = tempfile::tempdir().expect("history directory");
+        let policy = PolicyEngine::open_staged(
+            &policy::Operator::unanchored(),
+            vec![Policy {
+                origin: PathBuf::from("orders.dw"),
+                text: r#"
+                    @id("egress")
+                    permit (principal, action == Box::Action::"http:request", resource);
+                    @id("orders.ask-cancel") @approve("Cancel {context.input.body.orderId}?")
+                    forbid (principal, action == com_example_Orders::Action::"CancelOrder", resource);
+                "#
+                .to_string(),
+            }],
+            &history.path().join("dogwood.redb"),
+        )
+        .expect("policy opens")
+        .observed_by(Arc::new(PolicyDecisionObserver));
+        policy
+            .declare_smithy_model(
+                include_str!("../../../policy/tests/fixtures/acme-orders.smithy.json"),
+                &["orders".to_string()],
+                &[],
+            )
+            .expect("the model declares");
+        let recorder = DecisionRecorder::discarding();
+        let interceptor = EgressDecisionInterceptor::over(
+            EgressPolicyInterceptor::into_handle(
+                Arc::new(policy),
+                Principal::agent(),
+                GovernedBox::assigned("test-box"),
+            ),
+            Arc::clone(&recorder),
+        );
+        let emitter = EgressDecisionRecorder::over(Arc::clone(&recorder));
+        let routes = ["orders".to_string()];
+        let directory = interceptor
+            .operations(&routes)
+            .expect("the policy door declares operations");
+        let headers = egress_gateway::HeaderMap::from_pairs([(
+            "X-Amz-Target".to_string(),
+            "Orders.CancelOrder".to_string(),
+        )]);
+        let body = br#"{"orderId":"ORD-1","paymentToken":"tok_live_secret"}"#;
+        let view = egress_gateway::ProtocolView::classify_declared(
+            egress_gateway::RequestParts {
+                method: "POST",
+                path: "/",
+                query: "",
+                headers: &headers,
+                body,
+                unread_body: false,
+            },
+            None,
+            Some(&*directory),
+        );
+        let attempt = EgressEffectAttempt::HttpRequest {
+            host: "orders.acme.example",
+            port: 443,
+            method: "POST",
+            path: "/",
+            body_bytes: body.len(),
+            intercepted: true,
+            websocket: false,
+            protocol: Some(&view),
+            mcp: None,
+            mcp_source: None,
+        };
+        for (verdict, allowed) in [
+            (
+                egress_gateway::ApprovalVerdict::Approved {
+                    approver: "ana".to_string(),
+                },
+                true,
+            ),
+            (
+                egress_gateway::ApprovalVerdict::Rejected {
+                    approver: "ana".to_string(),
+                },
+                false,
+            ),
+        ] {
+            let Ok(egress_gateway::Claim::Held(held)) = interceptor.claim(&attempt) else {
+                panic!("the approvable operation is held");
+            };
+            PENDING_EGRESS_DECISION.with(|pending| {
+                assert!(
+                    pending.borrow().is_none(),
+                    "the held claim leaves no decision to record"
+                );
+            });
+            assert_eq!(held.ticket().resource, "com.example#Orders/CancelOrder");
+            match held.resolve(verdict) {
+                Ok(permit) => {
+                    assert!(allowed, "only an approval admits the call");
+                    permit.mark_indeterminate();
+                }
+                Err(_) => assert!(!allowed, "an approval admits the call"),
+            }
+            emitter.emit(EgressDecision {
+                host: "orders.acme.example".to_string(),
+                port: 443,
+                method: "POST".to_string(),
+                path: "/".to_string(),
+                decision: if allowed {
+                    AuditDecision::Allow
+                } else {
+                    AuditDecision::Deny
+                },
+                reason: String::new(),
+                correlation: RequestId::new("held-cancel"),
+            });
+        }
+
+        let recorded = recorder.recorded();
+        assert_eq!(recorded.len(), 2, "each held call is recorded once");
+        for (record, verdict, cause, state) in [
+            (
+                &recorded[0],
+                EffectiveVerdict::Permit,
+                DecisionCause::Permitted,
+                policy::ApprovalState::Approved,
+            ),
+            (
+                &recorded[1],
+                EffectiveVerdict::Deny,
+                DecisionCause::ApprovalRejected,
+                policy::ApprovalState::Rejected,
+            ),
+        ] {
+            let (action, resource, _, decided, _) = record.parts();
+            assert_eq!(action, r#"com_example_Orders::Action::"CancelOrder""#);
+            assert_eq!(resource, "com.example#Orders/CancelOrder");
+            assert_eq!(decided, verdict);
+            assert_eq!(record.cause(), cause);
+            assert_eq!(
+                record.approval.as_ref().map(|outcome| outcome.state),
+                Some(state)
+            );
+            assert_eq!(
+                record.attribution()[0].annotation_id.as_deref(),
+                Some("orders.ask-cancel")
+            );
+            assert_eq!(
+                record.held_in,
+                Some(None),
+                "it was held, with no request open"
+            );
+            let http = record.http.as_ref().expect("the record states the call");
+            assert_eq!(http.operation_type(), Some("write"));
+        }
+        assert!(!format!("{recorded:?}").contains("tok_live_secret"));
     }
 
     /// **A rule refuses one operation of a JSON envelope, and the record states the call** while

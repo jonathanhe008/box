@@ -497,9 +497,10 @@ has these limits:
   as `count_within` loses its accumulated state when the text before the call changes, even by a
   comment. A rule written inline keeps its state. Nothing Box ships calls a macro.
 - A verdict is allow or deny. An [`@approve` rule](../user/policy.md#a-rule-that-waits-for-an-approver)
-  denies a remote tool call with `ApprovalRequired`; the egress adapter holds that one decision,
-  unconcluded, and the approver's answer concludes it under the live lock, recording nothing new. A
-  reload since the hold refuses it. A stdio MCP tool call is never held.
+  denies a remote tool call or a declared operation's call with `ApprovalRequired`; the egress
+  adapter holds that one decision, unconcluded, and the approver's answer concludes it under the
+  live lock, recording nothing new. A reload since the hold refuses it. A stdio MCP tool call is
+  never held, nor is an operation whose body Box can't read.
 - A refusal reveals policy details. It names the component, the reason, and the rule, so a workload
   can learn the shape of the policy from what fails. See [a refusal names the component, the reason,
   and the rule](decisions.md#a-denial-names-the-rule-that-refused-it).

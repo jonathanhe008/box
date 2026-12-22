@@ -2204,7 +2204,8 @@ fn refuse_approval_annotations(
             }
             Some(_) if !decides_only_refinements(&policy.scope()) => faults.push(
                 "carries `@approve` on a rule whose head names an action that is not a \
-                 refinement; name per-tool actions only, such as `server::Action::\"tool\"`"
+                 refinement; name per-tool or per-operation actions only, such as \
+                 `server::Action::\"tool\"`"
                     .to_string(),
             ),
             Some(_) => {}

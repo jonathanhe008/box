@@ -569,14 +569,19 @@ history starts again**: a rate cap trialled for a day counts from zero once it e
 
 ## A rule that waits for an approver
 
-`@approve` turns a `forbid` into a question. A remote MCP tool call the rule denies is held until
-the [extension granted `approval`](enterprise-extension.md#approvals) answers it:
+`@approve` turns a `forbid` into a question. A remote MCP tool call, or a call to an operation of a
+[declared model](policy/actions.md#per-operation-actions), that the rule denies is held until the
+[extension granted `approval`](enterprise-extension.md#approvals) answers it:
 
 ```text
 @id("ask-before-delete")
 @approve("Delete note {context.input.id}?")
 @approve_ttl("120")
 forbid (principal, action == notes::Action::"delete_note", resource);
+
+@id("ask-before-cancel")
+@approve("Cancel order {context.input.body.orderId}?")
+forbid (principal, action == com_example_Orders::Action::"CancelOrder", resource);
 ```
 
 | Annotation | Value |
@@ -590,10 +595,14 @@ forbid (principal, action == notes::Action::"delete_note", resource);
 - **What an answer does.** The call is decided once, when it arrives; the answer only concludes that
   decision. `allow` sends the call once. A rejection, no answer by the deadline, no approver, the
   workload closing its connection, and a policy reload during the wait all deny it.
-- **Where it applies.** `@approve` sits only on a `forbid` whose head names remote MCP tool
-  actions, such as `notes::Action::"delete_note"`. Any other head refuses the policy, as does
+- **Where it applies.** `@approve` sits only on a `forbid` whose head names MCP tool actions, such
+  as `notes::Action::"delete_note"`, or the per-operation actions of a typed route, such as
+  `com_example_Orders::Action::"CancelOrder"`. Any other head refuses the policy, as does
   `@approve_ttl` without `@approve`. A tool call to a stdio MCP server isn't held: the rule denies
-  it at once, with the cause `approval_unavailable`.
+  it at once, with the cause `approval_unavailable`. An operation's question reads its typed body
+  as `{context.input.body.<path>}`, without its `@sensitive` members, which the approver never
+  sees. An operation whose body Box can't read isn't held: it's denied at once with
+  `body_unreadable`.
 - **In log-only mode.** An approvable rule holds nothing; its denial is recorded with
   `strands.box.policy.would_approve` `true`.
 
@@ -1270,11 +1279,11 @@ forbid (principal, action == Box::Action::"http:request", resource);
 ```
 
 ```text
-policy uses an annotation Box refuses here: the forbid rule with no @id (rule 1) carries `@approve` on a rule whose head names an action that is not a refinement; name per-tool actions only, such as `server::Action::"tool"`
+policy uses an annotation Box refuses here: the forbid rule with no @id (rule 1) carries `@approve` on a rule whose head names an action that is not a refinement; name per-tool or per-operation actions only, such as `server::Action::"tool"`
 ```
 
-The refusal names the rule and the fault: `@approve` on a `permit` or on any head but remote MCP
-tool actions; an empty question or one over 1024 bytes; `@approve_ttl` without `@approve`, or
+The refusal names the rule and the fault: `@approve` on a `permit` or on any head but MCP tool
+actions and per-operation actions; an empty question or one over 1024 bytes; `@approve_ttl` without `@approve`, or
 outside 1 to 240 whole seconds.
 
 ### A rule that names only the reserved action
