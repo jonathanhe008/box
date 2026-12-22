@@ -49,6 +49,10 @@ pub enum PolicyError {
     #[error("policy repeats an annotation on one rule: {0}")]
     RepeatedAnnotation(String),
 
+    /// A rule's `@enforcement`, `@approve` or `@approve_ttl` has a value or a place Box refuses.
+    #[error("policy uses an annotation Box refuses here: {0}")]
+    AnnotationValue(String),
+
     /// A permit's temporal clause sits beside an unconditioned permit for the same principal and action.
     #[error("policy writes a cap as a permit: {0}")]
     InertTemporalPermit(String),

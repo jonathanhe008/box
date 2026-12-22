@@ -25,6 +25,14 @@ mod history_flush;
 mod mcp_input;
 mod mcp_schema;
 mod observe;
+#[cfg_attr(
+    not(feature = "egress-adapter"),
+    allow(
+        dead_code,
+        reason = "only the egress adapter refines an identified request"
+    )
+)]
+mod operations;
 mod outcome;
 mod path;
 mod policy;
@@ -32,6 +40,7 @@ mod request;
 #[cfg(test)]
 mod rerun;
 mod schema;
+mod smithy;
 mod spelling;
 
 #[cfg(test)]
@@ -54,7 +63,9 @@ pub use catalog::{
     MAXIMUM_LIST_PAGES, McpServerKind, ServerDiscovery, ToolCatalogs,
 };
 pub use check::{Finding, Location, PolicyCheck, RuleRef};
-pub use decision::{Decision, DenyReason, PolicyAttribution, RuleId};
+pub use decision::{
+    Approvable, ApprovalOutcome, ApprovalState, Decision, DenyReason, PolicyAttribution, RuleId,
+};
 pub use dogwood::event_schema_source;
 pub use error::{PolicyDiagnostic, PolicyError, PolicyStagingError};
 pub use grammar::{BindingRefusal, GrammarBindings, ToolGrammar, ToolGrammarError, ToolGrammars};
@@ -70,6 +81,6 @@ pub use policy::{
     ENGINE_ID, EffectivePolicy, ForbidSource, Policy, PolicyEngine, SELF_DEFENDED_FILES,
     SchemaStage,
 };
-pub use request::{FsAccess, FsOperation, Principal, Request, RequestId};
+pub use request::{FsAccess, FsOperation, HttpView, Principal, Request, RequestId};
 pub use schema::GovernedBox;
 pub use spelling::{Operator, PolicyWarning};

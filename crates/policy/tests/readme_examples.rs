@@ -86,6 +86,7 @@ fn history_example() -> Result<(), PolicyError> {
                 status: Some(200),
                 intercepted: true,
                 websocket: false,
+                view: policy::HttpView::UNKNOWN,
             },
         )
     }
@@ -111,6 +112,7 @@ fn history_example() -> Result<(), PolicyError> {
             body_bytes: 512,
             intercepted: true,
             websocket: false,
+            view: policy::HttpView::UNKNOWN,
         },
     );
     assert!(decision.is_allow());

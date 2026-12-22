@@ -148,6 +148,9 @@ pub enum EffectAttempt<'a> {
         mcp_source: Option<McpSource<'a>>,
         /// Whether this is a WebSocket handshake, which `websocket:connect` decides.
         websocket: bool,
+        /// The service and operation the request names, read as the workload sent it, before any
+        /// credential was attached; `None` for a WebSocket handshake.
+        protocol: Option<&'a crate::ProtocolView>,
     },
     /// Returning one serialized, governed HTTP response to the workload.
     ResponseRelease {
@@ -225,6 +228,25 @@ pub trait EffectInterceptor: Send + Sync {
     /// Observe one `tools/list` reply from a remote MCP server, before the workload receives it.
     fn stage_mcp_catalog(&self, _server: &str, _reply: McpListReply<'_>) -> io::Result<()> {
         Ok(())
+    }
+
+    /// The operations the run declared on `routes`, the route names of one request's
+    /// destination, which the gateway consults to identify that request; the default is none.
+    fn operations<'a>(
+        &'a self,
+        _routes: &'a [String],
+    ) -> Option<Box<dyn crate::OperationDirectory + 'a>> {
+        None
+    }
+
+    /// Claim `effect`, which may come back held for an approver; the default never holds.
+    fn claim(&self, effect: &EffectAttempt<'_>) -> io::Result<crate::Claim> {
+        self.intercept(effect).map(crate::Claim::Permit)
+    }
+
+    /// Where a call this interceptor holds waits; `None` resolves each hold as unavailable.
+    fn approval_gate(&self) -> Option<std::sync::Arc<dyn crate::ApprovalGate>> {
+        None
     }
 }
 

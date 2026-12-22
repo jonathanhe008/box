@@ -581,7 +581,14 @@ async fn hosted(
             for warning in engine.warnings() {
                 ::diagnostics::diag!({ warning.code() }, "{warning}");
             }
-            collector.control(identity.installed(enforcement.as_str()));
+            let log_only = engine.log_only_rules();
+            crate::run::telemetry::write_log_only_rules_disclosure(
+                enforcement.as_str(),
+                &log_only,
+                ::diagnostics::stderr().lock(),
+            )
+            .map_err(|source| ConfigError::Disclosure { source })?;
+            collector.control(identity.installed(enforcement.as_str(), log_only));
             engine
         }
         Err(refusal) => {
@@ -618,6 +625,7 @@ async fn hosted(
         &commands,
         &crate::run::contain::executable::host_search_path(),
     )?);
+    HostedBox::declare_smithy_models(&policy, &locked.record)?;
     // The operator's sources and every extension's forbid source, recomposed on each change.
     let sources = PolicySources::new(
         Arc::clone(&policy),
@@ -636,6 +644,12 @@ async fn hosted(
     // workload reaches exists.
     if let Some(hub) = &extensions {
         hub.attach_policy(sources.clone());
+        // No context item names a header a configured credential places, so a credential and a
+        // context item never edit one header.
+        hub.reserve_context_headers(crate::record::config::egress::credential_placed_headers(
+            &locked.record.egress,
+            &locked.record.remote_mcp,
+        ));
         // Hashing each program file reads it whole, so it runs off the async worker.
         let programs = std::mem::take(&mut locked.extensions);
         let launches = off_the_worker(move || programs.launches()).await?;
@@ -1256,6 +1270,25 @@ mod tests {
             "goes ahead",
         ] {
             assert!(text.contains(named), "{named}: {text}");
+        }
+    }
+
+    /// **An enforcing box names each log-only rule at startup**; a log-only box or a policy with
+    /// none prints no such line.
+    #[test]
+    fn startup_discloses_each_log_only_rule_of_an_enforcing_box() {
+        use crate::run::telemetry::write_log_only_rules_disclosure;
+        let rules = ["watch-api".to_string(), "policy_3".to_string()];
+        let mut enforcing = Vec::new();
+        write_log_only_rules_disclosure("enforce", &rules, &mut enforcing).expect("writes");
+        let text = String::from_utf8(enforcing).expect("UTF-8");
+        for named in ["B0218", "watch-api, policy_3", "enforced = false"] {
+            assert!(text.contains(named), "{named}: {text}");
+        }
+        for (enforcement, rules) in [("log_only", &rules[..]), ("enforce", &[][..])] {
+            let mut silent = Vec::new();
+            write_log_only_rules_disclosure(enforcement, rules, &mut silent).expect("writes");
+            assert!(silent.is_empty(), "{enforcement}");
         }
     }
 

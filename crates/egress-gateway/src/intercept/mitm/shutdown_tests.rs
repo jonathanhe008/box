@@ -83,6 +83,7 @@ impl Gateway {
             effect_interceptor: policy,
             reply_copies: Arc::new(body::CopyBudget::for_limit(1024)),
             listening: None,
+            holds: crate::intercept::mitm::HoldSlots::for_connections(max),
         });
         let connections = Arc::new(Connections::new(max));
         let worker_connections = connections.clone();

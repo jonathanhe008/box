@@ -26,6 +26,12 @@ impl ResponseRedactor {
             .expect("a credential always has its literal form")
     }
 
+    /// The scrubber of `secret` as a header carries it: its literal form alone.
+    pub fn for_header_value(secret: &Secret) -> Self {
+        Self::from_forms(vec![Zeroizing::new(secret.as_str().to_owned())], Vec::new())
+            .expect("a secret is never empty")
+    }
+
     /// Chain the non-empty `forms`, then the non-empty `error_forms`, or `None` without a form.
     pub(crate) fn from_forms(
         forms: Vec<Zeroizing<String>>,

@@ -719,6 +719,7 @@ mod tests {
             effect_interceptor: policy,
             reply_copies: Arc::new(super::super::body::CopyBudget::for_limit(1024)),
             listening: None,
+            holds: super::super::HoldSlots::for_connections(256),
         }
     }
 
@@ -1008,6 +1009,7 @@ mod tests {
             ..super::super::MitmConfig::default()
         };
         SharedState {
+            holds: super::super::HoldSlots::for_connections(config.max_connections),
             controls: CapabilitySet::default(),
             config,
             ca: super::super::ca::EphemeralCa::generate(None, None).unwrap(),

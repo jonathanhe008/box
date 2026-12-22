@@ -154,6 +154,18 @@ pub enum DecisionCause {
     InternalFault,
     /// An enforcement gate decided, so no authored policy determined the result.
     Enforcement,
+    /// A rule names the request's declared operation, and Box could not read its body.
+    BodyUnreadable,
+    /// An approver denied a call an `@approve` rule held.
+    ApprovalRejected,
+    /// No approver answered a held call before its approval expired.
+    ApprovalExpired,
+    /// No approver could answer a call an `@approve` rule held.
+    ApprovalUnavailable,
+    /// The workload left before an approver answered a call an `@approve` rule held.
+    ApprovalAbandoned,
+    /// The policy was replaced while a call an `@approve` rule held waited.
+    ApprovalSuperseded,
 }
 
 impl DecisionCause {
@@ -167,6 +179,12 @@ impl DecisionCause {
             Self::PolicyPending => "policy_pending",
             Self::InternalFault => "internal_fault",
             Self::Enforcement => "enforcement",
+            Self::BodyUnreadable => "body_unreadable",
+            Self::ApprovalRejected => "approval_rejected",
+            Self::ApprovalExpired => "approval_expired",
+            Self::ApprovalUnavailable => "approval_unavailable",
+            Self::ApprovalAbandoned => "approval_abandoned",
+            Self::ApprovalSuperseded => "approval_superseded",
         }
     }
 
@@ -186,7 +204,136 @@ impl DecisionCause {
                 | Self::PolicyPending
                 | Self::InternalFault
                 | Self::Enforcement
+                | Self::BodyUnreadable
+                | Self::ApprovalRejected
+                | Self::ApprovalExpired
+                | Self::ApprovalUnavailable
+                | Self::ApprovalAbandoned
+                | Self::ApprovalSuperseded
         )
+    }
+}
+
+/// What one decision about an HTTP request states about the call it makes.
+///
+/// Every value is a name the gateway read before a credential attached, or the body's digest.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HttpRequestFields {
+    protocol: &'static str,
+    service: Option<String>,
+    operation: Option<String>,
+    body_state: &'static str,
+    body_digest: Option<String>,
+    operation_type: Option<String>,
+}
+
+impl HttpRequestFields {
+    /// `read` or `write`, as a declared operation's model states it.
+    #[must_use]
+    pub fn with_operation_type(mut self, operation_type: &str) -> Self {
+        self.operation_type = Some(bounded(operation_type));
+        self
+    }
+
+    /// The operation type, as `strands.box.http.operation_type` states it.
+    #[must_use]
+    pub fn operation_type(&self) -> Option<&str> {
+        self.operation_type.as_deref()
+    }
+
+    /// A request speaking `protocol`, whose body Box read as `body_state`, each as the gateway's
+    /// own enum spells it.
+    #[must_use]
+    pub fn new(protocol: &'static str, body_state: &'static str) -> Self {
+        Self {
+            protocol,
+            body_state,
+            ..Self::default()
+        }
+    }
+
+    /// The service and operation the request names.
+    #[must_use]
+    pub fn naming(mut self, service: Option<&str>, operation: Option<&str>) -> Self {
+        self.service = service.map(bounded);
+        self.operation = operation.map(bounded);
+        self
+    }
+
+    /// The box-keyed HMAC-SHA-256 of the body as the workload sent it, as `hmac-sha256:` and hex.
+    #[must_use]
+    pub fn with_body_digest(mut self, digest: &[u8; 32]) -> Self {
+        let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+        self.body_digest = Some(format!("hmac-sha256:{hex}"));
+        self
+    }
+
+    /// The protocol, as `strands.box.http.protocol` states it.
+    #[must_use]
+    pub fn protocol(&self) -> &'static str {
+        self.protocol
+    }
+
+    /// The service, as `rpc.service` states it.
+    #[must_use]
+    pub fn service(&self) -> Option<&str> {
+        self.service.as_deref()
+    }
+
+    /// The operation, as `rpc.method` states it.
+    #[must_use]
+    pub fn operation(&self) -> Option<&str> {
+        self.operation.as_deref()
+    }
+
+    /// The body state, as `strands.box.http.body_state` states it.
+    #[must_use]
+    pub fn body_state(&self) -> &'static str {
+        self.body_state
+    }
+
+    /// The keyed body digest, as `strands.box.http.body.keyed_digest` states it.
+    #[must_use]
+    pub fn body_digest(&self) -> Option<&str> {
+        self.body_digest.as_deref()
+    }
+
+    /// The OpenTelemetry `rpc.system` of the call: `aws-api` for the two AWS-only protocols, as
+    /// AWS SDK instrumentation states it; no other protocol has a standard value.
+    fn rpc_system(&self) -> Option<&'static str> {
+        matches!(self.protocol, "aws-json" | "aws-query").then_some("aws-api")
+    }
+
+    fn attributes(&self) -> Vec<(&'static str, AnyValue)> {
+        let mut pairs: Vec<(&'static str, AnyValue)> = vec![
+            (
+                "strands.box.http.protocol",
+                self.protocol.to_string().into(),
+            ),
+            (
+                "strands.box.http.body_state",
+                self.body_state.to_string().into(),
+            ),
+        ];
+        if let Some(system) = self.rpc_system().filter(|_| self.operation.is_some()) {
+            pairs.push(("rpc.system", system.to_string().into()));
+        }
+        if let Some(service) = &self.service {
+            pairs.push(("rpc.service", service.clone().into()));
+        }
+        if let Some(operation) = &self.operation {
+            pairs.push(("rpc.method", operation.clone().into()));
+        }
+        if let Some(digest) = &self.body_digest {
+            pairs.push(("strands.box.http.body.keyed_digest", digest.clone().into()));
+        }
+        if let Some(operation_type) = &self.operation_type {
+            pairs.push((
+                "strands.box.http.operation_type",
+                operation_type.clone().into(),
+            ));
+        }
+        pairs
     }
 }
 
@@ -526,12 +673,32 @@ pub struct DecisionRecord {
     first_flip: bool,
     /// Each rule that would have denied the action in log-only mode, across all its legs and gates.
     would_deny: Vec<String>,
+    /// Whether every rule in `would_deny` carries `@approve`, so enforcing would have held the
+    /// call for an approver rather than refused it.
+    would_approve: bool,
+    /// The approval that ended this decision: its id, its state, and its approver.
+    approval: Option<(String, &'static str, Option<String>)>,
     /// The one inbound request open when the decision was made, when exactly one was.
     invocation: Option<String>,
+    /// The call an HTTP request this decision was about makes.
+    http: Option<HttpRequestFields>,
     unix_nanos: u128,
 }
 
 impl DecisionRecord {
+    /// State the call the HTTP request this decision was about makes.
+    #[must_use]
+    pub fn with_http(mut self, http: HttpRequestFields) -> Self {
+        self.http = Some(http);
+        self
+    }
+
+    /// The call the HTTP request this decision was about makes, when it was one.
+    #[must_use]
+    pub fn http(&self) -> Option<&HttpRequestFields> {
+        self.http.as_ref()
+    }
+
     /// Attach request correlation to the decision span and its audit log.
     #[must_use]
     pub fn correlated(mut self, correlation: crate::Correlation) -> Self {
@@ -626,6 +793,7 @@ impl DecisionRecord {
     #[must_use]
     pub fn with_would_deny(mut self, rules: impl IntoIterator<Item = String>) -> Self {
         self.would_deny = rules.into_iter().collect();
+        self.would_approve &= !self.would_deny.is_empty();
         self
     }
 
@@ -633,6 +801,40 @@ impl DecisionRecord {
     #[must_use]
     pub fn would_deny(&self) -> &[String] {
         &self.would_deny
+    }
+
+    /// State that every rule in `would_deny` carries `@approve`, so enforcing would have held the
+    /// call for an approver rather than refused it.
+    ///
+    /// Only a record that names a would-deny can say so, so one that names none is left as it is.
+    #[must_use]
+    pub fn would_have_asked(mut self) -> Self {
+        self.would_approve = !self.would_deny.is_empty();
+        self
+    }
+
+    /// Whether enforcing would have held the call for an approver, as
+    /// `strands.box.policy.would_approve` states it.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn would_approve(&self) -> bool {
+        self.would_approve
+    }
+
+    /// State the approval `id` that ended this decision, its `state`, and who answered it.
+    #[must_use]
+    pub fn approved_as(mut self, id: &str, state: &'static str, approver: Option<&str>) -> Self {
+        self.approval = Some((bounded(id), state, approver.map(bounded)));
+        self
+    }
+
+    /// The approval that ended this decision: its id, its state, and its approver.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn approval(&self) -> Option<(&str, &'static str, Option<&str>)> {
+        self.approval
+            .as_ref()
+            .map(|(id, state, approver)| (id.as_str(), *state, approver.as_deref()))
     }
 
     /// State the one inbound request open when the decision was made, by the id Box authored.
@@ -750,8 +952,21 @@ impl DecisionRecord {
         if !self.would_deny.is_empty() {
             pairs.push((WOULD_DENY_IDS, text_list(self.would_deny.iter().cloned())));
         }
+        if self.would_approve {
+            pairs.push((WOULD_APPROVE, AnyValue::Boolean(true)));
+        }
+        if let Some((id, state, approver)) = &self.approval {
+            pairs.push((APPROVAL_ID, id.clone().into()));
+            pairs.push((APPROVAL_STATE, (*state).into()));
+            if let Some(approver) = approver {
+                pairs.push((APPROVAL_APPROVER, approver.clone().into()));
+            }
+        }
         if let Some(invocation) = &self.invocation {
             pairs.push((INVOCATION_ID, invocation.clone().into()));
+        }
+        if let Some(http) = &self.http {
+            pairs.extend(http.attributes());
         }
 
         // The governing rule, under this product's own namespace.
@@ -792,12 +1007,18 @@ impl DecisionRecord {
 
     /// The one policy that decided, or `None` when no authored policy did.
     ///
-    /// Only `Permitted` and `Forbidden` mean an authored rule reached the verdict. `NoMatch`,
-    /// `PolicyPending`, `InternalFault`, and `Enforcement` each mean it did not, and a fault keeps
-    /// its attribution, so the cause is what separates them.
+    /// Only `Permitted`, `Forbidden`, and an approval's ending mean an authored rule reached the
+    /// verdict. `NoMatch`, `PolicyPending`, `InternalFault`, and `Enforcement` each mean it did
+    /// not, and a fault keeps its attribution, so the cause is what separates them.
     fn governing(&self) -> Option<&DeterminingPolicy> {
         match self.cause {
-            DecisionCause::Permitted | DecisionCause::Forbidden => self.determining.first(),
+            DecisionCause::Permitted
+            | DecisionCause::Forbidden
+            | DecisionCause::ApprovalRejected
+            | DecisionCause::ApprovalExpired
+            | DecisionCause::ApprovalUnavailable
+            | DecisionCause::ApprovalAbandoned
+            | DecisionCause::ApprovalSuperseded => self.determining.first(),
             _ => None,
         }
     }
@@ -844,7 +1065,10 @@ impl DecisionRecord {
             enforced: true,
             first_flip: false,
             would_deny: Vec::new(),
+            would_approve: false,
+            approval: None,
             invocation: None,
+            http: None,
             unix_nanos: SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map_or(0, |since| since.as_nanos()),
@@ -856,6 +1080,12 @@ impl DecisionRecord {
 const DETERMINING_IDS: &str = "strands.box.policy.determining.ids";
 /// Each rule that would have denied an action log-only mode let through.
 const WOULD_DENY_IDS: &str = "strands.box.policy.would_deny.ids";
+/// That every would-deny rule carries `@approve`, so enforcing would have held the call.
+const WOULD_APPROVE: &str = "strands.box.policy.would_approve";
+/// The approval that ended a held call: its id, its state, and who answered.
+const APPROVAL_ID: &str = "strands.box.approval.id";
+const APPROVAL_STATE: &str = "strands.box.approval.state";
+const APPROVAL_APPROVER: &str = "strands.box.approval.approver";
 /// The box-authored id of the one inbound request open when the decision was made.
 const INVOCATION_ID: &str = "strands.box.invocation.id";
 
@@ -926,6 +1156,7 @@ const BOX_NAMESPACE: &str = "Box";
 
 /// One change to the authority a box holds, rather than one decision taken under it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ControlOperation {
     /// The box installed its authored policy.
     PolicyInstalled,
@@ -952,6 +1183,17 @@ pub enum ControlOperation {
     IngressUnread,
     /// An ingress connection that was bytes alone closed.
     IngressUnreadClosed,
+    /// An extension set a context item, a header the box sets on egress routes, or the box
+    /// refused one.
+    ContextSet,
+    /// An extension cleared a context item.
+    ContextCleared,
+    /// An HTTP ingress withheld request headers from the agent.
+    ContextWithheld,
+    /// A call an `@approve` rule held was sent to the approvers.
+    ApprovalRequested,
+    /// The approval of a held call ended: approved, rejected, expired, or unavailable.
+    ApprovalResolved,
 }
 
 impl ControlOperation {
@@ -971,6 +1213,11 @@ impl ControlOperation {
             Self::ExtensionStopped => "extension_stopped",
             Self::IngressUnread => "ingress_unread",
             Self::IngressUnreadClosed => "ingress_unread_closed",
+            Self::ContextSet => "context_set",
+            Self::ContextCleared => "context_cleared",
+            Self::ContextWithheld => "context_withheld",
+            Self::ApprovalRequested => "approval_requested",
+            Self::ApprovalResolved => "approval_resolved",
         }
     }
 }
@@ -1060,8 +1307,12 @@ pub struct ControlRecord {
     enforcement: Option<&'static str>,
     /// The digest of each installed policy source, on a `policy_installed` record.
     digest: Option<String>,
+    /// Each installed rule that states `@enforcement("log_only")`, on a `policy_installed` record.
+    log_only_rules: Vec<String>,
     /// The forbid source a policy change set or removed, and its version.
     source: Option<(String, Option<String>)>,
+    /// The one inbound request open when the operation began, on an approval record.
+    invocation: Option<String>,
 }
 
 impl ControlRecord {
@@ -1096,6 +1347,20 @@ impl ControlRecord {
         self
     }
 
+    /// Name each installed rule that states `@enforcement("log_only")`, each bounded here.
+    #[must_use]
+    pub fn logging_only(mut self, rules: impl IntoIterator<Item = String>) -> Self {
+        self.log_only_rules = rules.into_iter().map(|rule| bounded(&rule)).collect();
+        self
+    }
+
+    /// Each installed rule the record names as log-only.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn log_only_rules(&self) -> &[String] {
+        &self.log_only_rules
+    }
+
     /// State the digest of each policy source the subject names, which is bounded here.
     #[must_use]
     pub fn digested(mut self, digest: &str) -> Self {
@@ -1109,6 +1374,21 @@ impl ControlRecord {
     pub fn sourced(mut self, name: &str, version: Option<&str>) -> Self {
         self.source = Some((bounded(name), version.map(bounded)));
         self
+    }
+
+    /// State the one inbound request open when this record's operation began, by the id Box
+    /// authored, which reaches `strands.box.invocation.id`.
+    #[must_use]
+    pub fn in_invocation(mut self, invocation: &str) -> Self {
+        self.invocation = Some(bounded(invocation));
+        self
+    }
+
+    /// The invocation this record's operation began in, as `strands.box.invocation.id` states it.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn invocation(&self) -> Option<&str> {
+        self.invocation.as_deref()
     }
 
     /// The signal this record arrives on. Every control-plane record shares one.
@@ -1145,11 +1425,20 @@ impl ControlRecord {
         if let Some(digest) = &self.digest {
             pairs.push(("strands.box.control.digest", digest.clone()));
         }
+        if !self.log_only_rules.is_empty() {
+            pairs.push((
+                "strands.box.control.log_only.ids",
+                bounded(&self.log_only_rules.join(", ")),
+            ));
+        }
         if let Some((name, version)) = &self.source {
             pairs.push(("strands.box.control.origin", name.clone()));
             if let Some(version) = version {
                 pairs.push(("strands.box.control.origin_version", version.clone()));
             }
+        }
+        if let Some(invocation) = &self.invocation {
+            pairs.push((INVOCATION_ID, invocation.clone()));
         }
         pairs
     }
@@ -1180,6 +1469,8 @@ impl ControlRecord {
             enforcement: None,
             digest: None,
             source: None,
+            log_only_rules: Vec::new(),
+            invocation: None,
             unix_nanos: SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map_or(0, |since| since.as_nanos()),
@@ -1247,6 +1538,91 @@ mod tests {
         assert!(named[0].contains("inv-0123"), "{named:?}");
     }
 
+    /// **An HTTP decision states the call it makes and the body's digest**, and a record about no
+    /// call carries none of those keys.
+    #[test]
+    fn an_http_decision_states_its_protocol_service_operation_and_digest() {
+        let record = DecisionRecord::deny(
+            "Box::Action::\"http:request\"",
+            "dynamodb.us-east-1.amazonaws.com:443/",
+            "deny-delete-table",
+            "a forbid rule matched",
+        )
+        .with_http(
+            HttpRequestFields::new("aws-json", "parsed")
+                .naming(Some("DynamoDB_20120810"), Some("DeleteTable"))
+                .with_body_digest(&[0xab; 32]),
+        );
+        let attributes = record.attributes();
+        for (key, value) in [
+            ("strands.box.http.protocol", "aws-json"),
+            ("rpc.system", "aws-api"),
+            ("rpc.service", "DynamoDB_20120810"),
+            ("rpc.method", "DeleteTable"),
+            ("strands.box.http.body_state", "parsed"),
+        ] {
+            assert_eq!(text_of(&attributes, key).as_deref(), Some(value), "{key}");
+        }
+        assert_eq!(
+            text_of(&attributes, "strands.box.http.body.keyed_digest"),
+            Some(format!("hmac-sha256:{}", "ab".repeat(32)))
+        );
+
+        let unnamed = DecisionRecord::permit("Box::Action::\"http:request\"", "h", "r")
+            .with_http(HttpRequestFields::new("unknown", "empty"));
+        let attributes = unnamed.attributes();
+        assert_eq!(
+            text_of(&attributes, "strands.box.http.protocol").as_deref(),
+            Some("unknown")
+        );
+        for absent in [
+            "rpc.system",
+            "rpc.service",
+            "rpc.method",
+            "strands.box.http.body.keyed_digest",
+        ] {
+            assert_eq!(text_of(&attributes, absent), None, "{absent}");
+        }
+        // A protocol with no standard `rpc.system` states its call without one.
+        let envelope = DecisionRecord::permit("Box::Action::\"http:request\"", "h", "r")
+            .with_http(
+                HttpRequestFields::new("json-envelope", "parsed")
+                    .naming(Some("Orders"), Some("GetOrder")),
+            )
+            .attributes();
+        assert_eq!(
+            text_of(&envelope, "rpc.method").as_deref(),
+            Some("GetOrder")
+        );
+        assert_eq!(text_of(&envelope, "rpc.system"), None);
+        let typed = DecisionRecord::deny(
+            r#"com_example_Orders::Action::"CancelOrder""#,
+            "com.example#Orders/CancelOrder",
+            "<body-unreadable>",
+            "its body could not be read",
+        )
+        .with_http(HttpRequestFields::new("aws-json", "encoded").with_operation_type("write"))
+        .caused_by(DecisionCause::BodyUnreadable);
+        let attributes = typed.attributes();
+        assert_eq!(
+            text_of(&attributes, "strands.box.http.operation_type").as_deref(),
+            Some("write")
+        );
+        assert_eq!(
+            text_of(&attributes, "strands.box.policy.cause").as_deref(),
+            Some("body_unreadable")
+        );
+        assert!(DecisionCause::BodyUnreadable.admits_deny());
+        assert!(!DecisionCause::BodyUnreadable.admits_permit());
+
+        let none = DecisionRecord::permit("Box::Action::\"fs:read\"", "/w/a", "r").attributes();
+        assert!(
+            none.iter()
+                .all(|(key, _)| !key.starts_with("strands.box.http.")),
+            "a record about no HTTP request states no call"
+        );
+    }
+
     /// Every rule that would have denied the action is listed, in order, and a record that names
     /// none carries no such key.
     #[test]
@@ -1282,6 +1658,27 @@ mod tests {
             record
                 .attributes()
                 .contains(&("strands.box.control.enforcement", "log_only".to_string()))
+        );
+    }
+
+    /// **The `policy_installed` record names each log-only rule**, and one with none names none.
+    #[test]
+    fn a_policy_installed_record_names_its_log_only_rules() {
+        let record = ControlRecord::completed(ControlOperation::PolicyInstalled, "policy.dw")
+            .enforcing("enforce")
+            .logging_only(["watch-api".to_string(), "policy_3".to_string()]);
+        assert_eq!(record.log_only_rules(), ["watch-api", "policy_3"]);
+        assert!(record.attributes().contains(&(
+            "strands.box.control.log_only.ids",
+            "watch-api, policy_3".to_string()
+        )));
+        let none = ControlRecord::completed(ControlOperation::PolicyInstalled, "policy.dw")
+            .enforcing("enforce")
+            .logging_only(Vec::new());
+        assert!(
+            none.attributes()
+                .iter()
+                .all(|(key, _)| *key != "strands.box.control.log_only.ids")
         );
     }
 
@@ -1554,6 +1951,11 @@ mod tests {
                 ControlOperation::ExtensionStopped,
                 ControlOperation::IngressUnread,
                 ControlOperation::IngressUnreadClosed,
+                ControlOperation::ContextSet,
+                ControlOperation::ContextCleared,
+                ControlOperation::ContextWithheld,
+                ControlOperation::ApprovalRequested,
+                ControlOperation::ApprovalResolved,
             ]
             .map(ControlOperation::as_str),
             [
@@ -1569,7 +1971,70 @@ mod tests {
                 "extension_stopped",
                 "ingress_unread",
                 "ingress_unread_closed",
+                "context_set",
+                "context_cleared",
+                "context_withheld",
+                "approval_requested",
+                "approval_resolved",
             ]
+        );
+    }
+
+    /// **A decision's approval and would-approve read back as stated**, and an approval
+    /// record names the invocation its call was held in.
+    #[test]
+    fn a_decisions_approval_and_would_approve_read_back() {
+        let decision =
+            DecisionRecord::deny(r#"notes::Action::"delete""#, "notes/delete", "ask", "no")
+                .caused_by(DecisionCause::ApprovalRejected)
+                .determined_by([DeterminingPolicy::new("ask")])
+                .approved_as("apr-1", "rejected", Some("ana"));
+        assert_eq!(
+            decision.approval(),
+            Some(("apr-1", "rejected", Some("ana")))
+        );
+        assert_eq!(decision.rule(), "ask", "the rule that asked governs");
+        let attributes = decision.attributes();
+        for (key, value) in [
+            (APPROVAL_ID, "apr-1"),
+            (APPROVAL_STATE, "rejected"),
+            (APPROVAL_APPROVER, "ana"),
+        ] {
+            assert_eq!(text_of(&attributes, key).as_deref(), Some(value), "{key}");
+        }
+        assert!(
+            attributes.iter().all(|(key, _)| *key != WOULD_APPROVE),
+            "an enforced denial would not have asked"
+        );
+
+        let observed = DecisionRecord::deny(r#"notes::Action::"delete""#, "notes/delete", "a", "x")
+            .caused_by(DecisionCause::Forbidden)
+            .not_enforced()
+            .would_have_asked();
+        assert!(!observed.would_approve(), "no would-deny, nothing to ask");
+        let observed = observed
+            .with_would_deny(["ask".to_string()])
+            .would_have_asked();
+        assert!(observed.would_approve());
+        assert!(
+            observed
+                .attributes()
+                .iter()
+                .any(|(key, value)| *key == WOULD_APPROVE
+                    && matches!(value, AnyValue::Boolean(true)))
+        );
+        assert!(
+            !observed.clone().with_would_deny([]).would_approve(),
+            "clearing the would-deny clears it"
+        );
+
+        let requested = ControlRecord::completed(ControlOperation::ApprovalRequested, "apr-1")
+            .in_invocation("inv-0123");
+        assert_eq!(requested.invocation(), Some("inv-0123"));
+        assert!(
+            requested
+                .attributes()
+                .contains(&(INVOCATION_ID, "inv-0123".to_string()))
         );
     }
 
@@ -2221,8 +2686,18 @@ mod tests {
             DecisionCause::PolicyPending,
             DecisionCause::InternalFault,
             DecisionCause::Enforcement,
+            DecisionCause::ApprovalRejected,
+            DecisionCause::ApprovalExpired,
+            DecisionCause::ApprovalUnavailable,
+            DecisionCause::ApprovalAbandoned,
+            DecisionCause::ApprovalSuperseded,
         ] {
             assert!(cause.admits_deny(), "{} denies", cause.as_str());
+            assert!(
+                cause == DecisionCause::Enforcement || !cause.admits_permit(),
+                "{} never permits",
+                cause.as_str()
+            );
         }
         assert!(
             !DecisionCause::Permitted.admits_deny(),
@@ -2276,6 +2751,11 @@ mod tests {
             DecisionCause::PolicyPending,
             DecisionCause::InternalFault,
             DecisionCause::Enforcement,
+            DecisionCause::ApprovalRejected,
+            DecisionCause::ApprovalExpired,
+            DecisionCause::ApprovalUnavailable,
+            DecisionCause::ApprovalAbandoned,
+            DecisionCause::ApprovalSuperseded,
         ];
         for (index, one) in every.iter().enumerate() {
             for other in &every[index + 1..] {

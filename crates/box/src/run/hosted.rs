@@ -712,6 +712,11 @@ pub(crate) struct HostedBox {
     /// The extensions' ingress tap, when this run has extensions.
     ingress_tap: Option<Arc<dyn ingress::Tap>>,
 
+    /// Where an HTTP ingress hands the headers it withholds from the agent.
+    withheld: Arc<dyn ingress::Withheld>,
+    /// The calls held for an approval, which shutdown ends unavailable before it stops the gateway.
+    approvals: Option<Arc<super::extensions::approval::Approvals>>,
+
     /// What this run's boundary reads. Plain data, so its position carries nothing.
     attachment: Attachment,
 
@@ -735,6 +740,52 @@ impl HostedBox {
         self._file_monitor
             .as_ref()
             .map(|monitor| monitor.registration())
+    }
+
+    /// Declare the operations of each `[gateway] smithy_models` model into `policy`, before the
+    /// workload starts. A model that does not read, or whose schema the policy refuses, refuses the
+    /// box; an operation left untyped is a warning.
+    pub(crate) fn declare_smithy_models(
+        policy: &PolicyEngine,
+        record: &Record,
+    ) -> Result<(), BoxError> {
+        // A declared service may not take the namespace of an MCP server the box runs, whether or
+        // not that server has been discovered yet.
+        let mcp_names: Vec<String> = record
+            .mcp
+            .iter()
+            .map(|server| server.name.clone())
+            .chain(record.remote_mcp.keys().cloned())
+            .chain(record.contained_mcp.keys().cloned())
+            .collect();
+        for model in &record.gateway.smithy_models {
+            let (source, text) = AuthoritySource::read(&model.path, "Smithy model")?;
+            let warnings = policy
+                .declare_smithy_model(&text, &model.routes, &mcp_names)
+                .map_err(|refusal| ConfigError::Contract {
+                    reason: format!(
+                        "`[gateway] smithy_models` model {} is refused: {refusal}",
+                        source.path().display()
+                    ),
+                })?;
+            for warning in warnings {
+                ::diagnostics::diag!(B0504, "{warning}");
+            }
+        }
+        // With no MCP server to discover, every schema is declared now, so a rule the models'
+        // types don't fit would wait for nothing: it refuses the box, as `check` refuses it.
+        if !record.gateway.smithy_models.is_empty()
+            && record.mcp.is_empty()
+            && record.remote_mcp.is_empty()
+            && record.contained_mcp.is_empty()
+        {
+            policy
+                .check_declared()
+                .map_err(|refusal| ConfigError::Contract {
+                    reason: format!("`[gateway] smithy_models`: {refusal}"),
+                })?;
+        }
+        Ok(())
     }
 
     /// Open this box's one policy engine, applying its verdicts as `enforcement` says from the
@@ -870,6 +921,17 @@ impl HostedBox {
             move |port, reason| collector.control(unread_connection(port, reason))
         }));
         let ingress_tap = extensions.map(super::extensions::ExtensionHub::ingress_tap);
+        // Where an ingress hands the headers it withholds: the extensions granted `context`, or,
+        // with no extension, one record of each name and its digest.
+        let withheld = extensions.map_or_else(
+            || {
+                super::extensions::context::record_withheld(
+                    &collector,
+                    super::extensions::context::KeyedDigest::new(),
+                )
+            },
+            super::extensions::ExtensionHub::withheld,
+        );
         let recorder = telemetry::DecisionRecorder::over(
             Arc::clone(&collector),
             policy_decisions,
@@ -948,7 +1010,7 @@ impl HostedBox {
                         .map(|(_, name)| (name.clone(), McpServerKind::Http)),
                 ),
         ));
-        let egress_policy = EgressPolicyInterceptor::into_handle_with_discovery(
+        let egress_policy = EgressPolicyInterceptor::into_handle_with_approvals(
             Arc::clone(&policy),
             Principal::agent(),
             GovernedBox::assigned(root.name()),
@@ -959,6 +1021,8 @@ impl HostedBox {
                 let coordinator = Arc::clone(&coordinator);
                 Arc::new(move || coordinator.report_finished(DiscoveryDoor::Egress))
             },
+            // A held refinement waits for the run's approvers; with no extensions, it is refused.
+            extensions.map(|hub| hub.approval_gate(Arc::clone(&invocations))),
         );
         // Drawn before the limit is raised, so a failed draw leaves the process as it was.
         let caller = CallerToken::draw()?;
@@ -985,6 +1049,12 @@ impl HostedBox {
                 dns_overrides: host_loopback_overrides(),
                 // The extensions' egress tap, on the hosts they asked for.
                 exchange_tap: extensions.map(|hub| hub.exchange_tap(Arc::clone(&invocations))),
+                // The headers the extension's context items set on their routes.
+                context: extensions.map(|hub| hub.context(Arc::clone(&invocations))),
+                // The routes whose JSON bodies name their call in declared members.
+                envelopes: record.envelope_routes()?,
+                routes: record.model_routes()?,
+                body_digest_key: Some(root.body_digest_key()?),
                 ..MitmConfig::default()
             },
             capabilities,
@@ -1177,6 +1247,8 @@ impl HostedBox {
             _collector: collector,
             invocations,
             ingress_tap,
+            withheld,
+            approvals: extensions.map(super::extensions::ExtensionHub::approvals),
             attachment,
             approved,
             _record: published,
@@ -1185,17 +1257,21 @@ impl HostedBox {
     }
 
     /// `config`, reading each connection as HTTP when `http` says so: its requests open
-    /// invocations in this run's registry, and the extensions' ingress tap sees them.
+    /// invocations in this run's registry, and the extensions' ingress tap sees them. The headers
+    /// `withhold` names are removed from each request head, and their values handed on.
     pub(crate) fn ingress_config(
         &self,
         config: ingress::IngressConfig,
         http: bool,
+        withhold: Vec<String>,
     ) -> ingress::IngressConfig {
-        if http {
+        let config = if http {
             config.http(Arc::clone(&self.invocations), self.ingress_tap.clone())
         } else {
             config
-        }
+        };
+        // A list without HTTP mode refuses the relay's start; the configuration refuses it first.
+        config.withhold(withhold, Arc::clone(&self.withheld))
     }
 
     /// Open the authority for this box, over its own stored text and nothing else.
@@ -1230,6 +1306,11 @@ impl HostedBox {
 
     /// Stop every event producer before the final history flush.
     pub(crate) fn shutdown(&mut self) -> Result<(), BoxError> {
+        // A held call ends denied now: the gateway's workers that wait for an approver must return
+        // before the gateway below joins them, and no late answer may send a call once the box stops.
+        if let Some(approvals) = &self.approvals {
+            approvals.close();
+        }
         *RUNNING_POLICY
             .lock()
             .unwrap_or_else(|error| error.into_inner()) = None;
@@ -2252,6 +2333,105 @@ mod tests {
                 command: vec!["alpha-mcp".to_string()],
             }],
         )
+    }
+
+    /// **A Smithy model that does not read refuses the box**, naming the model; one that reads
+    /// declares its operations.
+    #[test]
+    fn a_smithy_model_that_does_not_read_refuses_the_box() {
+        let home = tempfile::tempdir().expect("operator home");
+        let root = crate::record::layout::testing::box_root(home.path(), "models");
+        let policy = PolicyEngine::open_staged(
+            &policy::Operator::unanchored(),
+            vec![policy::Policy {
+                origin: root.policy(),
+                text: r#"permit (principal, action == Box::Action::"http:request", resource);"#
+                    .to_string(),
+            }],
+            &home.path().join("dogwood.redb"),
+        )
+        .expect("the policy opens");
+        let mut record = record(&root);
+        for (name, text) in [
+            ("unversioned.smithy.json", r#"{"smithy":"3.0","shapes":{}}"#),
+            ("serviceless.smithy.json", r#"{"smithy":"2.0","shapes":{}}"#),
+        ] {
+            let model = home.path().join(name);
+            std::fs::write(&model, text).expect("model written");
+            record.gateway.smithy_models = vec![crate::record::config::gateway::SmithyModel {
+                path: model,
+                routes: vec!["orders".to_string()],
+            }];
+            let message = HostedBox::declare_smithy_models(&policy, &record)
+                .expect_err("a model that does not read")
+                .to_string();
+            assert!(
+                message.contains("`[gateway] smithy_models` model") && message.contains(name),
+                "{message}"
+            );
+        }
+        record.gateway.smithy_models = vec![crate::record::config::gateway::SmithyModel {
+            path: PathBuf::from(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../policy/tests/fixtures/acme-orders.smithy.json"
+            )),
+            routes: vec!["orders".to_string()],
+        }];
+        HostedBox::declare_smithy_models(&policy, &record).expect("a model that reads declares");
+
+        // With no MCP server to discover, a rule the model's types don't fit refuses the box.
+        let mut alone = record_with_mcp(&root, Vec::new());
+        alone.gateway = record.gateway.clone();
+        let misfit = PolicyEngine::open_staged(
+            &policy::Operator::unanchored(),
+            vec![policy::Policy {
+                origin: root.policy(),
+                text: r#"permit (principal, action == Box::Action::"http:request", resource);
+forbid (principal, action == com_example_Orders::Action::"GetOrder", resource)
+when { context.input has body && context.input.body.shippedTo == "home" };"#
+                    .to_string(),
+            }],
+            &home.path().join("misfit.redb"),
+        )
+        .expect("the staged policy opens");
+        let message = HostedBox::declare_smithy_models(&misfit, &alone)
+            .expect_err("a rule the model's types don't fit")
+            .to_string();
+        assert!(
+            message.contains("rule 2") && message.contains("doesn't fit the operations"),
+            "{message}"
+        );
+        HostedBox::declare_smithy_models(&policy, &alone)
+            .expect("a policy every rule of which fits declares");
+
+        // A service whose namespace an MCP server of the box takes refuses the box when it
+        // starts, before the server's schema is ever discovered.
+        let mut clash = record_with_mcp(
+            &root,
+            vec![crate::record::config::mcp::McpServer {
+                argument_wildcards: false,
+                name: "com.example_Orders".to_string(),
+                command: vec!["orders-mcp".to_string()],
+            }],
+        );
+        clash.gateway = record.gateway.clone();
+        let fresh = PolicyEngine::open_staged(
+            &policy::Operator::unanchored(),
+            vec![policy::Policy {
+                origin: root.policy(),
+                text: r#"permit (principal, action == Box::Action::"http:request", resource);"#
+                    .to_string(),
+            }],
+            &home.path().join("clash.redb"),
+        )
+        .expect("the policy opens");
+        let message = HostedBox::declare_smithy_models(&fresh, &clash)
+            .expect_err("a namespace an MCP server takes")
+            .to_string();
+        assert!(
+            message.contains("[mcp.com.example_Orders]") && message.contains("Smithy service"),
+            "{message}"
+        );
     }
 
     /// A collector with one file target, for a test that needs an authority rather than a record.

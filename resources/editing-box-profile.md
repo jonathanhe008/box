@@ -380,11 +380,11 @@ has no top-level keys: every key is in a table, and the file starts with `[pack]
 | Agent pack | `[pack]`, `[requires]`, `[inputs.<name>]`, `[run]` with `command`, `dependency`, `file-watching`, and `when`, then `[env]` and `[filesystem]` for the agent, which `box` reads as `[agent]`, plus `[tool.<name>]`, `[egress.<name>]`, `[storage]`, `[telemetry]`, and `[[mcp-servers]]`. It writes no `[agent]` table. |
 | Support pack | `[pack]`, `[requires]`, `[inputs.<name>]`, `[agent]`, `[[agent.ingress]]`, `[tool.<name>]`, `[egress.<name>]`, `[storage]`, `[telemetry]`, `[[mcp-servers]]`; `[mcp.<name>]` may add only `filesystem`, `network`, and `mach` grants. No `[run]`, `[env]`, or `[filesystem]`. |
 | Tool pack | `[pack]`, `[requires]`, `[inputs.<name>]` with the program input, `[run]` with `command` and the tool's other keys, then the tool's tables, such as `[env]` and `[filesystem]`. See [Tools](#tools-and-program-trust). |
-| Plugin | `[plugin]` with `name`, `version`, `kind = "secret-source"`, and `scheme`; optional `[requires]`; `[inputs.<name>]`; `[run]` with `command` and optional `output`; `[env]`, where each entry is `NAME = { from = "env:NAME" }` and nothing else; `[protect]` with only `env`, a list of names of `[env]`, and `paths`, a list of path strings. Nothing else: no `[filesystem]` and no `[secret-source.<scheme>]` table. |
+| Plugin | `[plugin]` with `name`, `version`, and `kind = "secret-source"` with `scheme`, or `kind = "enterprise-extension"` with no `scheme`; optional `[requires]`; `[inputs.<name>]`; `[run]` with `command` and optional `output` for a secret source, or `command` and `capabilities`, a list of literal strings, for an enterprise extension; `[env]`, where each entry is `NAME = { from = "env:NAME" }` and nothing else; `[protect]` with only `env`, a list of names of `[env]`, and `paths`, a list of path strings. Nothing else: no `[filesystem]`, no `[secret-source.<scheme>]`, and no `[enterprise-extension.<name>]` table. |
 
 A profile has no `[pack]`, `[inputs]`, `extend`, `include`, `[run]`, or `[[mcp-servers]]`. Packs have no `packs`,
 `plugins`, `policies`, `[profile]`, `[options]`, `agent-args`, `file-attributes`, `[limits]`, `[project]`,
-`[banner]`, `[experimental-features]`, or `[secret-source.<scheme>]`.
+`[banner]`, `[experimental-features]`, `[secret-source.<scheme>]`, or `[enterprise-extension.<name>]`.
 `[banner] enabled = false` turns off the activity banner for the profile; it changes no grant or rule.
 Only `profile.toml` can set `native-filesystem-policy` for any process. Unknown keys fail.
 
@@ -405,6 +405,12 @@ pack and no second plugin declares one of them. A `[secret-source.<scheme>]` in 
 program's full path and each other value of `command`. No source reads `${{ root }}` or `${{ tool.<name>.root }}`. Keep a source's program, its `#!` interpreter, and each full path in its `command`, a folder and a file that is not there yet included, outside the project, `~/.strands/box`, and every write grant, and pass no folder that holds a write grant. Each element that holds `{ref}` passes the same checks with the name of each reference of that scheme in place of `{ref}`, read from `/` when it is a relative path. A source takes no `when`. No input or `env` entry of a pack or the profile reads a variable that a plugin lists in `[protect] env`, or that a profile's source lists in `pass-secret-env`. An imported MCP server that reads one, or holds your value of one in its `env` or an argument, is
 left out. A `[[storage.files]]` row whose `source` is, holds, or lies in a path that a plugin's
 `[protect] paths` names, or that a profile's source lists in `reads` or `deny`, fails.
+A plugin with `kind = "enterprise-extension"` runs a host program for the whole run. It has no
+`scheme` and no `{ref}`; its `[run] capabilities` lists the most that Box may grant it, such as
+`["feed"]`, and `ingress` or `egress` give it copies of HTTP exchanges, headers included. It
+becomes `[enterprise-extension.<name>]` for the plugin's name without its scope, and a profile lists at most
+one such plugin. Its program, `[env]`, and `[protect]` follow the rules of a source above. Neither
+a pack nor the profile holds an `[enterprise-extension.<name>]` table.
 Neither file sets run-owned `name`, `box_dir`, `workspace`, `policy`, or `[telemetry.records]`.
 This includes `workspace` inside an agent or tool table.
 

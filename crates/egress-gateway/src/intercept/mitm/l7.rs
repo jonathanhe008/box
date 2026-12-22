@@ -22,6 +22,7 @@ use crate::error::{ProxyError, Result};
 use crate::mcp::{
     McpTarget, McpTargetIdentity, canonicalize_mcp_frame, mcp_denial_response, normalize_path,
 };
+use crate::protocol::{ProtocolView, RequestParts};
 use crate::proxy::websocket::{self, Handshake};
 use crate::tap::Copied;
 
@@ -114,6 +115,16 @@ fn backend_host_header(dial: &BackendDial) -> String {
     }
 }
 
+/// Whether `route` names the reserved loopback host exactly, with an explicit port.
+fn names_host_loopback_with_a_port(route: &credentials::DestinationPattern) -> bool {
+    let written = route.as_written();
+    let authority = written.split('/').next().unwrap_or_default();
+    authority
+        .strip_prefix(super::HOST_LOOPBACK_NAME)
+        .and_then(|rest| rest.strip_prefix(':'))
+        .is_some_and(|port| !port.is_empty())
+}
+
 /// Run the request and response legs, and return the response for the workload. `revalidate`
 /// re-checks the CONNECT binding after the credential edit; plain HTTP passes a no-op.
 #[allow(clippy::too_many_arguments)]
@@ -122,7 +133,7 @@ async fn run_l7_legs(
     backend: Option<&BackendDial>,
     (mut req, streamed): (InterceptedRequest, Option<http1::StreamedBody>),
     originally_empty_query: bool,
-    upstream: Upstream<'_>,
+    mut upstream: Upstream<'_>,
     // Whether the WORKLOAD connection (agent→box) is TLS, read from the caller — a CONNECT tunnel
     // (`forward_tls`) is `true`, a plain-HTTP request (`forward_plain`) is `false`. NOT the backend
     // leg's transport: with a re-route the box→backend leg may differ in scheme, so the plaintext
@@ -212,13 +223,16 @@ async fn run_l7_legs(
         ));
     }
 
+    let envelope = state.envelope_for(&req.target.as_destination());
     // A body over the read limit streams only when nothing before the upstream needs it whole: a
-    // credential (a SigV4 route hashes the payload), a backend re-route (which may sign it), and an
-    // MCP server (whose frame is classified) all read `req.body`, so each keeps the limit. A
-    // WebSocket handshake with a body never reaches here: the handshake check above refuses it.
+    // credential (a SigV4 route hashes the payload), a backend re-route (which may sign it), an
+    // MCP server (whose frame is classified), and a declared envelope (whose body names the
+    // operation) all read `req.body`, so each keeps the limit. A WebSocket handshake with a body
+    // never reaches here: the handshake check above refuses it.
     if let Some(streamed) = &streamed
         && let Some(reason) = unstreamable(
             mcp,
+            envelope.is_some(),
             backend.is_some(),
             state.controls.matches_any(&req.target.as_destination()),
         )
@@ -230,6 +244,45 @@ async fn run_l7_legs(
                 streamed.len, state.config.response_limits.max_body_bytes
             )
             .as_bytes(),
+        ));
+    }
+    // The protocol view reads the request as the workload sent it, before any capability attaches
+    // a credential, so it never holds an injected header or body value. A WebSocket handshake
+    // names no operation.
+    let protocol_view = (!websocket).then(|| {
+        let routes = state.routes_for(&req.target.as_destination());
+        let directory = state.effect_interceptor.operations(&routes);
+        let view = ProtocolView::classify_declared(
+            RequestParts {
+                method: &method,
+                path: &workload_path,
+                query: &req.target.query,
+                headers: &req.headers,
+                body: &req.body,
+                unread_body: streamed.is_some(),
+            },
+            envelope,
+            directory.as_deref(),
+        );
+        // The digest is keyed, so a record names which bodies are alike without letting a reader
+        // test a guessed body against it. Only a named call's body, up to the bound the view reads
+        // a name from, is digested.
+        match &state.config.body_digest_key {
+            Some(key)
+                if view.operation().is_some()
+                    && !req.body.is_empty()
+                    && req.body.len() <= crate::protocol::MAX_NAMED_BODY_BYTES =>
+            {
+                view.with_body_digest(key.digest(&req.body))
+            }
+            _ => view,
+        }
+    });
+    // A request that names its operation two ways could be judged as one and served as the other.
+    if let Some(reason) = protocol_view.as_ref().and_then(ProtocolView::ambiguity) {
+        return Ok(refuse(
+            &format!("protocol framing refused: {reason}"),
+            WorkloadResponse::refusal(400, b"ambiguous protocol framing"),
         ));
     }
     // Before any capability edits the request, so the copy holds what the workload sent and never
@@ -250,7 +303,59 @@ async fn run_l7_legs(
         };
         (copied, path)
     });
-    let mut response_checks = match state.controls.apply_exchange_request(&mut req) {
+    // The box's context headers, read after the tap's copy, so no copy holds a value, and applied
+    // with the credentials' edits, before the credentials compute a signature over them.
+    let rerouted = backend.map(|dial| {
+        let mut target = Target::new(dial.host.as_str(), dial.port);
+        target.path = format!("{}{}", dial.path_prefix, req.target.path);
+        target
+    });
+    let context = match state.config.context.as_deref() {
+        None => None,
+        Some(context) => {
+            match crate::context::context_edits(context, &req.target, rerouted.as_ref()) {
+                Ok(checked) => Some(checked),
+                Err(reason) => {
+                    return Ok(refuse(
+                        &reason,
+                        WorkloadResponse::refusal(403, b"blocked by egress context"),
+                    ));
+                }
+            }
+        }
+    };
+    if let Some(checked) = context.as_ref().filter(|checked| checked.sets_any()) {
+        // A re-route sends the request to a party the context route does not name. The capability
+        // is told of the backend and refuses first; this holds whatever a capability answers.
+        if backend.is_some() {
+            return Ok(refuse(
+                "context refused: the destination is re-routed to a backend, and a context value \
+                 goes only to the destination its route names",
+                WorkloadResponse::refusal(403, b"context not permitted on a re-routed request"),
+            ));
+        }
+        // A value rides only TLS. The one exception is the credentials': the reserved loopback
+        // name, mapped to loopback, when each matching route names it exactly, with a port
+        // (docs/design/decisions.md#a-secret-rides-only-tls).
+        let stays_on_host_loopback = state.is_mapped_host_loopback(&connect.host, backend)
+            && !checked.routes.is_empty()
+            && checked.routes.iter().all(names_host_loopback_with_a_port);
+        if !upstream_tls && !stays_on_host_loopback {
+            return Ok(refuse(
+                "context refused: a context header would leave on a plaintext request; a context \
+                 value must ride TLS",
+                WorkloadResponse::refusal(403, b"context not permitted on a plaintext request"),
+            ));
+        }
+    }
+    let context_note = context.as_ref().and_then(|checked| checked.note.clone());
+    let applied = match context {
+        Some(checked) => state
+            .controls
+            .apply_exchange_request_with_context(&mut req, checked),
+        None => state.controls.apply_exchange_request(&mut req),
+    };
+    let mut response_checks = match applied {
         Ok(response_checks) => response_checks,
         Err(reason) => {
             return Ok(refuse(
@@ -263,9 +368,14 @@ async fn run_l7_legs(
     let tapped = tapped.map(|(copied, path)| (copied.without_edited(&req.headers), path));
 
     // A capability may annotate this allow — an advisory credential injection records that a secret
-    // was attached against an absent or unrecognised placeholder. Journalled on the allow decision
-    // below, so the injection is reconstructable (destination, reason, and requester correlation).
-    let allow_reason = req.advisory_note.take().unwrap_or_default();
+    // was attached against an absent or unrecognised placeholder, and a context header names the
+    // item it came from. Journalled on the allow decision below, so the injection is
+    // reconstructable (destination, reason, and requester correlation).
+    let allow_reason = [req.advisory_note.take(), context_note]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join("; ");
 
     // Serialize the fully mutated request before claiming its effect permit.
     // The target the upstream receives. A backend may prepend a path prefix, so the agent's
@@ -423,6 +533,7 @@ async fn run_l7_legs(
         body_bytes: body_bytes(forwarded_body.len()),
         intercepted,
         websocket,
+        protocol: protocol_view.as_ref(),
         mcp: mcp_target.as_ref().map(|(server, target)| {
             let server = *server;
             match &target.identity {
@@ -447,16 +558,23 @@ async fn run_l7_legs(
         }),
         mcp_source,
     };
-    let mut request_permit = match claim_effect(state, &request_attempt) {
-        Ok(permit) => permit,
-        Err(error) => {
-            let mcp_request = state.mcp_server_for(&connect.host).map(|_| &req.body[..]);
-            return Ok(refuse(
-                &format!("request effect interception failed: {error}"),
-                interceptor_error(&error, mcp_request),
-            ));
-        }
-    };
+    let mut request_permit =
+        match claim_request(state, &request_attempt, upstream.departure()).await {
+            Ok((permit, held)) => {
+                // The exchange deadline covers the exchange, not the wait for an approver.
+                if held {
+                    upstream.restart_deadline(state);
+                }
+                permit
+            }
+            Err(error) => {
+                let mcp_request = state.mcp_server_for(&connect.host).map(|_| &req.body[..]);
+                return Ok(refuse(
+                    &format!("request effect interception failed: {error}"),
+                    interceptor_error(&error, mcp_request),
+                ));
+            }
+        };
     let request = (method.as_str(), workload_path.as_str());
     emit_decision(
         state,
@@ -696,9 +814,16 @@ fn plain_host_header(connect: &ConnectRequest, upgraded: bool) -> String {
 }
 
 /// Why a body over the read limit cannot stream to this destination, or `None` when it can.
-fn unstreamable(mcp: bool, backend: bool, credential: bool) -> Option<&'static str> {
+fn unstreamable(
+    mcp: bool,
+    envelope: bool,
+    backend: bool,
+    credential: bool,
+) -> Option<&'static str> {
     if mcp {
         Some("for an MCP server, whose frames the gateway reads whole")
+    } else if envelope {
+        Some("for a route that declares a JSON envelope, whose body names the operation")
     } else if backend {
         Some("for a re-routed destination, which may sign the body")
     } else if credential {
@@ -802,6 +927,37 @@ impl WorkloadResponse {
             ..Self::bare(200)
         }
     }
+}
+
+/// Claim the request effect, waiting for its approver when the interceptor holds it.
+///
+/// The wait blocks only this connection's task and ends at the ticket's time to live, when the
+/// workload leaves, or when no slot or gate is free. The answer says whether the call was held.
+async fn claim_request(
+    state: &SharedState,
+    attempt: &EffectAttempt<'_>,
+    departure: &crate::transport::socket::Departure,
+) -> io::Result<(ClaimedEffectPermit, bool)> {
+    let held = match state.effect_interceptor.claim(attempt)? {
+        crate::Claim::Permit(permit) => return Ok((ClaimedEffectPermit::new(permit), false)),
+        crate::Claim::Held(held) => held,
+    };
+    let ticket = held.ticket().clone();
+    // A held call keeps its connection, so past a quarter of the gateway's connections a call is
+    // refused unasked, and the calls no rule holds still find a connection.
+    let verdict = match (state.effect_interceptor.approval_gate(), state.holds.take()) {
+        (Some(gate), Some(_slot)) => {
+            tokio::select! {
+                verdict = tokio::time::timeout(ticket.ttl, gate.wait(ticket.clone())) => {
+                    verdict.unwrap_or(crate::ApprovalVerdict::Expired)
+                }
+                () = departure.gone() => crate::ApprovalVerdict::Abandoned,
+            }
+        }
+        _ => crate::ApprovalVerdict::Unavailable,
+    };
+    held.resolve(verdict)
+        .map(|permit| (ClaimedEffectPermit::new(permit), true))
 }
 
 /// Claim one effect from the authorization authority.
@@ -1108,6 +1264,31 @@ fn validate_request_binding(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// **A context value rides plaintext only on a route that names the host loopback exactly,
+    /// with a port**: no wildcard, no portless route, and no other host.
+    #[test]
+    fn only_an_exact_host_loopback_route_with_a_port_takes_plaintext() {
+        let route = |text: &str| credentials::DestinationPattern::parse(text).unwrap();
+        assert!(names_host_loopback_with_a_port(&route(
+            "host.box.internal:8080"
+        )));
+        assert!(names_host_loopback_with_a_port(&route(
+            "host.box.internal:8080/v1/"
+        )));
+        for refused in [
+            "host.box.internal",
+            "host.box.internal/v1/",
+            "*.box.internal:8080",
+            "other.box.internal:8080",
+            "host.box.internal.example:8080",
+        ] {
+            assert!(
+                !names_host_loopback_with_a_port(&route(refused)),
+                "{refused}"
+            );
+        }
+    }
 
     #[test]
     fn catalog_endpoint_identity_separates_scheme_authority_path_and_query() {

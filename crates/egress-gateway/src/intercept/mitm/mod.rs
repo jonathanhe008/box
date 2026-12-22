@@ -107,6 +107,43 @@ pub struct MitmConfig {
     /// Who receives a copy of each exchange to a host it taps, the request before any edit and the
     /// response after redaction; `None` copies nothing.
     pub exchange_tap: Option<std::sync::Arc<dyn crate::ExchangeTap>>,
+    /// The headers the box owns on egress routes: on each request, the workload's copies are
+    /// stripped and the box's values set, after the exchange tap's copy, in the credentials' fold
+    /// and before their signature; `None` edits nothing.
+    pub context: Option<std::sync::Arc<dyn crate::ContextCapability>>,
+    /// The destinations whose JSON object bodies name their call in a declared envelope.
+    pub envelopes: Vec<(credentials::DestinationPattern, crate::JsonEnvelope)>,
+    /// The key a named call's body digest is keyed with; `None` digests no body.
+    pub body_digest_key: Option<BodyDigestKey>,
+    /// The route name of each destination pattern. A declared operation is identified only on a
+    /// destination of a route its declaration names; empty identifies none.
+    pub routes: Vec<(credentials::DestinationPattern, String)>,
+}
+
+/// The key of a request body's HMAC-SHA-256 digest. Its `Debug` prints no key byte.
+#[derive(Clone)]
+pub struct BodyDigestKey(ring::hmac::Key);
+
+impl BodyDigestKey {
+    /// The key over `bytes`, such as 32 random bytes one box keeps for all its runs.
+    #[must_use]
+    pub fn new(bytes: &[u8; 32]) -> Self {
+        Self(ring::hmac::Key::new(ring::hmac::HMAC_SHA256, bytes))
+    }
+
+    /// The HMAC-SHA-256 of `body` under this key, as a record's body digest names it.
+    #[must_use]
+    pub fn digest(&self, body: &[u8]) -> [u8; 32] {
+        let mut digest = [0u8; 32];
+        digest.copy_from_slice(ring::hmac::sign(&self.0, body).as_ref());
+        digest
+    }
+}
+
+impl std::fmt::Debug for BodyDigestKey {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("BodyDigestKey(<redacted>)")
+    }
 }
 
 /// Where a re-routed destination dials, and how the upstream leg speaks to it.
@@ -153,6 +190,10 @@ impl Default for MitmConfig {
             backends: Vec::new(),
             upgrade_http: Vec::new(),
             exchange_tap: None,
+            context: None,
+            envelopes: Vec::new(),
+            body_digest_key: None,
+            routes: Vec::new(),
         }
     }
 }
@@ -179,6 +220,47 @@ pub(crate) struct SharedState {
     pub(crate) reply_copies: Arc<body::CopyBudget>,
     /// The TCP address this gateway listens on, which it never dials; `None` for AF_UNIX.
     pub(crate) listening: Option<SocketAddr>,
+    /// The calls held for an approver at once, each of which keeps its connection.
+    pub(crate) holds: HoldSlots,
+}
+
+/// The calls a gateway holds for an approver at once: at most a quarter of its connections, so
+/// held calls never take every connection from the calls no rule holds.
+pub(crate) struct HoldSlots {
+    held: std::sync::atomic::AtomicUsize,
+    limit: usize,
+}
+
+impl HoldSlots {
+    /// The slots of a gateway that serves `max_connections` at once.
+    pub(crate) fn for_connections(max_connections: usize) -> Self {
+        Self {
+            held: std::sync::atomic::AtomicUsize::new(0),
+            limit: max_connections / 4,
+        }
+    }
+
+    /// One slot, until the returned guard drops, or `None` when every slot is taken.
+    pub(crate) fn take(&self) -> Option<HoldSlot<'_>> {
+        use std::sync::atomic::Ordering;
+        self.held
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |held| {
+                (held < self.limit).then_some(held + 1)
+            })
+            .ok()
+            .map(|_| HoldSlot(self))
+    }
+}
+
+/// One taken [`HoldSlots`] slot, given back on drop.
+pub(crate) struct HoldSlot<'a>(&'a HoldSlots);
+
+impl Drop for HoldSlot<'_> {
+    fn drop(&mut self) {
+        self.0
+            .held
+            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
 }
 
 impl SharedState {
@@ -254,6 +336,32 @@ impl SharedState {
             .iter()
             .find(|(configured, _)| connect::same_host(configured, host))
             .map(|(_, name)| name.as_str())
+    }
+
+    /// The JSON envelope the route of `destination` declares, matched as a credential route is.
+    fn envelope_for(
+        &self,
+        destination: &credentials::Destination<'_>,
+    ) -> Option<&crate::JsonEnvelope> {
+        self.config
+            .envelopes
+            .iter()
+            .find(|(pattern, _)| pattern.matches(destination))
+            .map(|(_, envelope)| envelope)
+    }
+
+    /// The route names `destination` belongs to, which scope the declared operations.
+    pub(crate) fn routes_for(&self, destination: &credentials::Destination<'_>) -> Vec<String> {
+        let mut routes: Vec<String> = self
+            .config
+            .routes
+            .iter()
+            .filter(|(pattern, _)| pattern.matches(destination))
+            .map(|(_, route)| route.clone())
+            .collect();
+        routes.sort();
+        routes.dedup();
+        routes
     }
 }
 
@@ -369,6 +477,7 @@ impl MitmInterceptor {
                 Bound::Tcp(_, address) => Some(*address),
                 Bound::Unix(..) => None,
             },
+            holds: HoldSlots::for_connections(config.max_connections),
         });
 
         let connections = Arc::new(listener::Connections::new(config.max_connections));
@@ -404,5 +513,23 @@ impl MitmInterceptor {
             accept_thread,
             host_roots,
         ))
+    }
+}
+
+#[cfg(test)]
+mod hold_slot_tests {
+    use super::HoldSlots;
+
+    /// A quarter of the connections, rounded down, so a gateway with fewer than four holds none.
+    #[test]
+    fn a_gateway_holds_at_most_a_quarter_of_its_connections() {
+        for (connections, limit) in [(0, 0), (3, 0), (4, 1), (8, 2), (256, 64)] {
+            let slots = HoldSlots::for_connections(connections);
+            let taken: Vec<_> = std::iter::from_fn(|| slots.take()).take(1000).collect();
+            assert_eq!(taken.len(), limit, "{connections} connections");
+        }
+        let slots = HoldSlots::for_connections(4);
+        drop(slots.take());
+        assert!(slots.take().is_some(), "a dropped slot is given back");
     }
 }

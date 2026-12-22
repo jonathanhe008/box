@@ -1613,6 +1613,8 @@ pub struct Preview {
     /// Each declared secret source, as `(scheme, program, the plugin that declares it)`, with no
     /// plugin for a source of the profile.
     pub sources: Vec<(String, String, Option<String>)>,
+    /// The enterprise extension, as `(name, program, grant, the plugin that declares it)`.
+    pub extension: Option<(String, String, Vec<String>, String)>,
     /// The policy files the profile names in `policies`.
     pub policies: Vec<String>,
     /// The storage directory of this profile.
@@ -1710,6 +1712,9 @@ impl Preview {
             "sources": rows(&self.sources, |(scheme, program, plugin)| {
                 json!({"scheme": scheme, "program": program, "plugin": plugin})
             }),
+            "extension": self.extension.as_ref().map(|(name, program, grant, plugin)| {
+                json!({"name": name, "program": program, "grant": grant, "plugin": plugin})
+            }),
             "policies": self.policies,
             "storage": self.storage.display().to_string(),
             "project": self.project,
@@ -1764,8 +1769,7 @@ impl Preview {
     }
 
     /// The lines that `box profile show` prints first, as `(label, text)`: the packs, the
-    /// plugins, each declared secret source and the program it runs, the policies, storage, and
-    /// project access.
+    /// plugins, each host program and what it runs, the policies, storage, and project access.
     pub fn overview(&self) -> Vec<(&'static str, String)> {
         let mut lines = vec![("packs", self.pack_list())];
         if !self.plugins.is_empty() {
@@ -1774,6 +1778,16 @@ impl Preview {
         for (scheme, program, plugin) in &self.sources {
             let owner = plugin.as_deref().unwrap_or("your profile");
             lines.push(("source", format!("{scheme}:// runs {program} ({owner})")));
+        }
+        if let Some((name, program, grant, plugin)) = &self.extension {
+            let grant = match grant.is_empty() {
+                true => "nothing".to_string(),
+                false => grant.join(", "),
+            };
+            lines.push((
+                "extension",
+                format!("{name} runs {program} (grant: {grant}) ({plugin})"),
+            ));
         }
         if !self.policies.is_empty() {
             lines.push(("policies", self.policies.join(", ")));
@@ -1826,6 +1840,28 @@ fn value_json(value: &toml_edit::Value) -> Value {
 }
 
 /// Each `(name, version)` of `files`, as `box profile show` lists them.
+/// The enterprise extension of `resolved`, as [`Preview::extension`] holds it.
+fn enterprise_extension(resolved: &Resolved) -> Option<(String, String, Vec<String>, String)> {
+    let (name, table) = resolved.enterprise_extension.iter().next()?;
+    let strings = |key: &str| -> Vec<String> {
+        table
+            .get(key)
+            .and_then(toml::Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(toml::Value::as_str)
+            .map(str::to_string)
+            .collect()
+    };
+    let program = strings("command").into_iter().next().unwrap_or_default();
+    let plugin = resolved
+        .extension_owners
+        .get(name)
+        .cloned()
+        .unwrap_or_default();
+    Some((name.clone(), program, strings("grant"), plugin))
+}
+
 fn versions(files: &[(String, String)]) -> String {
     files
         .iter()
@@ -1894,6 +1930,7 @@ impl Launcher {
             packs,
             plugins,
             sources,
+            extension: enterprise_extension(&resolved),
             policies: profile.policies(),
             copies,
             links,
@@ -1964,8 +2001,34 @@ fn write_and_check(
         config: &config,
         profile: &resolved.policy,
         generated_ids: &compiled.generated_ids,
-    })?;
+    })
+    .map_err(|error| by_extension_plugin(error, resolved))?;
     Ok((config, warnings))
+}
+
+/// `error` with Box Core's refusal of the enterprise extension's table named by its plugin, whose
+/// name without its scope names the table.
+fn by_extension_plugin(error: Error, resolved: &Resolved) -> Error {
+    let Error::PolicyCheck { reason } = &error else {
+        return error;
+    };
+    let found = resolved.extension_owners.iter().find_map(|(name, plugin)| {
+        let table = format!("[{}.{name}]", plugin::ENTERPRISE_EXTENSION);
+        let (_, after) = reason.split_once(&table)?;
+        let (_, refusal) = after.split_once("table: ")?;
+        Some((name, plugin, refusal))
+    });
+    let Some((name, plugin, refusal)) = found else {
+        return error;
+    };
+    Error::Profile {
+        path: PathBuf::from(format!("the plugin {plugin}")),
+        line: None,
+        reason: format!(
+            "its name without its scope names the enterprise extension `{name}`, and Box Core \
+             refuses it: {refusal}; rename the plugin's folder and its `[plugin] name`"
+        ),
+    }
 }
 
 fn missing(profiles: &Profiles, name: &str, lookup: &Lookup) -> Error {
@@ -2972,6 +3035,12 @@ mod tests {
                 ),
                 (text("vault"), text("/opt/vault/bin/read"), None),
             ],
+            extension: Some((
+                text("audit"),
+                text("/opt/acme/bin/acme-box-audit"),
+                vec![text("feed")],
+                text("@acme/audit"),
+            )),
             policies: vec![text("policy.dw")],
             storage: PathBuf::from("/home/.strands/box/storage/probe/default"),
             project: Some(Project {
@@ -3051,6 +3120,12 @@ mod tests {
                 {"scheme": "op", "program": "/usr/local/bin/op", "plugin": "@box/1password"},
                 {"scheme": "vault", "program": "/opt/vault/bin/read", "plugin": null},
             ],
+            "extension": {
+                "name": "audit",
+                "program": "/opt/acme/bin/acme-box-audit",
+                "grant": ["feed"],
+                "plugin": "@acme/audit",
+            },
             "policies": ["policy.dw"],
             "storage": "/home/.strands/box/storage/probe/default",
             "project": {"access": "read"},

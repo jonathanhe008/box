@@ -5943,3 +5943,67 @@ fn a_capped_profile_runs_on_macos_and_says_the_caps_are_ignored() {
         stderr(&output)
     );
 }
+
+/// **Box Core starts the enterprise extension that a plugin declares**, before the workload, and grants it
+/// only the plugin's `capabilities`: the extension asks for `feed` and `ingress` and gets `feed`.
+#[test]
+fn box_core_starts_an_extension_plugin_with_only_its_capabilities() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let scene = Scene::new();
+    let answer = scene.outside().join("answer.json");
+    let program = scene.outside().join("acme-box-audit");
+    std::fs::write(
+        &program,
+        format!(
+            "#!/bin/sh\n\
+             printf '%s\\n' '{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\
+             \"params\":{{\"protocolVersion\":1,\"name\":\"audit\",\
+             \"capabilities\":[\"feed\",\"ingress\"]}}}}'\n\
+             IFS= read -r line\n\
+             printf '%s\\n' \"$line\" > '{}'\n\
+             printf '%s\\n' '{{\"jsonrpc\":\"2.0\",\"method\":\"initialized\"}}'\n\
+             while IFS= read -r line; do :; done\n",
+            answer.display()
+        ),
+    )
+    .expect("the extension");
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755))
+        .expect("an executable extension");
+    let folder = scene.home().join(".strands/box/plugins/audit");
+    std::fs::create_dir_all(&folder).expect("a plugin folder");
+    std::fs::write(
+        folder.join("plugin.toml"),
+        format!(
+            "[plugin]\nname = \"audit\"\nversion = 1\nkind = \"enterprise-extension\"\n\n\
+             [inputs.audit.path]\ntype = \"program\"\ndefault = {:?}\n\n\
+             [run]\ncommand = [\"${{{{ inputs.audit.path }}}}\"]\ncapabilities = [\"feed\"]\n",
+            program.display().to_string()
+        ),
+    )
+    .expect("a plugin");
+    scene.profile(
+        "probe",
+        &format!("plugins = [\"audit\"]\n{PROBE}"),
+        PROBE_POLICY,
+    );
+    let output = scene.probe(&scene.workspace(), "echo ran");
+    succeeded(&output);
+    assert_eq!(stdout(&output), "ran\n");
+    let answer = std::fs::read_to_string(&answer).expect("the extension read its answer");
+    let answer: serde_json::Value = serde_json::from_str(&answer).expect("JSON");
+    assert_eq!(
+        answer["result"]["granted"],
+        serde_json::json!(["feed"]),
+        "{answer}"
+    );
+    assert_eq!(
+        answer["result"]["refused"][0]["capability"], "ingress",
+        "{answer}"
+    );
+    assert!(
+        stderr(&output).contains("started; granted: feed; refused: ingress"),
+        "{}",
+        stderr(&output)
+    );
+}

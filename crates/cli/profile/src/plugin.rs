@@ -1,5 +1,5 @@
 //! The plugins that a profile lists: where each one is, the check of its file, and the rules on
-//! who declares a secret source and who names a reference that one reads.
+//! who declares a host program and who names a reference that a source reads.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -20,7 +20,81 @@ pub const HEADER: &str = "plugin";
 /// The table that declares how Box Core reads a secret with a host program.
 pub const SECRET_SOURCE: &str = "secret-source";
 
-/// The table of a plugin that names its program and how Box Core reads the program's output.
+/// The table that declares the box's enterprise extension, a host program that receives copies of
+/// the box's records.
+pub const ENTERPRISE_EXTENSION: &str = "enterprise-extension";
+
+/// The `[plugin] kind` of a plugin that declares the enterprise extension.
+const ENTERPRISE_EXTENSION_KIND: &str = "enterprise-extension";
+
+/// The kind of a plugin, which names the one Box Core table that the plugin becomes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    /// A `[secret-source.<scheme>]`.
+    SecretSource,
+    /// The `[enterprise-extension.<name>]`.
+    EnterpriseExtension,
+}
+
+impl Kind {
+    /// Each kind, in the order that a message lists them.
+    const ALL: [Kind; 2] = [Kind::SecretSource, Kind::EnterpriseExtension];
+
+    /// The kind whose `[plugin] kind` is `value`.
+    fn named(value: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|kind| kind.value() == value)
+    }
+
+    /// The value of `[plugin] kind`.
+    pub(crate) fn value(self) -> &'static str {
+        match self {
+            Kind::SecretSource => SECRET_SOURCE,
+            Kind::EnterpriseExtension => ENTERPRISE_EXTENSION_KIND,
+        }
+    }
+
+    /// The Box Core table that a plugin of this kind becomes.
+    pub(crate) fn table(self) -> &'static str {
+        match self {
+            Kind::SecretSource => SECRET_SOURCE,
+            Kind::EnterpriseExtension => ENTERPRISE_EXTENSION,
+        }
+    }
+
+    /// The keys of the plugin's `[run]`.
+    fn run_keys(self) -> &'static [&'static str] {
+        match self {
+            Kind::SecretSource => &["command", "output"],
+            Kind::EnterpriseExtension => &["command", CAPABILITIES],
+        }
+    }
+
+    /// The contract between Box Core and the plugin's program, which `box` writes.
+    fn protocol(self) -> &'static str {
+        match self {
+            Kind::SecretSource => "box.secret-source.v1",
+            Kind::EnterpriseExtension => "box.extension.v1",
+        }
+    }
+
+    /// What a message calls the host program after "each", such as "enterprise extension".
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Kind::SecretSource => "secret source",
+            Kind::EnterpriseExtension => "enterprise extension",
+        }
+    }
+
+    /// What a message calls the host program, such as "an enterprise extension".
+    pub(crate) fn noun(self) -> &'static str {
+        match self {
+            Kind::SecretSource => "a secret source",
+            Kind::EnterpriseExtension => "an enterprise extension",
+        }
+    }
+}
+
+/// The table of a plugin that names its program and how Box Core runs it.
 const RUN: &str = "run";
 
 /// The table of a plugin that names each variable of the operator's shell that its program gets.
@@ -39,8 +113,11 @@ const PLUGIN_KEYS: &[&str] = &[HEADER, "inputs", RUN, ENV, PROTECT];
 /// The keys of a plugin's `[plugin]` header.
 pub(crate) const HEADER_KEYS: &[&str] = &["name", "version", "kind", "scheme"];
 
-/// The keys of a plugin's `[run]`, which Box Core's table holds under the same names.
-const RUN_KEYS: &[&str] = &["command", "output"];
+/// The key of an enterprise extension plugin's `[run]` that names the most that Box may grant.
+const CAPABILITIES: &str = "capabilities";
+
+/// The key of Box Core's enterprise extension table that `[run] capabilities` fills.
+const GRANT: &str = "grant";
 
 /// The keys of one entry of a plugin's `[env]`.
 const ENV_KEYS: &[&str] = &["from"];
@@ -50,13 +127,6 @@ const PROTECT_KEYS: &[&str] = &["env", "paths"];
 
 /// The key of Box Core's table that a plugin's `[protect] paths` fills.
 const PROTECTED_PATHS: &str = "deny";
-
-/// The contract between Box Core and the program of a secret source, which `box` writes for a
-/// plugin.
-const PROTOCOL: &str = "box.secret-source.v1";
-
-/// The values of `[plugin] kind`.
-const KINDS: &[&str] = &[SECRET_SOURCE];
 
 impl Lookup {
     /// The folder of the plugin `name`: `@box/<name>` in the `plugins` folder beside the shipped
@@ -108,9 +178,8 @@ pub(crate) fn named_as_pack(lookup: &Lookup, key: &str, name: &str) -> Option<St
     })
 }
 
-/// The plugin `name`, which the profile at `profile` lists, read and checked. The layer holds the
-/// plugin's source as the `[secret-source.<scheme>]` table that Box Core reads, and no `run` or
-/// `env`, which the merge reads as the agent's, and no `protect`.
+/// The plugin `name`, which the profile at `profile` lists, read, checked, and translated into the
+/// one Box Core table of its kind.
 pub(crate) fn load(name: &str, lookup: &Lookup, profile: &Path) -> Result<Layer, Error> {
     let invalid = |path: &Path, reason: String| Error::Profile {
         path: path.to_path_buf(),
@@ -135,7 +204,7 @@ pub(crate) fn load(name: &str, lookup: &Lookup, profile: &Path) -> Result<Layer,
     lang::take_requires(&mut table, "plugin", lookup.version)
         .map_err(|refusal| refusal.in_file(&path, &text))?;
     check(&table, &text, name).map_err(|refusal| refusal.in_file(&path, &text))?;
-    let table = translated(table, &text);
+    let table = translated(table, &text, name);
     let mut layer = Layer {
         name: name.to_string(),
         path,
@@ -153,15 +222,13 @@ pub(crate) fn load(name: &str, lookup: &Lookup, profile: &Path) -> Result<Layer,
     Ok(layer)
 }
 
-/// Refuse a plugin that does not start with its `[plugin]` header, holds a key other than
-/// `[plugin]`, `[inputs]`, `[run]`, `[env]`, and `[protect]`, names no scheme, or reads an input
-/// in `[inputs]` that it does not declare, and each `[run]`, `[env]`, or `[protect]` whose shape
-/// the translation cannot read. Box Core checks what a source may hold, such as the form of a
-/// scheme and of a path, as it does for a source of the profile.
+/// Refuse a plugin whose shape the translation cannot read, and leave what its table may hold to
+/// Box Core.
 fn check(table: &toml::Table, text: &str, name: &str) -> Result<(), Refusal> {
     let Some(toml::Value::Table(header)) = table.get(HEADER) else {
         return Err(format!(
-            "a plugin needs a `[{HEADER}]` header with `name`, `version`, `kind`, and `scheme`"
+            "a plugin needs a `[{HEADER}]` header with `name`, `version`, and `kind`, and \
+             `scheme` for a secret source"
         )
         .into());
     };
@@ -175,6 +242,18 @@ fn check(table: &toml::Table, text: &str, name: &str) -> Result<(), Refusal> {
                  `[{PROTECT}]`"
             ),
             &[SECRET_SOURCE],
+        ));
+    }
+    if table.contains_key(ENTERPRISE_EXTENSION) {
+        return Err(Refusal::at(
+            format!(
+                "a plugin holds no `[{ENTERPRISE_EXTENSION}.<name>]` table; the plugin's name \
+                 names the enterprise extension, and the plugin names its program in `[{RUN}] \
+                 command`, the most that Box may grant it in `[{RUN}] {CAPABILITIES}`, each \
+                 variable that the program gets in `[{ENV}]`, and what the box keeps from the \
+                 agent in `[{PROTECT}]`"
+            ),
+            &[ENTERPRISE_EXTENSION],
         ));
     }
     if table.contains_key(FILESYSTEM) {
@@ -196,23 +275,42 @@ fn check(table: &toml::Table, text: &str, name: &str) -> Result<(), Refusal> {
         ));
     }
     lang::check_header(header, HEADER, name)?;
-    match header.get("kind") {
+    let kinds = format!(
+        "{:?} or {:?}",
+        Kind::SecretSource.value(),
+        Kind::EnterpriseExtension.value()
+    );
+    let kind = match header
+        .get("kind")
+        .map(|kind| kind.as_str().and_then(Kind::named))
+    {
         None => {
             return Err(Refusal::at(
-                format!("`[{HEADER}]` needs `kind`: {SECRET_SOURCE:?}"),
+                format!("`[{HEADER}]` needs `kind`: {kinds}"),
                 &[HEADER],
             ));
         }
-        Some(toml::Value::String(kind)) if KINDS.contains(&kind.as_str()) => {}
-        Some(_) => {
+        Some(Some(kind)) => kind,
+        Some(None) => {
             return Err(Refusal::at(
-                format!("`[{HEADER}] kind` is {SECRET_SOURCE:?}"),
+                format!("`[{HEADER}] kind` is {kinds}"),
                 &[HEADER, "kind"],
             ));
         }
-    }
-    match header.get("scheme") {
-        None => {
+    };
+    match (kind, header.get("scheme")) {
+        (Kind::EnterpriseExtension, None) => {}
+        (Kind::EnterpriseExtension, Some(_)) => {
+            return Err(Refusal::at(
+                format!(
+                    "`[{HEADER}] scheme` is the scheme of a secret source, and a plugin of kind \
+                     {:?} reads no reference; remove `scheme`",
+                    kind.value()
+                ),
+                &[HEADER, "scheme"],
+            ));
+        }
+        (Kind::SecretSource, None) => {
             return Err(Refusal::at(
                 format!(
                     "`[{HEADER}]` needs `scheme`: the scheme of each reference that this plugin \
@@ -221,8 +319,8 @@ fn check(table: &toml::Table, text: &str, name: &str) -> Result<(), Refusal> {
                 &[HEADER],
             ));
         }
-        Some(toml::Value::String(scheme)) if !scheme.is_empty() => {}
-        Some(_) => {
+        (_, Some(toml::Value::String(scheme))) if !scheme.is_empty() => {}
+        (_, Some(_)) => {
             return Err(Refusal::at(
                 format!("`[{HEADER}] scheme` is a string, such as \"op\""),
                 &[HEADER, "scheme"],
@@ -256,21 +354,25 @@ fn check(table: &toml::Table, text: &str, name: &str) -> Result<(), Refusal> {
             &["inputs"],
         ));
     }
-    check_run(table)?;
+    check_run(table, kind)?;
     check_env(table)?;
     check_protect(table)
 }
 
-/// Refuse a plugin with no `[run]`, and a `[run]` that holds a key other than `command` and
-/// `output`, whose `command` is not a list of strings that starts with a `program` input of the
-/// plugin, or reads the folder of a pack's program or an input that the plugin does not declare,
-/// or whose `output` is not a string.
-fn check_run(file: &toml::Table) -> Result<(), Refusal> {
+/// Refuse a `[run]` that is absent, holds a key that its `kind` does not take, or holds a
+/// `command`, `output`, or `capabilities` of the wrong shape.
+fn check_run(file: &toml::Table, kind: Kind) -> Result<(), Refusal> {
+    let keys = kind.run_keys();
+    let program = match kind {
+        Kind::EnterpriseExtension => "the program of the enterprise extension",
+        Kind::SecretSource => "the program that reads a secret",
+    };
     let Some(run) = file.get(RUN) else {
         return Err(Refusal::at(
             format!(
-                "a plugin of kind {SECRET_SOURCE:?} needs `[{RUN}]` with `command`: the program \
-                 that reads a secret, then its arguments"
+                "a plugin of kind {:?} needs `[{RUN}]` with `command`: {program}, then its \
+                 arguments",
+                kind.value()
             ),
             &[HEADER, "kind"],
         ));
@@ -278,11 +380,36 @@ fn check_run(file: &toml::Table) -> Result<(), Refusal> {
     let Some(run) = run.as_table() else {
         return Err(Refusal::at(format!("`{RUN}` is a table"), &[RUN]));
     };
-    if let Some(key) = run.keys().find(|key| !RUN_KEYS.contains(&key.as_str())) {
+    if let Some(key) = run.keys().find(|key| !keys.contains(&key.as_str())) {
         return Err(Refusal::at(
-            unknown_key(&format!("a plugin's `[{RUN}]`"), key, RUN_KEYS),
+            unknown_key(&format!("a plugin's `[{RUN}]`"), key, keys),
             &[RUN, key],
         ));
+    }
+    if kind == Kind::EnterpriseExtension {
+        let capabilities: Option<Vec<&str>> = run
+            .get(CAPABILITIES)
+            .and_then(toml::Value::as_array)
+            .and_then(|listed| listed.iter().map(toml::Value::as_str).collect());
+        let Some(capabilities) = capabilities else {
+            return Err(Refusal::at(
+                format!(
+                    "a plugin of kind {:?} needs `[{RUN}] {CAPABILITIES}`, a list of strings: the \
+                     most that Box may grant the enterprise extension, such as [\"feed\"]",
+                    kind.value()
+                ),
+                &[RUN],
+            ));
+        };
+        if let Some(capability) = capabilities.iter().find(|entry| entry.contains("${{")) {
+            return Err(Refusal::at(
+                format!(
+                    "`[{RUN}] {CAPABILITIES}` holds {capability:?}; each capability is literal \
+                     text, so no input or profile chooses what Box may grant the program"
+                ),
+                &[RUN, CAPABILITIES],
+            ));
+        }
     }
     let at = [RUN, "command"];
     let command: Option<Vec<&str>> = run
@@ -523,20 +650,27 @@ fn host_path(entry: &str) -> Option<String> {
     (!path.contains("${{")).then_some(path)
 }
 
-/// The plugin `file`, which `check` passed and whose text is `text`, with its `[run]`, `[env]`,
-/// and `[protect]` as the one `[secret-source.<scheme>]` table that Box Core reads. A variable of
-/// `[env]` that `[protect] env` names is a credential, and each other one is a plain setting. Each
-/// pass list keeps the order of `[env]` in the file.
-fn translated(mut file: toml::Table, text: &str) -> toml::Table {
-    let scheme = file
-        .get(HEADER)
-        .and_then(|header| header.get("scheme"))
-        .and_then(toml::Value::as_str)
-        .unwrap_or_default()
-        .to_string();
+/// The plugin `file`, which `check` passed, whose text is `text`, and which the profile lists as
+/// `name`, with its `[run]`, `[env]`, and `[protect]` as the one Box Core table of its kind.
+fn translated(mut file: toml::Table, text: &str, name: &str) -> toml::Table {
+    let header = |key: &str| {
+        file.get(HEADER)
+            .and_then(|header| header.get(key))
+            .and_then(toml::Value::as_str)
+            .unwrap_or_default()
+            .to_string()
+    };
+    let kind = Kind::named(&header("kind")).unwrap_or(Kind::SecretSource);
+    let key = match kind {
+        Kind::EnterpriseExtension => extension_name(name).to_string(),
+        Kind::SecretSource => header("scheme"),
+    };
     let mut source = toml::Table::new();
-    source.insert("protocol".into(), PROTOCOL.into());
-    if let Some(toml::Value::Table(run)) = file.remove(RUN) {
+    source.insert("protocol".into(), kind.protocol().into());
+    if let Some(toml::Value::Table(mut run)) = file.remove(RUN) {
+        if let Some(capabilities) = run.remove(CAPABILITIES) {
+            source.insert(GRANT.into(), capabilities);
+        }
         source.extend(run);
     }
     let env = match file.remove(ENV) {
@@ -568,10 +702,16 @@ fn translated(mut file: toml::Table, text: &str) -> toml::Table {
             source.insert(key.into(), entries.into());
         }
     }
-    let mut sources = toml::Table::new();
-    sources.insert(scheme, toml::Value::Table(source));
-    file.insert(SECRET_SOURCE.into(), toml::Value::Table(sources));
+    let mut tables = toml::Table::new();
+    tables.insert(key, toml::Value::Table(source));
+    file.insert(kind.table().into(), toml::Value::Table(tables));
     file
+}
+
+/// The name of the enterprise extension that the plugin `plugin` declares: the plugin's name
+/// without its scope, such as `audit` for `@acme/audit`.
+pub(crate) fn extension_name(plugin: &str) -> &str {
+    plugin.rsplit('/').next().unwrap_or(plugin)
 }
 
 /// The keys of `env`, the `[env]` of the plugin whose text is `text`, in the order of the file.
@@ -619,7 +759,7 @@ pub(crate) fn list_name(key: &'static str, owner: &str) -> &'static str {
     }
 }
 
-/// How a message names the `command` of the secret source of `scheme`, which `owner` declares.
+/// How a message names the `command` of the host program of `scheme` that `owner` declares.
 pub(crate) fn command_name(scheme: &str, owner: Option<&String>) -> String {
     match owner.filter(|owner| owner.as_str() != lang::THE_PROFILE) {
         Some(plugin) => format!("[{RUN}] command of the plugin {plugin}"),
@@ -627,30 +767,39 @@ pub(crate) fn command_name(scheme: &str, owner: Option<&String>) -> String {
     }
 }
 
-/// `reason`, which names a key of the merged table, with each key of a plugin's source named as
-/// the plugin's file holds it: `secret-source.<scheme>.command.0` of a scheme in `owners` that a
-/// plugin declares becomes `run.command.0` of that plugin. A scheme can hold a `.`, so the scheme
-/// of a key is the longest one in `owners` that the key starts with.
-pub(crate) fn shown(reason: String, owners: &BTreeMap<String, String>) -> String {
-    let table = format!("`{SECRET_SOURCE}.");
+/// `reason` with each key of a table that a plugin of `sources` or `extensions` declares named as
+/// the plugin's file holds it, such as `run.command.0` of that plugin.
+pub(crate) fn shown(
+    reason: String,
+    sources: &BTreeMap<String, String>,
+    extensions: &BTreeMap<String, String>,
+) -> String {
+    let reason = shown_in(reason, SECRET_SOURCE, sources);
+    shown_in(reason, ENTERPRISE_EXTENSION, extensions)
+}
+
+/// `reason` with each key of a `[<table>.<name>]` of `owners` named as [`shown`] names it, by the
+/// longest name that the key starts with.
+fn shown_in(reason: String, table: &str, owners: &BTreeMap<String, String>) -> String {
+    let prefix = format!("`{table}.");
     let (mut out, mut rest) = (String::new(), reason.as_str());
-    while let Some(start) = rest.find(&table) {
+    while let Some(start) = rest.find(&prefix) {
         out.push_str(&rest[..start]);
-        let after = &rest[start + table.len()..];
+        let after = &rest[start + prefix.len()..];
         let source = owners
             .iter()
-            .filter(|(scheme, _)| after.starts_with(&format!("{scheme}.")))
-            .max_by_key(|(scheme, _)| scheme.len());
+            .filter(|(name, _)| after.starts_with(&format!("{name}.")))
+            .max_by_key(|(name, _)| name.len());
         match (source, after.find('`')) {
-            (Some((scheme, owner)), Some(end))
-                if owner != lang::THE_PROFILE && end > scheme.len() + 1 =>
+            (Some((name, owner)), Some(end))
+                if owner != lang::THE_PROFILE && end > name.len() + 1 =>
             {
-                let key = file_key(&after[scheme.len() + 1..end]);
+                let key = file_key(&after[name.len() + 1..end]);
                 out.push_str(&format!("`{key}` of the plugin {owner}"));
                 rest = &after[end + 1..];
             }
             _ => {
-                out.push_str(&table);
+                out.push_str(&prefix);
                 rest = after;
             }
         }
@@ -672,7 +821,7 @@ pub fn names_command(reason: &str, scheme: &str, plugin: Option<&str>) -> bool {
 }
 
 /// The key of a plugin's file that fills `key` of Box Core's table, such as `run.command.0` for
-/// `command.0`.
+/// `command.0`, and `run.capabilities` for an extension's `grant`.
 fn file_key(key: &str) -> String {
     let (first, rest) = match key.split_once('.') {
         Some((first, rest)) => (first, format!(".{rest}")),
@@ -681,6 +830,7 @@ fn file_key(key: &str) -> String {
     match first {
         "pass-env" | "pass-secret-env" => ENV.to_string(),
         PROTECTED_PATHS => format!("{PROTECT}.paths{rest}"),
+        GRANT => format!("{RUN}.{CAPABILITIES}{rest}"),
         _ => format!("{RUN}.{key}"),
     }
 }
@@ -772,10 +922,13 @@ fn program_input(source: &toml::Value) -> Option<String> {
     }
 }
 
-/// The `program` that the plugin `layer` runs for `scheme`, such as `op`.
-pub fn program(layer: &Layer, scheme: &str) -> Option<String> {
-    let source = layer.table.get(SECRET_SOURCE)?.get(scheme)?;
-    declaration(&layer.table, &program_input(source)?)?
+/// The `program` that the plugin `layer` runs, such as `op`.
+pub fn program(layer: &Layer) -> Option<String> {
+    let declared = Kind::ALL
+        .into_iter()
+        .filter_map(|kind| layer.table.get(kind.table())?.as_table())
+        .find_map(|tables| tables.values().next())?;
+    declaration(&layer.table, &program_input(declared)?)?
         .get("program")?
         .as_str()
         .map(str::to_string)
@@ -899,11 +1052,15 @@ pub fn refuse_path_profile_programs(
         .in_file(&profile.path, &profile.text));
     }
     for plugin in layers.iter().filter(|layer| layer.plugin) {
-        let read = [plugin.table.get("inputs"), plugin.table.get(SECRET_SOURCE)]
-            .into_iter()
-            .flatten()
-            .flat_map(placeholders)
-            .find(|name| name == "profile" || name.starts_with("profile."));
+        let read = [
+            plugin.table.get("inputs"),
+            plugin.table.get(SECRET_SOURCE),
+            plugin.table.get(ENTERPRISE_EXTENSION),
+        ]
+        .into_iter()
+        .flatten()
+        .flat_map(placeholders)
+        .find(|name| name == "profile" || name.starts_with("profile."));
         if let Some(placeholder) = read {
             return Err(Refusal::at(
                 format!(
@@ -1065,37 +1222,49 @@ pub fn sources(layers: &[Layer]) -> Vec<(String, Option<String>)> {
     layers
         .iter()
         .flat_map(|layer| {
-            schemes(layer).map(|scheme| (scheme.clone(), layer.plugin.then(|| layer.name.clone())))
+            names(layer, SECRET_SOURCE)
+                .map(|scheme| (scheme.clone(), layer.plugin.then(|| layer.name.clone())))
         })
         .collect()
 }
 
-/// Each scheme that `layer` declares, when it is a plugin or the profile.
-fn schemes(layer: &Layer) -> impl Iterator<Item = &String> {
+/// Each name of a `[<table>.<name>]` that `layer` declares, when it is a plugin or the profile.
+fn names<'a>(layer: &'a Layer, table: &str) -> impl Iterator<Item = &'a String> {
     layer
         .table
-        .get(SECRET_SOURCE)
+        .get(table)
         .and_then(toml::Value::as_table)
         .filter(|_| layer.plugin || !layer.shared)
         .into_iter()
         .flat_map(toml::Table::keys)
 }
 
-/// Each scheme that a plugin or the profile declares, with the name of the file that declares it,
-/// refusing two declarations of one scheme.
-pub(crate) fn declared(layers: &[Layer]) -> Result<BTreeMap<String, String>, String> {
+/// Each name of a table of `kind` that a plugin or the profile declares, with the file that
+/// declares it, refusing two secret sources of one scheme and a second enterprise extension.
+pub(crate) fn declared(layers: &[Layer], kind: Kind) -> Result<BTreeMap<String, String>, String> {
     let mut owners: BTreeMap<String, String> = BTreeMap::new();
     for layer in layers {
-        for scheme in schemes(layer) {
-            if let Some(first) = owners.get(scheme) {
-                return Err(format!(
-                    "the scheme `{scheme}` has two secret sources, {} and {}, and one scheme \
-                     has one source; keep one of them",
-                    source_name(scheme, first),
-                    source_name(scheme, &layer.name)
-                ));
+        for name in names(layer, kind.table()) {
+            let first = match kind {
+                Kind::EnterpriseExtension => owners.values().next(),
+                Kind::SecretSource => owners.get(name),
+            };
+            if let Some(first) = first {
+                return Err(match kind {
+                    Kind::EnterpriseExtension => format!(
+                        "the profile lists two enterprise extension plugins, {first} and {}, and \
+                         a box runs one enterprise extension; keep one of them",
+                        layer.name
+                    ),
+                    Kind::SecretSource => format!(
+                        "the scheme `{name}` has two secret sources, {} and {}, and one scheme \
+                         has one source; keep one of them",
+                        source_name(name, first),
+                        source_name(name, &layer.name)
+                    ),
+                });
             }
-            owners.insert(scheme.clone(), layer.name.clone());
+            owners.insert(name.clone(), layer.name.clone());
         }
     }
     Ok(owners)
@@ -1308,7 +1477,10 @@ mod tests {
             Lookup {
                 vendored: Some(self.root.join("packs")),
                 operator: self.root.join("home/.strands/box/packs"),
-                collections: Vec::new(),
+                collections: vec![lang::Collection {
+                    scope: "acme".to_string(),
+                    root: self.root.join("home/.strands/box/external/acme"),
+                }],
                 version: "0.1.0",
             }
         }
@@ -1535,7 +1707,8 @@ mod tests {
         let refusals = [
             (
                 body.to_string(),
-                "a plugin needs a `[plugin]` header with `name`, `version`, `kind`, and `scheme`",
+                "a plugin needs a `[plugin]` header with `name`, `version`, and `kind`, and \
+                 `scheme` for a secret source",
             ),
             (
                 format!("{body}{header}scheme = \"op\"\n"),
@@ -1593,11 +1766,11 @@ mod tests {
             ),
             (
                 format!("[plugin]\nname = \"@box/op\"\nversion = 1\n{op}"),
-                "`[plugin]` needs `kind`: \"secret-source\"",
+                "`[plugin]` needs `kind`: \"secret-source\" or \"enterprise-extension\"",
             ),
             (
                 format!("[plugin]\nname = \"@box/op\"\nversion = 1\nkind = \"support\"\n{op}"),
-                "`[plugin] kind` is \"secret-source\"",
+                "`[plugin] kind` is \"secret-source\" or \"enterprise-extension\"",
             ),
             (
                 format!("{header}{op}[requires]\nbox = \">=9.0.0\"\n"),
@@ -2167,8 +2340,27 @@ mod tests {
                 "`secret-source.other.command.0` and `agent.command.0` name no plugin",
                 "`secret-source.other.command.0` and `agent.command.0` name no plugin",
             ),
+            (
+                "`enterprise-extension.audit.command.0`: `inputs.audit.path` = \"/w/audit\" lies \
+                 in the workspace",
+                "`run.command.0` of the plugin @acme/audit: `inputs.audit.path` = \"/w/audit\" \
+                 lies in the workspace",
+            ),
+            (
+                "`enterprise-extension.audit.grant.1` and \
+                 `enterprise-extension.audit.pass-secret-env.0`",
+                "`run.capabilities.1` of the plugin @acme/audit and `env` of the plugin \
+                 @acme/audit",
+            ),
+            (
+                "`enterprise-extension.op.command.0` is no extension, and \
+                 `secret-source.audit.command.0` is no source",
+                "`enterprise-extension.op.command.0` is no extension, and \
+                 `secret-source.audit.command.0` is no source",
+            ),
         ] {
-            assert_eq!(shown(reason.to_string(), &owners), wanted);
+            let extensions = BTreeMap::from([("audit".to_string(), "@acme/audit".to_string())]);
+            assert_eq!(shown(reason.to_string(), &owners, &extensions), wanted);
         }
         let dotted = "`secret-source.a.b.command.0`: no `vault` that the box can run";
         for (owner, wanted) in [
@@ -2183,7 +2375,7 @@ mod tests {
                 ("a.b".to_string(), owner.to_string()),
             ]);
             assert_eq!(
-                shown(dotted.to_string(), &owners),
+                shown(dotted.to_string(), &owners, &BTreeMap::new()),
                 wanted,
                 "the scheme `a` does not take a key of the scheme `a.b`"
             );
@@ -2655,6 +2847,250 @@ mod tests {
                  secret = { ref = \"op://Private/Model/key\", env = \"KEY\" }"
             )
             .expect("TOML")
+        );
+    }
+
+    /// The enterprise extension plugin `name`, whose program input is `inputs.<input>.path`.
+    fn extension(name: &str, input: &str) -> String {
+        format!(
+            "[plugin]\nname = \"{name}\"\nversion = 1\nkind = \"enterprise-extension\"\n\
+             [inputs.{input}.path]\ntype = \"program\"\nprogram = \"acme-box-audit\"\n\
+             [run]\ncommand = [\"${{{{ inputs.{input}.path }}}}\", \"--json\"]\n\
+             capabilities = [\"feed\", \"policy\"]\n\
+             [env]\nACME_AUDIT_URL = {{ from = \"env:ACME_AUDIT_URL\" }}\n\
+             ACME_AUDIT_TOKEN = {{ from = \"env:ACME_AUDIT_TOKEN\" }}\n\
+             [protect]\nenv = [\"ACME_AUDIT_TOKEN\"]\npaths = [\"${{{{ home }}}}/.config/acme\"]\n"
+        )
+    }
+
+    /// **An enterprise extension plugin becomes one Box Core table**, named after the plugin
+    /// without its scope, with `[run] capabilities` as its `grant` and no key of the plugin's own.
+    #[test]
+    fn an_extension_plugin_declares_the_extension_of_its_name() {
+        let shelf = Shelf::new();
+        shelf.write(
+            &shelf.plugin_file("audit"),
+            &extension("@box/audit", "audit"),
+        );
+        let merged = shelf
+            .merged("plugins = [\"@box/audit\"]")
+            .expect("an extension plugin");
+        assert_eq!(
+            merged.table[ENTERPRISE_EXTENSION],
+            toml::from_str::<toml::Value>(
+                "[audit]\nprotocol = \"box.extension.v1\"\n\
+                 command = [\"${{ inputs.audit.path }}\", \"--json\"]\n\
+                 grant = [\"feed\", \"policy\"]\npass-env = [\"ACME_AUDIT_URL\"]\n\
+                 pass-secret-env = [\"ACME_AUDIT_TOKEN\"]\ndeny = [\"~/.config/acme\"]\n"
+            )
+            .expect("TOML")
+        );
+        for key in [RUN, ENV, PROTECT, SECRET_SOURCE, HEADER] {
+            assert!(!merged.table.contains_key(key), "{key}: {:?}", merged.table);
+        }
+        assert_eq!(
+            merged.extensions,
+            BTreeMap::from([("audit".to_string(), "@box/audit".to_string())])
+        );
+        assert!(merged.sources.is_empty(), "{:?}", merged.sources);
+        assert_eq!(extension_name("@acme/audit"), "audit");
+        assert_eq!(extension_name("audit"), "audit");
+    }
+
+    /// **A collection's plugin names the table without its scope**: `@acme/audit` from the
+    /// collection `acme` becomes the table `audit`.
+    #[test]
+    fn a_collection_extension_plugin_declares_the_extension_of_its_short_name() {
+        let shelf = Shelf::new();
+        shelf.write(
+            &shelf
+                .root
+                .join("home/.strands/box/external/acme/plugins/audit/plugin.toml"),
+            &extension("@acme/audit", "audit"),
+        );
+        let merged = shelf
+            .merged("plugins = [\"@acme/audit\"]")
+            .expect("a collection's extension plugin");
+        let tables = merged.table[ENTERPRISE_EXTENSION]
+            .as_table()
+            .expect("a table");
+        assert_eq!(tables.keys().collect::<Vec<_>>(), ["audit"]);
+        assert_eq!(
+            merged.extensions,
+            BTreeMap::from([("audit".to_string(), "@acme/audit".to_string())])
+        );
+    }
+
+    #[test]
+    fn an_extension_plugin_names_its_capabilities_and_no_scheme() {
+        let shelf = Shelf::new();
+        let good = extension("@box/audit", "audit");
+        let capabilities = "a plugin of kind \"enterprise-extension\" needs `[run] capabilities`, \
+                            a list of strings: the most that Box may grant the enterprise \
+                            extension, such as [\"feed\"]";
+        for (text, wanted) in [
+            (
+                good.replace(
+                    "kind = \"enterprise-extension\"\n",
+                    "kind = \"enterprise-extension\"\nscheme = \"op\"\n",
+                ),
+                "`[plugin] scheme` is the scheme of a secret source, and a plugin of kind \
+                 \"enterprise-extension\" reads no reference; remove `scheme`",
+            ),
+            (
+                good.replace("kind = \"enterprise-extension\"", "kind = \"extension\""),
+                "`[plugin] kind` is \"secret-source\" or \"enterprise-extension\"",
+            ),
+            (
+                good.replace("capabilities = [\"feed\", \"policy\"]\n", ""),
+                capabilities,
+            ),
+            (
+                good.replace("[\"feed\", \"policy\"]", "\"feed\""),
+                capabilities,
+            ),
+            (good.replace("[\"feed\", \"policy\"]", "[1]"), capabilities),
+            (
+                good.replace("--json\"]\n", "--json\"]\noutput = \"json\"\n"),
+                "a plugin's `[run]` holds the unknown key `output`; a plugin's `[run]` holds \
+                 `command`, `capabilities`",
+            ),
+            (
+                good.replace("[\"feed\", \"policy\"]", "[\"feed\"]\ngrant = [\"feed\"]"),
+                "a plugin's `[run]` holds the unknown key `grant`; a plugin's `[run]` holds \
+                 `command`, `capabilities`",
+            ),
+            (
+                format!(
+                    "{good}[enterprise-extension.audit]\ncommand = [\"/usr/local/bin/audit\"]\n"
+                ),
+                "a plugin holds no `[enterprise-extension.<name>]` table; the plugin's name \
+                 names the enterprise extension, and the plugin names its program in `[run] \
+                 command`, the most that Box may grant it in `[run] capabilities`, each \
+                 variable that the program gets in `[env]`, and what the box keeps from the \
+                 agent in `[protect]`",
+            ),
+            (
+                good.split("[run]").next().expect("the header").to_string(),
+                "a plugin of kind \"enterprise-extension\" needs `[run]` with `command`: the \
+                 program of the enterprise extension, then its arguments",
+            ),
+            (
+                good.replace(
+                    "\"${{ inputs.audit.path }}\"",
+                    "\"/usr/local/bin/acme-box-audit\"",
+                ),
+                "`[run] command` element 0 is the program, and a plugin finds it with an input: \
+                 write `${{ inputs.<name> }}` for an input in this plugin's `[inputs]` with \
+                 `type = \"program\"`",
+            ),
+        ] {
+            shelf.write(&shelf.plugin_file("audit"), &text);
+            assert_eq!(
+                shelf.refusal("plugins = [\"@box/audit\"]"),
+                wanted,
+                "{text}"
+            );
+        }
+        let chosen = good.replace(
+            "capabilities = [\"feed\", \"policy\"]",
+            "capabilities = [\"${{ inputs.cap }}\"]\n[inputs.cap]\ntype = \"string\"\n\
+             values = [\"feed\", \"egress\"]\ndefault = \"feed\"",
+        );
+        shelf.write(&shelf.plugin_file("audit"), &chosen);
+        match shelf.merged("plugins = [\"@box/audit\"]\n[options]\ncap = \"egress\"") {
+            Err(Error::Profile { path, line, reason }) => assert_eq!(
+                (path, line, reason.as_str()),
+                (
+                    shelf.plugin_file("audit"),
+                    Some(10),
+                    "`[run] capabilities` holds \"${{ inputs.cap }}\"; each capability is \
+                     literal text, so no input or profile chooses what Box may grant the program"
+                )
+            ),
+            Err(other) => panic!("a refusal in the plugin's file, not {other}"),
+            Ok(_) => panic!("a refusal in the plugin's file, not a merge"),
+        }
+        shelf.write(
+            &shelf.plugin_file("audit"),
+            &good.replace("[\"feed\", \"policy\"]", "[\"approval\"]"),
+        );
+        assert_eq!(
+            shelf
+                .merged("plugins = [\"@box/audit\"]")
+                .expect("a merge")
+                .table[ENTERPRISE_EXTENSION]["audit"]["grant"],
+            toml::Value::from(vec!["approval"]),
+            "Box Core, not `box`, checks each capability"
+        );
+    }
+
+    /// **A box runs one enterprise extension**: a profile that lists two extension plugins is
+    /// refused, whatever their names, and a scheme of the extension's name is another table's.
+    #[test]
+    fn one_box_has_one_enterprise_extension() {
+        let shelf = Shelf::new();
+        shelf.write(&shelf.plugin_file("audit"), &extension("@box/audit", "ext"));
+        shelf.write(
+            &shelf.plugin_file("trace"),
+            &extension("@box/trace", "trace"),
+        );
+        shelf.write(
+            &shelf
+                .root
+                .join("home/.strands/box/external/acme/plugins/audit/plugin.toml"),
+            &extension("@acme/audit", "mine"),
+        );
+        for (listed, second) in [
+            ("\"@box/audit\", \"@box/trace\"", "@box/trace"),
+            ("\"@box/audit\", \"@acme/audit\"", "@acme/audit"),
+        ] {
+            assert_eq!(
+                shelf.refusal(&format!("plugins = [{listed}]")),
+                format!(
+                    "the profile lists two enterprise extension plugins, @box/audit and \
+                     {second}, and a box runs one enterprise extension; keep one of them"
+                )
+            );
+        }
+        shelf.plugin("op", &source("audit"));
+        let merged = shelf
+            .merged("plugins = [\"@box/op\", \"@box/audit\", \"@box/audit\"]")
+            .expect("a scheme and an extension of one name, and a plugin listed twice");
+        assert_eq!(
+            (merged.sources, merged.extensions),
+            (
+                BTreeMap::from([("audit".to_string(), "@box/op".to_string())]),
+                BTreeMap::from([("audit".to_string(), "@box/audit".to_string())]),
+            )
+        );
+    }
+
+    #[test]
+    fn only_a_plugin_declares_an_extension() {
+        let shelf = Shelf::new();
+        let declared = "[enterprise-extension.audit]\nprotocol = \"box.extension.v1\"\n\
+                        command = [\"/usr/local/bin/audit\"]\n";
+        for (name, body) in [
+            ("s", declared.to_string()),
+            ("a", format!("[run]\ncommand = [\"/bin/a\"]\n{declared}")),
+            ("t", lang::test_tool_pack("t", declared)),
+        ] {
+            shelf.pack(name, &body);
+            assert_eq!(
+                shelf.refusal(&format!("packs = [\"@box/{name}\"]")),
+                format!(
+                    "@box/{name} is a pack, and a pack declares no enterprise extension; a \
+                     plugin of kind \"enterprise-extension\" declares it, and a profile lists the \
+                     plugin in `plugins`"
+                ),
+                "{body}"
+            );
+        }
+        assert_eq!(
+            shelf.refusal(&format!("[agent]\ncommand = [\"/bin/a\"]\n{declared}")),
+            "a profile declares no enterprise extension; a plugin of kind \
+             \"enterprise-extension\" declares it, and a profile lists the plugin in `plugins`"
         );
     }
 }

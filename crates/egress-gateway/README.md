@@ -15,26 +15,29 @@ operators inspecting egress decisions.
 
 ## Public Interface
 
-The crate root is the complete public API — 42 names, 36 unconditional and 6
+The crate root is the complete public API — 60 names, 52 unconditional and 8
 behind the `tls-intercept` feature:
 
 | Area | Items |
 |---|---|
 | Audit values | `AuditDecision`, `EgressDecision`, `RequestId` |
 | Boundary values | `HeaderMap`, `InterceptedRequest`, `InterceptedResponse`, `Mutation`, `MutationTarget`, `Target` |
+| Context headers | `ContextCapability`, `ContextEdits`, `KeyedDigest`, `refused_context_header` |
 | Credential mutators | `CapabilitySet`, `CredentialCapability` |
 | Host spelling | `is_bindable_host`, `normalize_host` |
 | Effect lifecycle | `EffectAttempt`, `EffectInterceptor`, `EffectOutcome`, `EffectPermit`, `McpFrame`, `McpListReply`, `McpSource`, `ReplyObserver` |
+| Approval hold | `ApprovalGate`, `ApprovalTicket`, `ApprovalVerdict`, `ApprovalWait`, `Claim`, `HeldEffect` |
 | Remote MCP | `McpTarget`, `McpTargetIdentity`, `canonicalize_mcp_frame`, `mcp_denial_response`, `refuse_duplicate_mcp_keys` |
 | Audit seam | `Emitter`, `StubEmitter` |
 | Exchange tap | `ExchangeTap`, `ExchangeObserver`, `TappedRequest`, `ExchangeOutcome` |
+| Protocol view | `ProtocolView`, `RequestParts`, `HttpProtocol`, `BodyState`, `JsonEnvelope`, `OperationDirectory`, `Lookup` |
 | Errors | `PROXY_ORIGIN_HEADER`, `PROXY_ORIGIN_VALUE`, `ProxyError`, `Result` |
-| Default adapter | `BackendDial`, `HostRoots`, `MitmConfig`, `MitmHandle`, `MitmInterceptor`, `ResponseLimits` |
+| Default adapter | `BackendDial`, `BodyDigestKey`, `HostRoots`, `MitmConfig`, `MitmHandle`, `MitmInterceptor`, `ResponseLimits` |
 
 `AuditDecision` is the one renamed export: the item is `audit::Decision`.
 
-The default adapter items are available with the default-on `tls-intercept`
-feature.
+The default adapter items and `KeyedDigest` are available with the default-on
+`tls-intercept` feature.
 
 ## Authorization
 
@@ -60,19 +63,45 @@ pub trait ReplyObserver: Send {
 }
 ```
 
+An interceptor can hold a request for an approver: its `claim` answers `Claim::Held` with a
+`HeldEffect`, decided once. The gateway waits for the interceptor's `approval_gate` on that
+connection's own task, ends the wait at the ticket's time to live or when the workload leaves, and
+calls `HeldEffect::resolve` once with the `ApprovalVerdict`. Nothing reaches the upstream before
+`resolve` grants a permit. With no gate, the verdict is `Unavailable` at once.
+
 The seam speaks `std::io::Result`, not `ProxyError`. There are three attempt
 kinds, and the proxy presents each one immediately before its effect:
 
 | Attempt | Fields | Reported when |
 |---|---|---|
 | `EffectAttempt::Connect` | `host`, `port`, `address`, `http_visibility` | before one upstream socket opens, once per pinned address |
-| `EffectAttempt::HttpRequest` | `host`, `port`, `method`, `path`, `body_bytes`, `intercepted`, `mcp`, `mcp_source`, `websocket` | after the request is serialized, before it is written |
+| `EffectAttempt::HttpRequest` | `host`, `port`, `method`, `path`, `body_bytes`, `intercepted`, `mcp`, `mcp_source`, `websocket`, `protocol` | after the request is serialized, before it is written |
 | `EffectAttempt::ResponseRelease` | `host`, `port`, `method`, `path`, `status` | after header controls and required catalog capture, before the workload receives bytes |
 
 HTTP routing fields carry no credential header or body content. `path` excludes the
 query string and is the path the workload sent, captured before any credential
 edit. `HttpRequest::body_bytes` is the complete request body length. Response release requires
 no upfront body length.
+
+`HttpRequest::protocol` is the request's `ProtocolView`, built before any capability edits the
+request, and `None` only for a WebSocket handshake. `ProtocolView::classify` reads the service and
+operation from `X-Amz-Target`, a Smithy RPC CBOR path, an `Action`, and, on a destination that
+`MitmConfig::envelopes` matches, the members its `JsonEnvelope` names in a JSON object body. Its
+`BodyState` says whether the body reads in that protocol's format. The gateway adds the
+HMAC-SHA-256 of a named call's body under `MitmConfig::body_digest_key` (a `BodyDigestKey`, whose
+`Debug` prints no key byte). A view whose `ambiguity` is set names two calls, and the gateway
+refuses it with 400 before any effect; [the refused calls](../../docs/user/policy/actions.md#refused-calls)
+list each case. An envelope destination's body never streams.
+
+`EffectInterceptor::operations` returns the operations the run declared on one request's routes
+(from `MitmConfig::routes`) as an `OperationDirectory`; the default is none. The gateway passes it to
+`ProtocolView::classify_declared`, so a declaration applies only on its own routes. The view also
+reads a REST JSON operation by its declared method and URI template (`HttpProtocol::RestJson`),
+names the declared service the request answers to (`declared_service`), and keeps a typed
+operation's `input`, which the policy adapter strips of `@sensitive` members before any rule reads
+it; `Debug` prints no input. A call a declaration answers to only as a lenient server reads it
+(`Lookup::Unsure`) names the route's declared services (`unread_services`), and one two
+declarations answer to (`Lookup::Ambiguous`) is refused with 400.
 
 For an MCP request, `HttpRequest::mcp_source` identifies the HTTP method, upstream scheme, host, port,
 and the forwarded path and query after credential edits and any backend prefix. Backend routing and
@@ -245,7 +274,7 @@ fn start() -> egress_gateway::Result<MitmHandle> {
 
 `EffectAttempt` is `#[non_exhaustive]`, so an implementation needs a wildcard arm.
 
-`MitmConfig` has fourteen fields:
+`MitmConfig` has sixteen fields:
 
 | Field | Type | Default |
 |---|---|---|
@@ -263,6 +292,10 @@ fn start() -> egress_gateway::Result<MitmHandle> {
 | `backends` | `Vec<(DestinationPattern, BackendDial)>` | empty |
 | `upgrade_http` | `Vec<String>` | empty |
 | `exchange_tap` | `Option<Arc<dyn ExchangeTap>>` | `None` |
+| `context` | `Option<Arc<dyn ContextCapability>>` | `None` |
+| `envelopes` | `Vec<(DestinationPattern, JsonEnvelope)>` | empty |
+| `body_digest_key` | `Option<BodyDigestKey>` | `None` (no body is digested) |
+| `routes` | `Vec<(DestinationPattern, String)>` | empty (no declared operation is identified) |
 
 `unix_socket_path` selects the transport. `None` binds a localhost `TcpListener`
 at `bind_addr`; `Some(path)` binds only a `UnixListener`, at mode `0600`, and
@@ -310,6 +343,16 @@ as the workload sent it, before any capability edit, without `authorization`,
 capability edits, and with at most 1 MiB of body, once its effect is claimed; then, once the response's release is claimed, an
 `ExchangeObserver` gets the response head, each body chunk after redaction, and the
 `ExchangeOutcome`. Every call must return without waiting.
+
+`context` is asked once per request, after the `exchange_tap` copy, with the target the workload
+named and the backend a route re-routes it to. `ContextCapability::on_request` returns
+`ContextEdits`: header strips, header sets whose values are `credentials::Secret`s, the routes that
+matched, and a note for the allow decision; or the reason the request is refused, which answers
+`403` and becomes the decision's reason. The edits pass the credentials' fold before their
+signature, so a header both edit refuses the request, and each set value is scrubbed from the
+response. The gateway refuses an edit of a name `refused_context_header` reserves, a set on a
+re-routed request, and a set on a plaintext leg unless it goes to `host.box.internal` and every
+matching route names that host exactly, with a port. A context edit never authorizes.
 
 `dns_overrides` maps a host to one address with no DNS lookup; policy decides the host before the
 map and the mapped address after it. A credential-matched plain `http://` request is refused,

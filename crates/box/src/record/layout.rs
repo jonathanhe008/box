@@ -64,6 +64,9 @@ const TELEMETRY_DIRECTORY: &str = "telemetry";
 /// The one file the default target appends to.
 const TELEMETRY_FILE: &str = "records.jsonl";
 
+/// This box's request-body digest key, below [`PRIVATE_DIRECTORY`].
+const BODY_DIGEST_KEY_FILE: &str = "body-digest.key";
+
 /// The box root's children, in the order this module creates them.
 const BOX_ROOT_CHILDREN: [&str; 4] = [
     BIN_DIRECTORY,
@@ -829,6 +832,45 @@ impl BoxRoot {
         Ok(created)
     }
 
+    /// This box's request-body digest key: 32 random bytes drawn on the first run and kept as 64
+    /// hex characters for every later one, so one body digests alike across runs of one box.
+    pub(crate) fn body_digest_key(&self) -> Result<egress_gateway::BodyDigestKey, BoxError> {
+        let path = self.private_directory().join(BODY_DIGEST_KEY_FILE);
+        let failed = |reason: String| LayoutError::BodyDigestKey {
+            path: path.clone(),
+            reason,
+        };
+        if let Some(file) = self.open_private_state_file(&path, false)? {
+            let mut stored = read_file_to_string(file)
+                .map_err(|source| failed(format!("cannot read it: {source}")))?
+                .into_bytes();
+            let key = decode_body_digest_key(&stored);
+            wipe(&mut stored);
+            let mut key = key.ok_or_else(|| {
+                failed(format!(
+                    "it is not 64 hex characters; delete it to draw a new key on the next run, \
+                     after which a body's digest no longer matches the one earlier records state \
+                     ({})",
+                    path.display()
+                ))
+            })?;
+            let digest_key = egress_gateway::BodyDigestKey::new(&key);
+            wipe(&mut key);
+            return Ok(digest_key);
+        }
+        let mut key = [0_u8; 32];
+        std::fs::File::open("/dev/urandom")
+            .and_then(|mut source| source.read_exact(&mut key))
+            .map_err(|source| failed(format!("cannot draw it: {source}")))?;
+        let hex: String = key.iter().map(|byte| format!("{byte:02x}")).collect();
+        let written = self.write_private_file(&path, &hex, 0o600);
+        wipe(&mut hex.into_bytes());
+        let digest_key = egress_gateway::BodyDigestKey::new(&key);
+        wipe(&mut key);
+        written?;
+        Ok(digest_key)
+    }
+
     /// This box's live record: the port it is served on, while it is loaded.
     pub(crate) fn live_record(&self) -> PathBuf {
         self.private_directory().join(LIVE_FILE)
@@ -1506,6 +1548,30 @@ fn write_private_opened_file(
         source,
     })?;
     Ok(file)
+}
+
+/// The 32 bytes a stored body digest key's 64 hex characters spell, if they do.
+fn decode_body_digest_key(stored: &[u8]) -> Option<[u8; 32]> {
+    if stored.len() != 64 {
+        return None;
+    }
+    let digit = |byte: u8| {
+        (byte as char)
+            .to_digit(16)
+            .and_then(|d| u8::try_from(d).ok())
+    };
+    let mut key = [0_u8; 32];
+    let (pairs, _) = stored.as_chunks::<2>();
+    for (byte, pair) in key.iter_mut().zip(pairs) {
+        *byte = (digit(pair[0])? << 4) | digit(pair[1])?;
+    }
+    Some(key)
+}
+
+/// Overwrite key material before it is freed, so no copy outlives its use.
+fn wipe(bytes: &mut [u8]) {
+    bytes.fill(0);
+    std::hint::black_box(bytes);
 }
 
 fn box_error_as_io(error: BoxError) -> std::io::Error {
@@ -3631,6 +3697,49 @@ pub(crate) mod testing {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// **One box digests one body alike on every run, and two boxes digest it apart**: the key
+    /// is drawn once, kept private, and differs per box.
+    #[test]
+    fn a_body_digest_key_is_one_boxs_own_and_kept_across_runs() {
+        let home = tempfile::tempdir().expect("operator home");
+        let one = testing::box_root(home.path(), "one");
+        let two = testing::box_root(home.path(), "two");
+        let body = br#"{"Operation":"CancelOrder","Input":{"orderId":"ORD-1"}}"#;
+        let digest = |root: &BoxRoot| root.body_digest_key().expect("the key opens").digest(body);
+        let first = digest(&one);
+        assert_eq!(digest(&one), first, "one box digests one body alike");
+        assert_ne!(digest(&two), first, "two boxes digest one body apart");
+        let path = one.private_directory().join(BODY_DIGEST_KEY_FILE);
+        let metadata = std::fs::metadata(&path).expect("the key is a file");
+        assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+        assert_eq!(metadata.len(), 64, "32 bytes as hex");
+        let leftovers: Vec<_> = std::fs::read_dir(one.private_directory())
+            .expect("the private directory lists")
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "no staging file is left: {leftovers:?}"
+        );
+        // A malformed key names the key file, not an unsafe directory; a signed digit is no hex.
+        for stored in ["short".to_string(), format!("+f{}", "0".repeat(62))] {
+            std::fs::write(&path, &stored).expect("rewrite the key");
+            let refusal = one
+                .body_digest_key()
+                .expect_err("a key that is not 64 hex characters is refused")
+                .to_string();
+            assert!(
+                refusal.contains("body digest key")
+                    && refusal.contains("delete")
+                    && !refusal.contains("unsafe box directory"),
+                "{refusal}"
+            );
+        }
+        std::fs::remove_file(&path).expect("delete the key");
+        assert_ne!(digest(&one), first, "a deleted key is drawn anew");
+    }
 
     fn valid_record(layout: &BoxRoot) -> String {
         valid_record_at(

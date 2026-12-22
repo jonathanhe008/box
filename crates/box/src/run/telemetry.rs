@@ -88,10 +88,16 @@ impl PolicyIdentity {
         self
     }
 
-    /// The `policy_installed` record for these sources, stating how their verdicts apply.
-    pub(crate) fn installed(&self, enforcement: &'static str) -> ControlRecord {
+    /// The `policy_installed` record for these sources, stating how their verdicts apply and
+    /// naming each `log_only` rule.
+    pub(crate) fn installed(
+        &self,
+        enforcement: &'static str,
+        log_only: Vec<String>,
+    ) -> ControlRecord {
         let record = ControlRecord::completed(ControlOperation::PolicyInstalled, &self.subject)
-            .enforcing(enforcement);
+            .enforcing(enforcement)
+            .logging_only(log_only);
         match &self.digest {
             Some(digest) => record.digested(digest),
             None => record,
@@ -102,6 +108,33 @@ impl PolicyIdentity {
     pub(crate) fn refused(&self, reason: &str) -> ControlRecord {
         ControlRecord::refused(ControlOperation::PolicyRefused, &self.subject, reason)
     }
+}
+
+/// Disclose each rule an enforcing box logs instead of enforcing, by its `@id` or engine id.
+pub(crate) fn write_log_only_rules_disclosure(
+    enforcement: &str,
+    rules: &[String],
+    mut output: impl io::Write,
+) -> io::Result<()> {
+    if enforcement == "log_only" || rules.is_empty() {
+        return Ok(());
+    }
+    let named: String = rules
+        .iter()
+        .map(|rule| {
+            rule.chars()
+                .flat_map(char::escape_default)
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    ::diagnostics::diag!(
+        into output,
+        B0218,
+        "these policy rules run in log-only mode: {named}. A denial one of them determines is \
+         recorded with enforced = false, and the action goes ahead when the rest of the policy \
+         permits it."
+    )
 }
 
 /// `text`'s SHA-256 as `sha256:` and lowercase hex, which `sha256sum` prints for the same bytes.
@@ -136,6 +169,16 @@ pub(crate) struct EffectiveDecision {
     enforced: bool,
     /// Each rule log-only mode let through across the attempt's legs and gates.
     would_deny: Vec<String>,
+    /// The call an HTTP request this decision is about makes.
+    http: Option<telemetry::HttpRequestFields>,
+    /// Whether every rule in `would_deny` carries `@approve`, so enforcing would have held the call
+    /// for an approver.
+    would_approve: bool,
+    /// The approval that ended the decision.
+    approval: Option<policy::ApprovalOutcome>,
+    /// The invocation open as a held call was held, which its final decision names in place of
+    /// the one open as it is concluded: `Some(None)` when none, or several, were.
+    held_in: Option<Option<String>>,
 }
 
 /// What determined an effective decision.
@@ -160,6 +203,11 @@ pub(crate) struct ObservedDecision {
     decision: Decision,
     /// Each rule log-only mode let through across the attempt, on the observation that decides it.
     would_deny: Vec<String>,
+    /// For a declared operation's verdict, whether its model marks it read-only.
+    read_only: Option<bool>,
+    /// Whether every verdict log-only mode let through across the attempt would have waited for an
+    /// approver, on the observation that decides it.
+    would_approve: bool,
 }
 
 impl ObservedDecision {
@@ -213,51 +261,36 @@ impl EffectiveDecision {
         resource: impl Into<String>,
         decision: &Decision,
     ) -> Self {
+        let of = |rule: &RuleId, verdict, reason: Option<&DenyReason>, enforced| Self {
+            correlation: telemetry::Correlation::current(),
+            subject: None,
+            action: action.into(),
+            resource: resource.into(),
+            rule: EffectiveRule::Policy(rule.clone()),
+            verdict,
+            reason: reason.map(|reason| deny_reason(reason).to_string()),
+            cause: reason.map_or(DecisionCause::Permitted, decision_cause),
+            attribution: decision.attribution().to_vec(),
+            enforced,
+            would_deny: Vec::new(),
+            would_approve: false,
+            approval: decision.approval().cloned(),
+            held_in: None,
+            http: None,
+        };
         match decision {
             // A denial log-only mode let through keeps the policy's verdict, marked unenforced.
-            Decision::Allow {
-                rule,
-                would_deny: Some(reason),
-                ..
-            } => Self {
-                correlation: telemetry::Correlation::current(),
-                subject: None,
-                action: action.into(),
-                resource: resource.into(),
-                rule: EffectiveRule::Policy(rule.clone()),
-                verdict: EffectiveVerdict::Deny,
-                reason: Some(deny_reason(reason).to_string()),
-                cause: decision_cause(reason),
-                attribution: decision.attribution().to_vec(),
-                enforced: false,
-                would_deny: would_deny_ids([decision]),
-            },
-            Decision::Allow { rule, .. } => Self {
-                correlation: telemetry::Correlation::current(),
-                subject: None,
-                action: action.into(),
-                resource: resource.into(),
-                rule: EffectiveRule::Policy(rule.clone()),
-                verdict: EffectiveVerdict::Permit,
-                reason: None,
-                cause: DecisionCause::Permitted,
-                attribution: decision.attribution().to_vec(),
-                enforced: true,
-                would_deny: Vec::new(),
-            },
-            Decision::Deny { reason, rule, .. } => Self {
-                correlation: telemetry::Correlation::current(),
-                subject: None,
-                action: action.into(),
-                resource: resource.into(),
-                rule: EffectiveRule::Policy(rule.clone()),
-                verdict: EffectiveVerdict::Deny,
-                reason: Some(deny_reason(reason).to_string()),
-                cause: decision_cause(reason),
-                attribution: decision.attribution().to_vec(),
-                enforced: true,
-                would_deny: Vec::new(),
-            },
+            Decision::Allow { rule, .. } if decision.would_deny().is_some() => {
+                let mut effective = of(rule, EffectiveVerdict::Deny, decision.would_deny(), false);
+                effective.would_deny = would_deny_ids([decision]);
+                effective.would_approve = would_approve([decision]);
+                effective
+            }
+            // A plain permit, or one an approval reached.
+            Decision::Allow { rule, .. } => of(rule, EffectiveVerdict::Permit, None, true),
+            Decision::Deny { reason, rule, .. } => {
+                of(rule, EffectiveVerdict::Deny, Some(reason), true)
+            }
         }
     }
 
@@ -279,6 +312,10 @@ impl EffectiveDecision {
             attribution: Vec::new(),
             enforced: true,
             would_deny: Vec::new(),
+            http: None,
+            would_approve: false,
+            approval: None,
+            held_in: None,
         }
     }
 
@@ -301,6 +338,10 @@ impl EffectiveDecision {
             attribution: Vec::new(),
             enforced: true,
             would_deny: Vec::new(),
+            http: None,
+            would_approve: false,
+            approval: None,
+            held_in: None,
         }
     }
 
@@ -319,6 +360,7 @@ impl EffectiveDecision {
             determined
                 .into_iter()
                 .flat_map(|observed| observed.would_deny.clone()),
+            determined.is_some_and(|observed| observed.would_approve),
         )
     }
 
@@ -338,6 +380,7 @@ impl EffectiveDecision {
             determined
                 .into_iter()
                 .flat_map(|observed| observed.would_deny.clone()),
+            determined.is_some_and(|observed| observed.would_approve),
         )
     }
 
@@ -351,15 +394,21 @@ impl EffectiveDecision {
         reason: impl Into<String>,
     ) -> Self {
         Self::enforcement_deny(action, resource, gate, reason)
-            .with_would_deny(would_deny_ids([decision]))
+            .with_would_deny(would_deny_ids([decision]), would_approve([decision]))
     }
 
-    /// Name every rule log-only mode let through across the attempt, when there are any; a
-    /// decision keeps its own when `rules` names none.
-    pub(crate) fn with_would_deny(mut self, rules: impl IntoIterator<Item = String>) -> Self {
+    /// Name every rule log-only mode let through across the attempt, and whether every one of
+    /// them would have waited for an approver (`approvable`), when there are any; a decision keeps
+    /// its own when `rules` names none.
+    pub(crate) fn with_would_deny(
+        mut self,
+        rules: impl IntoIterator<Item = String>,
+        approvable: bool,
+    ) -> Self {
         let rules: Vec<String> = rules.into_iter().collect();
         if !rules.is_empty() {
             self.would_deny = rules;
+            self.would_approve = approvable;
         }
         self
     }
@@ -388,7 +437,31 @@ impl EffectiveDecision {
             attribution: Vec::new(),
             enforced: true,
             would_deny: Vec::new(),
+            http: self.http,
+            would_approve: false,
+            approval: None,
+            held_in: None,
         }
+    }
+
+    /// State a declared operation's type on the call this decision is about.
+    fn with_operation_type(mut self, operation_type: &str) -> Self {
+        self.http = self
+            .http
+            .map(|http| http.with_operation_type(operation_type));
+        self
+    }
+
+    /// State the call the HTTP request this decision is about makes.
+    fn with_http(mut self, view: &egress_gateway::ProtocolView) -> Self {
+        let fields =
+            telemetry::HttpRequestFields::new(view.protocol().as_str(), view.body_state().as_str())
+                .naming(view.service(), view.operation());
+        self.http = Some(match view.body_digest() {
+            Some(digest) => fields.with_body_digest(digest),
+            None => fields,
+        });
+        self
     }
 
     fn into_record(self) -> DecisionRecord {
@@ -414,10 +487,22 @@ impl EffectiveDecision {
         } else {
             record.not_enforced()
         };
-        let record = if self.would_deny.is_empty() {
-            record
-        } else {
-            record.with_would_deny(self.would_deny)
+        let record = match (self.would_deny.is_empty(), self.would_approve) {
+            (true, _) => record,
+            (false, false) => record.with_would_deny(self.would_deny),
+            (false, true) => record.with_would_deny(self.would_deny).would_have_asked(),
+        };
+        let record = match &self.approval {
+            Some(approval) => record.approved_as(
+                &approval.id,
+                approval.state.as_str(),
+                approval.approver.as_deref(),
+            ),
+            None => record,
+        };
+        let record = match self.http {
+            Some(http) => record.with_http(http),
+            None => record,
         };
         record
             .correlated(self.correlation)
@@ -474,8 +559,8 @@ impl EffectiveDecision {
 /// Capture policy verdicts only while a Policy Enforcement Point requests them.
 pub(crate) struct PolicyDecisionObserver;
 
-impl DecisionObserver for PolicyDecisionObserver {
-    fn observed(&self, action: &str, resource: &str, decision: &Decision) {
+impl PolicyDecisionObserver {
+    fn push(action: &str, resource: &str, decision: &Decision, read_only: Option<bool>) {
         POLICY_OBSERVATIONS.with(|observations| {
             if let Some(observations) = observations.borrow_mut().as_mut() {
                 observations.push(ObservedDecision {
@@ -483,9 +568,27 @@ impl DecisionObserver for PolicyDecisionObserver {
                     resource: resource.to_string(),
                     decision: decision.clone(),
                     would_deny: Vec::new(),
+                    read_only,
+                    would_approve: false,
                 });
             }
         });
+    }
+}
+
+impl DecisionObserver for PolicyDecisionObserver {
+    fn observed(&self, action: &str, resource: &str, decision: &Decision) {
+        Self::push(action, resource, decision, None);
+    }
+
+    fn observed_operation(
+        &self,
+        action: &str,
+        resource: &str,
+        decision: &Decision,
+        read_only: bool,
+    ) {
+        Self::push(action, resource, decision, Some(read_only));
     }
 }
 
@@ -512,8 +615,10 @@ impl ObservationCapture {
         let observations = self.finish();
         let index = deciding_index(&observations)?;
         let would_deny = would_deny_ids(observations.iter().map(|observed| &observed.decision));
+        let approvable = would_approve(observations.iter().map(|observed| &observed.decision));
         let mut deciding = observations.into_iter().nth(index)?;
         deciding.would_deny = would_deny;
+        deciding.would_approve = approvable;
         Some(deciding)
     }
 
@@ -727,70 +832,76 @@ impl EgressEffectInterceptor for EgressDecisionInterceptor {
         &self,
         effect: &EgressEffectAttempt<'_>,
     ) -> io::Result<Box<dyn EgressEffectPermit>> {
+        self.observing(effect, || self.inner.intercept(effect))
+    }
+
+    fn approval_gate(&self) -> Option<Arc<dyn egress_gateway::ApprovalGate>> {
+        self.inner.approval_gate()
+    }
+
+    // A held call is recorded once, when its approval ends, naming the invocation open as it was
+    // held.
+    fn claim(&self, effect: &EgressEffectAttempt<'_>) -> io::Result<egress_gateway::Claim> {
         let Some(identity) = EgressIdentity::of(effect) else {
-            return self.inner.intercept(effect);
+            return self.inner.claim(effect);
         };
-
         let capture = ObservationCapture::begin();
-        let result = self.inner.intercept(effect);
+        let claimed = self.inner.claim(effect);
         let observations = capture.finish();
-        let verdict = if result.is_ok() {
-            AuditDecision::Allow
-        } else {
-            AuditDecision::Deny
-        };
-        let refusal = result.as_ref().err().map(std::string::ToString::to_string);
-        let effective = match effect {
-            EgressEffectAttempt::HttpRequest {
-                mcp: Some(frame), ..
-            } => remote_mcp_decision(frame, refusal, &observations),
-            _ => ordinary_egress_decision(&identity, refusal, &observations),
-        };
-        // Copy a call's arguments only when some target takes tool-call records, so a box whose
-        // targets take none does no work for them on the enforcement path.
-        let wants_tool_calls = self.recorder.wants_tool_calls();
-        let tool_call = match effect {
-            EgressEffectAttempt::HttpRequest {
-                mcp:
-                    Some(McpFrame::ToolCall {
-                        server,
-                        tool,
-                        arguments,
-                    }),
-                ..
-            } if wants_tool_calls => Some(RemoteToolCall {
-                server: (*server).to_string(),
-                tool: (*tool).to_string(),
-                arguments: (*arguments).to_string(),
-                record: ToolCallSlot::default(),
-            }),
-            _ => None,
-        };
-        // Observe every permitted remote `tools/call` reply, so a completion record states how
-        // the call ended whether or not a per-tool rule named the tool.
-        // Only when some target takes tool-call records: the copy counts against the gateway's
-        // shared budget, so reading a reply nobody records would cost the policy's own reads.
-        let result = match (result, &tool_call) {
-            (Ok(permit), Some(call)) => {
-                #[cfg(test)]
-                OBSERVING_PERMITS.with(|count| count.set(count.get() + 1));
-                Ok(Box::new(ObservingPermit {
-                    inner: permit,
-                    record: Arc::clone(&call.record),
-                }) as Box<dyn EgressEffectPermit>)
+        let held = match claimed {
+            Ok(egress_gateway::Claim::Held(held)) => held,
+            Ok(egress_gateway::Claim::Permit(permit)) => {
+                return settle(
+                    &self.recorder,
+                    identity,
+                    mcp_frame(effect),
+                    Ok(permit),
+                    &observations,
+                    None,
+                    protocol_view(effect),
+                )
+                .map(egress_gateway::Claim::Permit);
             }
-            (result, _) => result,
+            Err(error) => {
+                return settle(
+                    &self.recorder,
+                    identity,
+                    mcp_frame(effect),
+                    Err(error),
+                    &observations,
+                    None,
+                    protocol_view(effect),
+                )
+                .map(egress_gateway::Claim::Permit);
+            }
         };
-        PENDING_EGRESS_DECISION.with(|pending| {
-            pending.borrow_mut().replace(PendingEgressDecision {
+        let Some(McpFrame::ToolCall {
+            server,
+            tool,
+            arguments,
+        }) = mcp_frame(effect)
+        else {
+            // Only a tool call is held; anything else is refused unasked.
+            let refusal = held.resolve(egress_gateway::ApprovalVerdict::Unavailable);
+            return settle(
+                &self.recorder,
                 identity,
-                verdict,
-                effective,
-                tool_call,
-            });
-        });
-
-        result
+                mcp_frame(effect),
+                refusal,
+                &observations,
+                None,
+                protocol_view(effect),
+            )
+            .map(egress_gateway::Claim::Permit);
+        };
+        Ok(egress_gateway::Claim::Held(Box::new(ObservedHeld {
+            inner: Some(held),
+            recorder: Arc::clone(&self.recorder),
+            identity,
+            call: (server.to_string(), tool.to_string(), arguments.to_string()),
+            observations,
+            invocation: self.recorder.open_invocation(),
+        })))
     }
 
     fn stage_mcp_catalog(
@@ -803,6 +914,195 @@ impl EgressEffectInterceptor for EgressDecisionInterceptor {
             crate::run::broker::mcp::report_omitted(catalogs, server);
         }
         staged
+    }
+
+    fn operations<'a>(
+        &'a self,
+        routes: &'a [String],
+    ) -> Option<Box<dyn egress_gateway::OperationDirectory + 'a>> {
+        self.inner.operations(routes)
+    }
+}
+
+impl EgressDecisionInterceptor {
+    /// Run `decide` for `effect`, and hold the effective decision its policy verdicts reach until
+    /// the gateway emits it.
+    fn observing(
+        &self,
+        effect: &EgressEffectAttempt<'_>,
+        decide: impl FnOnce() -> io::Result<Box<dyn EgressEffectPermit>>,
+    ) -> io::Result<Box<dyn EgressEffectPermit>> {
+        let Some(identity) = EgressIdentity::of(effect) else {
+            return decide();
+        };
+        let capture = ObservationCapture::begin();
+        let result = decide();
+        let observations = capture.finish();
+        settle(
+            &self.recorder,
+            identity,
+            mcp_frame(effect),
+            result,
+            &observations,
+            None,
+            protocol_view(effect),
+        )
+    }
+}
+
+/// The protocol view an HTTP request attempt carries.
+fn protocol_view<'a>(effect: &EgressEffectAttempt<'a>) -> Option<&'a egress_gateway::ProtocolView> {
+    match effect {
+        EgressEffectAttempt::HttpRequest { protocol, .. } => *protocol,
+        _ => None,
+    }
+}
+
+/// The MCP frame an HTTP request attempt carries.
+fn mcp_frame<'a>(effect: &EgressEffectAttempt<'a>) -> Option<McpFrame<'a>> {
+    match effect {
+        EgressEffectAttempt::HttpRequest { mcp, .. } => *mcp,
+        _ => None,
+    }
+}
+
+/// Hold the effective decision `observations` reach for an attempt that ended in `result` until
+/// the gateway emits it, naming `held_in` for a call that was held for an approval.
+fn settle(
+    recorder: &DecisionRecorder,
+    identity: EgressIdentity,
+    frame: Option<McpFrame<'_>>,
+    result: io::Result<Box<dyn EgressEffectPermit>>,
+    observations: &[ObservedDecision],
+    held_in: Option<Option<String>>,
+    protocol: Option<&egress_gateway::ProtocolView>,
+) -> io::Result<Box<dyn EgressEffectPermit>> {
+    let verdict = if result.is_ok() {
+        AuditDecision::Allow
+    } else {
+        AuditDecision::Deny
+    };
+    let refusal = result.as_ref().err().map(std::string::ToString::to_string);
+    let effective = match (&frame, protocol) {
+        (Some(frame), _) => remote_mcp_decision(frame, refusal, observations),
+        (None, Some(view)) => {
+            http_operation_decision(&identity, refusal, observations).with_http(view)
+        }
+        (None, None) => ordinary_egress_decision(&identity, refusal, observations),
+    };
+    // A declared operation's record says whether its model marks it read-only.
+    let mut effective = match observations.iter().find_map(|observed| observed.read_only) {
+        Some(read_only) => effective.with_operation_type(if read_only { "read" } else { "write" }),
+        None => effective,
+    };
+    effective.held_in = held_in;
+    // Copy a call's arguments only when some target takes tool-call records, so a box whose
+    // targets take none does no work for them on the enforcement path.
+    let tool_call = match frame {
+        Some(McpFrame::ToolCall {
+            server,
+            tool,
+            arguments,
+        }) if recorder.wants_tool_calls() => Some(RemoteToolCall {
+            server: server.to_string(),
+            tool: tool.to_string(),
+            arguments: arguments.to_string(),
+            record: ToolCallSlot::default(),
+        }),
+        _ => None,
+    };
+    // Observe every permitted remote `tools/call` reply, so a completion record states how
+    // the call ended whether or not a per-tool rule named the tool.
+    // Only when some target takes tool-call records: the copy counts against the gateway's
+    // shared budget, so reading a reply nobody records would cost the policy's own reads.
+    let result = match (result, &tool_call) {
+        (Ok(permit), Some(call)) => {
+            #[cfg(test)]
+            OBSERVING_PERMITS.with(|count| count.set(count.get() + 1));
+            Ok(Box::new(ObservingPermit {
+                inner: permit,
+                record: Arc::clone(&call.record),
+            }) as Box<dyn EgressEffectPermit>)
+        }
+        (result, _) => result,
+    };
+    PENDING_EGRESS_DECISION.with(|pending| {
+        pending.borrow_mut().replace(PendingEgressDecision {
+            identity,
+            verdict,
+            effective,
+            tool_call,
+        });
+    });
+    result
+}
+
+/// One tool call held for an approval, whose decision is recorded once, as its hold ends.
+struct ObservedHeld {
+    inner: Option<Box<dyn egress_gateway::HeldEffect>>,
+    recorder: Arc<DecisionRecorder>,
+    identity: EgressIdentity,
+    /// The held call's server, tool, and arguments.
+    call: (String, String, String),
+    /// The verdicts the call reached before it was held.
+    observations: Vec<ObservedDecision>,
+    /// The inbound request open as the call was held.
+    invocation: Option<String>,
+}
+
+impl egress_gateway::HeldEffect for ObservedHeld {
+    fn ticket(&self) -> &egress_gateway::ApprovalTicket {
+        self.inner
+            .as_ref()
+            .expect("a held call keeps its hold until it resolves")
+            .ticket()
+    }
+
+    fn resolve(
+        mut self: Box<Self>,
+        verdict: egress_gateway::ApprovalVerdict,
+    ) -> io::Result<Box<dyn EgressEffectPermit>> {
+        let inner = self
+            .inner
+            .take()
+            .expect("a held call keeps its hold until it resolves");
+        let capture = ObservationCapture::begin();
+        let result = inner.resolve(verdict);
+        let mut observations = std::mem::take(&mut self.observations);
+        observations.extend(capture.finish());
+        let (server, tool, arguments) = &self.call;
+        let identity = EgressIdentity {
+            leg: self.identity.leg,
+            host: std::mem::take(&mut self.identity.host),
+            port: self.identity.port,
+            method: std::mem::take(&mut self.identity.method),
+            path: std::mem::take(&mut self.identity.path),
+            websocket: self.identity.websocket,
+        };
+        settle(
+            &self.recorder,
+            identity,
+            Some(McpFrame::ToolCall {
+                server,
+                tool,
+                arguments,
+            }),
+            result,
+            &observations,
+            Some(self.invocation.take()),
+            None,
+        )
+    }
+}
+
+impl Drop for ObservedHeld {
+    fn drop(&mut self) {
+        // Unresolved only when the gateway's task stopped; its call is refused and not emitted.
+        if let Some(inner) = self.inner.take() {
+            let capture = ObservationCapture::begin();
+            let _ = inner.resolve(egress_gateway::ApprovalVerdict::Unavailable);
+            drop(capture.finish());
+        }
     }
 }
 
@@ -918,6 +1218,36 @@ impl EgressIdentity {
     }
 }
 
+/// The effective decision for an HTTP request the gateway read a protocol view of.
+///
+/// A declared operation's verdict that no rule reached is not a verdict of its own, so the record
+/// names the `http:request` rule that admitted the call; a per-operation verdict that decided
+/// names its own action and rule.
+fn http_operation_decision(
+    identity: &EgressIdentity,
+    refusal: Option<String>,
+    observations: &[ObservedDecision],
+) -> EffectiveDecision {
+    let kept: Vec<ObservedDecision> = observations
+        .iter()
+        .filter(|observed| {
+            !(observed.read_only.is_some()
+                && matches!(
+                    &observed.decision,
+                    Decision::Allow { rule, would_deny: None, .. }
+                        if rule.as_str() == RuleId::DEFAULT_DENY
+                ))
+        })
+        .cloned()
+        .collect();
+    let mut decision = ordinary_egress_decision(identity, refusal, &kept);
+    if let Some(observed) = deciding(&kept).filter(|observed| observed.read_only.is_some()) {
+        decision.action.clone_from(&observed.action);
+        decision.resource.clone_from(&observed.resource);
+    }
+    decision
+}
+
 /// The effective decision for an egress attempt that carries no MCP frame.
 fn ordinary_egress_decision(
     identity: &EgressIdentity,
@@ -926,6 +1256,7 @@ fn ordinary_egress_decision(
 ) -> EffectiveDecision {
     let determined = deciding(observations);
     let would_deny = would_deny_ids(observations.iter().map(|observed| &observed.decision));
+    let approvable = would_approve(observations.iter().map(|observed| &observed.decision));
     let decision = match refusal {
         Some(refusal) => EffectiveDecision::gate_deny(
             identity.action(),
@@ -941,7 +1272,7 @@ fn ordinary_egress_decision(
             determined,
         ),
     };
-    decision.with_would_deny(would_deny)
+    decision.with_would_deny(would_deny, approvable)
 }
 
 /// The verdict that decides an attempt over `observations`: the first denial log-only mode let
@@ -956,14 +1287,15 @@ pub(crate) fn would_deny_ids<'a>(decisions: impl IntoIterator<Item = &'a Decisio
     let mut rules: Vec<String> = Vec::new();
     for decision in decisions {
         let Decision::Allow {
-            rule,
-            attribution,
-            would_deny: Some(_),
-            ..
+            rule, attribution, ..
         } = decision
         else {
             continue;
         };
+        // An allow an approval reached is no let-through.
+        if decision.would_deny().is_none() {
+            continue;
+        }
         let named = attribution
             .first()
             .map_or_else(|| rule.as_str().to_string(), policy_identifier);
@@ -972,6 +1304,16 @@ pub(crate) fn would_deny_ids<'a>(decisions: impl IntoIterator<Item = &'a Decisio
         }
     }
     rules
+}
+
+/// Whether every one of `decisions` that log-only mode let through would have waited for an
+/// approver had its rules enforced, when any was let through; see [`Decision::would_approve`].
+pub(crate) fn would_approve<'a>(decisions: impl IntoIterator<Item = &'a Decision>) -> bool {
+    let mut shadowed = decisions
+        .into_iter()
+        .filter(|decision| decision.would_deny().is_some())
+        .peekable();
+    shadowed.peek().is_some() && shadowed.all(Decision::would_approve)
 }
 
 /// Which of `observations` decides the attempt: a real denial in the last leg stopped it, so that
@@ -994,9 +1336,9 @@ fn remote_mcp_decision(
     refusal: Option<String>,
     observations: &[ObservedDecision],
 ) -> EffectiveDecision {
-    remote_mcp_record(frame, refusal, observations).with_would_deny(would_deny_ids(
-        observations.iter().map(|observed| &observed.decision),
-    ))
+    let decisions = || observations.iter().map(|observed| &observed.decision);
+    remote_mcp_record(frame, refusal, observations)
+        .with_would_deny(would_deny_ids(decisions()), would_approve(decisions()))
 }
 
 fn remote_mcp_record(
@@ -1149,6 +1491,11 @@ impl DecisionRecorder {
         })
     }
 
+    /// The one inbound request open now, when exactly one is.
+    fn open_invocation(&self) -> Option<String> {
+        self.invocations.as_ref().and_then(|open| open.only())
+    }
+
     pub(crate) fn request_context(&self) -> telemetry::Correlation {
         self.correlation
             .clone()
@@ -1165,13 +1512,15 @@ impl DecisionRecorder {
             recorded.push(decision.clone());
         }
         let enforced = decision.enforced;
+        // A held call's final decision names the request open as it was held.
+        let held_in = decision.held_in.take();
         let mut record = decision.into_record();
         // After the first denial Box let through, the run can drift from what enforcing would do.
         if !enforced && !self.flipped.swap(true, std::sync::atomic::Ordering::SeqCst) {
             record = record.first_flip();
         }
         // Only the ingress relay opens an invocation; nothing the agent sends names one.
-        if let Some(invocation) = self.invocations.as_ref().and_then(|open| open.only()) {
+        if let Some(invocation) = held_in.unwrap_or_else(|| self.open_invocation()) {
             record = record.in_invocation(&invocation);
         }
         if let Some(decisions) = &self.decisions {
@@ -1340,6 +1689,18 @@ fn decision_cause(reason: &DenyReason) -> DecisionCause {
         DenyReason::NoMatch => DecisionCause::NoMatch,
         DenyReason::PolicyPending => DecisionCause::PolicyPending,
         DenyReason::InternalFault => DecisionCause::InternalFault,
+        DenyReason::BodyUnreadable => DecisionCause::BodyUnreadable,
+        // An enforcement point that holds no call for an approver refuses it at once.
+        DenyReason::ApprovalRequired => DecisionCause::ApprovalUnavailable,
+        DenyReason::Approval(outcome) => match outcome.state {
+            policy::ApprovalState::Rejected => DecisionCause::ApprovalRejected,
+            policy::ApprovalState::Expired => DecisionCause::ApprovalExpired,
+            policy::ApprovalState::Abandoned => DecisionCause::ApprovalAbandoned,
+            policy::ApprovalState::Superseded => DecisionCause::ApprovalSuperseded,
+            _ => DecisionCause::ApprovalUnavailable,
+        },
+        // A reason this build does not know refuses as a fault.
+        _ => DecisionCause::InternalFault,
     }
 }
 
@@ -1350,6 +1711,16 @@ fn deny_reason(reason: &DenyReason) -> &'static str {
         DenyReason::NoMatch => "no permit matched",
         DenyReason::PolicyPending => "the complete policy bundle is not installed",
         DenyReason::InternalFault => "the request could not be evaluated, so it was refused",
+        DenyReason::BodyUnreadable => "a rule names this operation, and its body could not be read",
+        DenyReason::ApprovalRequired => "an @approve rule requires an approval",
+        DenyReason::Approval(outcome) => match outcome.state {
+            policy::ApprovalState::Rejected => "an approver denied the held call",
+            policy::ApprovalState::Expired => "no approver answered before the approval expired",
+            policy::ApprovalState::Abandoned => "the workload left before an approver answered",
+            policy::ApprovalState::Superseded => "the policy changed while the call was held",
+            _ => "no approver could answer the held call",
+        },
+        _ => "the request could not be evaluated, so it was refused",
     }
 }
 
@@ -1793,6 +2164,229 @@ mod tests {
         );
     }
 
+    /// The default-deny rule, as an engine names it; the policy crate mints no `RuleId` for others.
+    fn default_deny() -> policy::RuleId {
+        match connect_decision("", false) {
+            Decision::Deny { rule, .. } => rule,
+            other => panic!("a connect no rule permits is denied: {other:?}"),
+        }
+    }
+
+    fn approvable() -> PolicyAttribution {
+        PolicyAttribution {
+            token: "t".to_string(),
+            rule: default_deny(),
+            annotation_id: Some("ask".to_string()),
+            description: None,
+            source: None,
+            approve: Some(policy::Approvable {
+                question: "ok?".to_string(),
+                ttl: std::time::Duration::from_secs(30),
+            }),
+        }
+    }
+
+    /// **An approval's ending reaches the record**: a call held where no gate waits is
+    /// `approval_unavailable`, an approved one is an enforced permit carrying its approval, and a
+    /// rejected or abandoned one names its cause.
+    #[test]
+    fn an_approvals_ending_reaches_the_record() {
+        let outcome = |state| {
+            Box::new(policy::ApprovalOutcome {
+                id: "apr-1".to_string(),
+                state,
+                approver: Some("ana".to_string()),
+            })
+        };
+        let unheld = EffectiveDecision::from_policy(
+            r#"notes::Action::"delete""#,
+            "notes/delete",
+            &Decision::Deny {
+                reason: DenyReason::ApprovalRequired,
+                rule: default_deny(),
+                attribution: vec![approvable()],
+                resource: "notes/delete".to_string(),
+            },
+        );
+        assert_eq!(unheld.cause(), DecisionCause::ApprovalUnavailable);
+        assert!(unheld.enforced());
+
+        let approved = EffectiveDecision::from_policy(
+            r#"notes::Action::"delete""#,
+            "notes/delete",
+            &Decision::Allow {
+                rule: default_deny(),
+                attribution: vec![approvable()],
+                resource: "notes/delete".to_string(),
+                would_deny: None,
+                approval: Some(outcome(policy::ApprovalState::Approved)),
+            },
+        );
+        assert_eq!(approved.cause(), DecisionCause::Permitted);
+        assert!(
+            approved.enforced(),
+            "an approved call is applied, not let through"
+        );
+        assert!(approved.would_deny().is_empty());
+        assert_eq!(
+            approved.approval.as_ref().map(|outcome| outcome.state),
+            Some(policy::ApprovalState::Approved)
+        );
+        assert!(approved.into_record().permitted());
+
+        for (state, cause) in [
+            (
+                policy::ApprovalState::Rejected,
+                DecisionCause::ApprovalRejected,
+            ),
+            (
+                policy::ApprovalState::Abandoned,
+                DecisionCause::ApprovalAbandoned,
+            ),
+            (
+                policy::ApprovalState::Superseded,
+                DecisionCause::ApprovalSuperseded,
+            ),
+        ] {
+            let refused = EffectiveDecision::from_policy(
+                r#"notes::Action::"delete""#,
+                "notes/delete",
+                &Decision::Deny {
+                    reason: DenyReason::Approval(outcome(state)),
+                    rule: default_deny(),
+                    attribution: vec![approvable()],
+                    resource: "notes/delete".to_string(),
+                },
+            );
+            assert_eq!(refused.cause(), cause);
+            assert_eq!(
+                refused.into_record().rule(),
+                "ask",
+                "the rule that asked governs"
+            );
+        }
+
+        // A log-only let-through of an approvable denial would have asked.
+        let observed = EffectiveDecision::from_policy(
+            r#"notes::Action::"delete""#,
+            "notes/delete",
+            &Decision::Allow {
+                rule: default_deny(),
+                attribution: vec![approvable()],
+                resource: "notes/delete".to_string(),
+                would_deny: Some(DenyReason::Forbidden),
+                approval: None,
+            },
+        );
+        assert!(
+            observed.would_approve,
+            "a log-only approvable denial would have asked"
+        );
+        assert!(!observed.into_record().enforced());
+    }
+
+    /// **A held call is recorded once, as its hold ends, naming the invocation open as it was
+    /// held**; the held claim itself leaves nothing to record.
+    #[test]
+    fn a_held_call_is_recorded_once_naming_the_invocation_it_was_held_in() {
+        struct Held(egress_gateway::ApprovalTicket);
+        impl egress_gateway::HeldEffect for Held {
+            fn ticket(&self) -> &egress_gateway::ApprovalTicket {
+                &self.0
+            }
+
+            fn resolve(
+                self: Box<Self>,
+                _verdict: egress_gateway::ApprovalVerdict,
+            ) -> io::Result<Box<dyn EgressEffectPermit>> {
+                Err(io::Error::new(io::ErrorKind::PermissionDenied, "rejected"))
+            }
+        }
+        struct Holding;
+        impl EgressEffectInterceptor for Holding {
+            fn intercept(
+                &self,
+                _effect: &EgressEffectAttempt<'_>,
+            ) -> io::Result<Box<dyn EgressEffectPermit>> {
+                Err(io::Error::new(io::ErrorKind::PermissionDenied, "held"))
+            }
+
+            fn claim(
+                &self,
+                _effect: &EgressEffectAttempt<'_>,
+            ) -> io::Result<egress_gateway::Claim> {
+                Ok(egress_gateway::Claim::Held(Box::new(Held(
+                    egress_gateway::ApprovalTicket {
+                        id: "apr-held".to_string(),
+                        action: r#"notes::Action::"delete""#.to_string(),
+                        resource: "notes/delete".to_string(),
+                        rule_id: "ask".to_string(),
+                        question: "ok?".to_string(),
+                        input: serde_json::json!({}),
+                        ttl: std::time::Duration::from_secs(30),
+                    },
+                ))))
+            }
+        }
+        let invocations = Arc::new(ingress::Invocations::new());
+        let recorder = Arc::new(DecisionRecorder {
+            collector: None,
+            decisions: None,
+            invocations: Some(Arc::clone(&invocations)),
+            flipped: Arc::default(),
+            correlation: None,
+            recorded: Arc::new(Mutex::new(Vec::new())),
+        });
+        let interceptor = EgressDecisionInterceptor::over(Arc::new(Holding), Arc::clone(&recorder));
+        let attempt = EgressEffectAttempt::HttpRequest {
+            host: "notes.example",
+            port: 443,
+            method: "POST",
+            path: "/mcp",
+            body_bytes: 0,
+            intercepted: true,
+            mcp: Some(McpFrame::ToolCall {
+                server: "notes",
+                tool: "delete",
+                arguments: "{}",
+            }),
+            mcp_source: None,
+            protocol: None,
+            websocket: false,
+        };
+        let held_in = invocations.open_for_tests();
+        let Ok(egress_gateway::Claim::Held(held)) = interceptor.claim(&attempt) else {
+            panic!("the call is held");
+        };
+        PENDING_EGRESS_DECISION.with(|pending| {
+            assert!(
+                pending.borrow().is_none(),
+                "the held claim leaves no decision to record"
+            );
+        });
+        // Another request opens while the call waits, and the first one is still open.
+        let later = invocations.open_for_tests();
+        assert!(
+            held.resolve(egress_gateway::ApprovalVerdict::Rejected {
+                approver: "ana".to_string(),
+            })
+            .is_err()
+        );
+        let pending = PENDING_EGRESS_DECISION
+            .with(|pending| pending.borrow_mut().take())
+            .expect("the resolution's decision waits for the gateway");
+        recorder.record(pending.effective);
+        invocations.close_for_tests(&later);
+        invocations.close_for_tests(&held_in);
+        let recorded = recorder.recorded();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(
+            recorded[0].held_in,
+            Some(Some(held_in.clone())),
+            "the invocation open as the call was held"
+        );
+    }
+
     #[test]
     fn empty_attribution_keeps_policy_denial_classes_distinct() {
         let history = tempfile::tempdir().expect("history directory");
@@ -2063,6 +2657,7 @@ mod tests {
                 body_bytes: 0,
                 intercepted: true,
                 websocket: false,
+                protocol: None,
                 mcp: None,
                 mcp_source: None,
             })
@@ -2154,6 +2749,7 @@ mod tests {
                 body_bytes: 0,
                 intercepted: true,
                 websocket: false,
+                protocol: None,
                 mcp: None,
                 mcp_source: None,
             })
@@ -2177,6 +2773,7 @@ mod tests {
                 body_bytes: 0,
                 intercepted: true,
                 websocket: true,
+                protocol: None,
                 mcp: None,
                 mcp_source: None,
             })
@@ -2227,6 +2824,324 @@ mod tests {
         assert_eq!(action, r#"Box::Action::"websocket:connect""#);
         assert_eq!(resource, "api.example.com:443/v1/realtime");
         assert_eq!(verdict, EffectiveVerdict::Deny);
+        assert!(
+            recorded.iter().all(|record| record.http.is_none()),
+            "a request with no view states no call"
+        );
+    }
+
+    /// **A declared operation's record names the per-operation rule that decided it**, and an
+    /// operation no rule names rides the coarse permit, which its record names. Each states the
+    /// operation type its model gives it, and no body value.
+    #[test]
+    fn a_declared_operation_records_its_own_rule_and_its_type() {
+        let history = tempfile::tempdir().expect("history directory");
+        let policy = PolicyEngine::open_staged(
+            &policy::Operator::unanchored(),
+            vec![Policy {
+                origin: PathBuf::from("orders.dw"),
+                text: r#"
+                    @id("egress")
+                    permit (principal, action == Box::Action::"http:request", resource);
+                    @id("orders.no-cancel")
+                    forbid (principal, action == com_example_Orders::Action::"CancelOrder", resource);
+                    @id("orders.own")
+                    permit (principal, action == com_example_Orders::Action::"GetOrder", resource)
+                    when { context.input has body && context.input.body has orderId &&
+                           context.input.body.orderId == "ORD-OWN" };
+                "#
+                .to_string(),
+            }],
+            &history.path().join("dogwood.redb"),
+        )
+        .expect("policy opens")
+        .observed_by(Arc::new(PolicyDecisionObserver));
+        policy
+            .declare_smithy_model(
+                include_str!("../../../policy/tests/fixtures/acme-orders.smithy.json"),
+                &["orders".to_string()],
+                &[],
+            )
+            .expect("the model declares");
+        let recorder = DecisionRecorder::discarding();
+        let interceptor = EgressDecisionInterceptor::over(
+            EgressPolicyInterceptor::into_handle(
+                Arc::new(policy),
+                Principal::agent(),
+                GovernedBox::assigned("test-box"),
+            ),
+            Arc::clone(&recorder),
+        );
+        let emitter = EgressDecisionRecorder::over(Arc::clone(&recorder));
+        let routes = ["orders".to_string()];
+        let directory = interceptor
+            .operations(&routes)
+            .expect("the policy door declares operations");
+        // An `order` of `None` sends a gzip body Box can't read.
+        let send = |operation: &str, order: Option<&str>, allowed: bool| {
+            let mut pairs = vec![("X-Amz-Target".to_string(), format!("Orders.{operation}"))];
+            if order.is_none() {
+                pairs.push(("Content-Encoding".to_string(), "gzip".to_string()));
+            }
+            let headers = egress_gateway::HeaderMap::from_pairs(pairs);
+            let body = order.map_or_else(
+                || "\u{1f}\u{8b}".to_string(),
+                |order| format!(r#"{{"orderId":"{order}","paymentToken":"tok_live_secret"}}"#),
+            );
+            let body = body.as_bytes();
+            let view = egress_gateway::ProtocolView::classify_declared(
+                egress_gateway::RequestParts {
+                    method: "POST",
+                    path: "/",
+                    query: "",
+                    headers: &headers,
+                    body,
+                    unread_body: false,
+                },
+                None,
+                Some(&*directory),
+            );
+            let result = interceptor.intercept(&EgressEffectAttempt::HttpRequest {
+                host: "orders.acme.example",
+                port: 443,
+                method: "POST",
+                path: "/",
+                body_bytes: body.len(),
+                intercepted: true,
+                websocket: false,
+                protocol: Some(&view),
+                mcp: None,
+                mcp_source: None,
+            });
+            assert_eq!(
+                result.is_ok(),
+                allowed,
+                "{operation} {order:?}: {:?}",
+                result.as_ref().err().map(ToString::to_string)
+            );
+            if let Ok(permit) = result {
+                permit.mark_indeterminate();
+            }
+            emitter.emit(EgressDecision {
+                host: "orders.acme.example".to_string(),
+                port: 443,
+                method: "POST".to_string(),
+                path: "/".to_string(),
+                decision: if allowed {
+                    AuditDecision::Allow
+                } else {
+                    AuditDecision::Deny
+                },
+                reason: String::new(),
+                correlation: RequestId::new(operation),
+            });
+        };
+        send("CancelOrder", Some("ORD-1"), false);
+        send("GetOrder", Some("ORD-1"), true);
+        send("GetOrder", Some("ORD-OWN"), true);
+        send("GetOrder", None, false);
+
+        let recorded = recorder.recorded();
+        assert_eq!(recorded.len(), 4);
+        let (action, resource, _, verdict, _) = recorded[0].parts();
+        assert_eq!(action, r#"com_example_Orders::Action::"CancelOrder""#);
+        assert_eq!(resource, "com.example#Orders/CancelOrder");
+        assert_eq!(verdict, EffectiveVerdict::Deny);
+        assert_eq!(recorded[0].cause(), DecisionCause::Forbidden);
+        assert_eq!(
+            recorded[0].attribution()[0].annotation_id.as_deref(),
+            Some("orders.no-cancel")
+        );
+        let http = recorded[0]
+            .http
+            .as_ref()
+            .expect("the record states the call");
+        assert_eq!(http.operation_type(), Some("write"));
+        assert!(!format!("{recorded:?}").contains("tok_live_secret"));
+
+        let (action, _, _, verdict, _) = recorded[1].parts();
+        assert_eq!(
+            action, r#"Box::Action::"http:request""#,
+            "an operation no rule names rides the coarse permit"
+        );
+        assert_eq!(verdict, EffectiveVerdict::Permit);
+        assert_eq!(
+            recorded[1].attribution()[0].annotation_id.as_deref(),
+            Some("egress")
+        );
+        let http = recorded[1]
+            .http
+            .as_ref()
+            .expect("the record states the call");
+        assert_eq!(http.operation_type(), Some("read"), "@readonly");
+
+        let (action, resource, _, verdict, _) = recorded[2].parts();
+        assert_eq!(
+            action, r#"com_example_Orders::Action::"GetOrder""#,
+            "a per-operation permit that decided names its own action"
+        );
+        assert_eq!(resource, "com.example#Orders/GetOrder");
+        assert_eq!(verdict, EffectiveVerdict::Permit);
+        assert_eq!(
+            recorded[2].attribution()[0].annotation_id.as_deref(),
+            Some("orders.own")
+        );
+
+        let (action, _, _, verdict, _) = recorded[3].parts();
+        assert_eq!(action, r#"com_example_Orders::Action::"GetOrder""#);
+        assert_eq!(verdict, EffectiveVerdict::Deny);
+        assert_eq!(recorded[3].cause(), DecisionCause::BodyUnreadable);
+        assert_eq!(recorded[3].cause().as_str(), "body_unreadable");
+    }
+
+    /// **A rule refuses one operation of a JSON envelope, and the record states the call** while
+    /// another operation on the same host and path passes. The body is what an in-process tool
+    /// sends: `Operation`, `Service`, and `Input`, and no `X-Amz-Target`.
+    #[test]
+    fn an_envelope_operation_is_decided_by_name_and_its_record_states_the_call() {
+        let history = tempfile::tempdir().expect("history directory");
+        let policy = PolicyEngine::open(
+            vec![Policy {
+                origin: PathBuf::from("orders.cedar"),
+                text: r#"
+                    @id("orders")
+                    permit(principal, action == Box::Action::"http:request", resource)
+                    when { context.input.host == "orders.acme.example" };
+                    @id("no-cancel")
+                    forbid(principal, action == Box::Action::"http:request", resource)
+                    when { context.input has service && context.input has operation
+                        && context.input.service == "Orders"
+                        && context.input.operation == "CancelOrder" };
+                "#
+                .to_string(),
+            }],
+            &history.path().join("dogwood.redb"),
+        )
+        .expect("policy opens")
+        .observed_by(Arc::new(PolicyDecisionObserver));
+        let recorder = DecisionRecorder::discarding();
+        let interceptor = EgressDecisionInterceptor::over(
+            EgressPolicyInterceptor::into_handle(
+                Arc::new(policy),
+                Principal::agent(),
+                GovernedBox::assigned("test-box"),
+            ),
+            Arc::clone(&recorder),
+        );
+        let emitter = EgressDecisionRecorder::over(Arc::clone(&recorder));
+        let envelope = egress_gateway::JsonEnvelope {
+            operation: "Operation".to_string(),
+            service: Some("Service".to_string()),
+            input: Some("Input".to_string()),
+        };
+        let headers = egress_gateway::HeaderMap::from_pairs([(
+            "Content-Type".to_string(),
+            "application/json".to_string(),
+        )]);
+        let send = |id: &str, operation: &str, allowed: bool| {
+            let body = format!(
+                r#"{{"Operation":"{operation}","Service":"com.example#Orders","Input":{{"orderId":"ORD-1"}}}}"#
+            );
+            let view = egress_gateway::ProtocolView::classify(
+                egress_gateway::RequestParts {
+                    method: "POST",
+                    path: "/",
+                    query: "",
+                    headers: &headers,
+                    body: body.as_bytes(),
+                    unread_body: false,
+                },
+                Some(&envelope),
+            );
+            let result = interceptor.intercept(&EgressEffectAttempt::HttpRequest {
+                host: "orders.acme.example",
+                port: 443,
+                method: "POST",
+                path: "/",
+                body_bytes: body.len(),
+                intercepted: true,
+                websocket: false,
+                protocol: Some(&view),
+                mcp: None,
+                mcp_source: None,
+            });
+            assert_eq!(result.is_ok(), allowed, "{operation}");
+            if let Ok(permit) = result {
+                permit.mark_indeterminate();
+            }
+            emitter.emit(EgressDecision {
+                host: "orders.acme.example".to_string(),
+                port: 443,
+                method: "POST".to_string(),
+                path: "/".to_string(),
+                decision: if allowed {
+                    AuditDecision::Allow
+                } else {
+                    AuditDecision::Deny
+                },
+                reason: String::new(),
+                correlation: RequestId::new(id),
+            });
+        };
+        send("cancel", "com.example#CancelOrder", false);
+        send("get", "com.example#GetOrder", true);
+        // Free text in the operation member names no call, so it reaches no record.
+        send("free", "BODYVALUE-SECRETISH-4242 any text", true);
+
+        let recorded = recorder.recorded();
+        assert_eq!(recorded.len(), 3);
+        let free = recorded[2]
+            .http
+            .as_ref()
+            .expect("the record states the view");
+        assert_eq!(free.operation(), None);
+        assert_eq!(free.body_state(), "malformed");
+        assert!(
+            !format!("{recorded:?}").contains("BODYVALUE"),
+            "no body text reaches a record"
+        );
+        let (action, _, _, verdict, _) = recorded[0].parts();
+        assert_eq!(action, r#"Box::Action::"http:request""#);
+        assert_eq!(verdict, EffectiveVerdict::Deny);
+        assert_eq!(recorded[0].cause(), DecisionCause::Forbidden);
+        assert_eq!(
+            recorded[0].attribution()[0].annotation_id.as_deref(),
+            Some("no-cancel")
+        );
+        let http = recorded[0]
+            .http
+            .as_ref()
+            .expect("the record states the call");
+        assert_eq!(http.protocol(), "json-envelope");
+        assert_eq!(http.service(), Some("Orders"));
+        assert_eq!(http.operation(), Some("CancelOrder"));
+        assert_eq!(http.body_state(), "parsed");
+        assert!(
+            !format!("{recorded:?}").contains("ORD-1"),
+            "no body value reaches a record"
+        );
+
+        let (_, _, _, verdict, _) = recorded[1].parts();
+        assert_eq!(verdict, EffectiveVerdict::Permit);
+        assert_eq!(
+            recorded[1].attribution()[0].annotation_id.as_deref(),
+            Some("orders")
+        );
+        let http = recorded[1]
+            .http
+            .as_ref()
+            .expect("the record states the call");
+        assert_eq!(http.operation(), Some("GetOrder"));
+
+        // The stored record states the call, and so does a permit an enforcement gate relabels.
+        for effective in [
+            recorded[0].clone(),
+            recorded[1].clone().into_enforcement_permit("test-gate"),
+        ] {
+            let expected = effective.http.clone();
+            assert!(expected.is_some());
+            assert_eq!(effective.into_record().http(), expected.as_ref());
+        }
     }
 
     /// **In log-only mode the gateway sends a request the policy denies, and the record keeps the
@@ -2266,6 +3181,7 @@ mod tests {
                 body_bytes: 0,
                 intercepted: true,
                 websocket: false,
+                protocol: None,
                 mcp: None,
                 mcp_source: None,
             })
@@ -2334,6 +3250,7 @@ forbid(principal, action == Box::Action::"websocket:connect", resource);"#
                 body_bytes: 0,
                 intercepted: true,
                 websocket: true,
+                protocol: None,
                 mcp: None,
                 mcp_source: None,
             })
@@ -2376,6 +3293,8 @@ forbid(principal, action == Box::Action::"websocket:connect", resource);"#
             resource: "demo/add".to_string(),
             decision: decision.clone(),
             would_deny: Vec::new(),
+            read_only: None,
+            would_approve: false,
         };
         let effective = remote_mcp_decision(
             &McpFrame::ToolCall {
@@ -2434,6 +3353,7 @@ forbid(principal, action == Box::Action::"websocket:connect", resource);"#
             intercepted: true,
             mcp_source: None,
             websocket: false,
+            protocol: None,
             mcp: None,
         };
         let emitted = |host: &str, port, method: &str, path: &str| EgressDecision {
@@ -2532,6 +3452,8 @@ forbid(principal, action == Box::Action::"websocket:connect", resource);"#
             resource: "~/secret".to_string(),
             decision: decision.clone(),
             would_deny: Vec::new(),
+            read_only: None,
+            would_approve: false,
         };
 
         // A floor denial over a policy permit.
@@ -2983,6 +3905,7 @@ forbid(principal, action == Box::Action::"websocket:connect", resource);"#
                 session: None,
             }),
             websocket: false,
+            protocol: None,
             mcp: Some(McpFrame::ToolCall {
                 server: "demo",
                 tool,

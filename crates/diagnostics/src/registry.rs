@@ -136,6 +136,7 @@ codes! {
     B0215 => strands_box note, "Mach service disclosures", "A process may register or look up these macOS Mach services, with no policy decision over their messages, and a name it registers is unavailable to host programs.";
     B0216 => strands_box note, "resource limit disclosures", "The box's workload runs under the process, memory, and CPU caps that `[limits]` sets.";
     B0217 => strands_box note, "extension disclosures", "An extension runs a host program outside every sandbox, or is left out because its program is not installed.";
+    B0218 => strands_box note, "log-only rule disclosures", "An enforcing box holds rules that state `@enforcement(\"log_only\")`, so each denial they determine is recorded and the action goes ahead when the rest of the policy permits it.";
     // Box: lifecycle.
     B0301 => strands_box note, "box state changes", "The box was created, opened, or refreshed.";
     B0302 => strands_box note, "workload starts", "The box starts its workload.";
@@ -148,6 +149,7 @@ codes! {
     B0501 => strands_box warning, "failed upstream requests", "A request through the egress gateway to an upstream failed.";
     B0502 => strands_box warning, "fetches with no egress route", "A Monty fetch was refused because no egress route reaches it.";
     B0503 => strands_box warning, "fetches refused by the address floor", "A Monty fetch was refused before it was sent: its URL names a private or local address, or a scheme Box does not fetch.";
+    B0504 => strands_box warning, "declared model warnings", "A declared Smithy model leaves a service, an operation, or an input out, so a rule cannot read what it left out.";
     // Box: credentials at run time.
     B0602 => strands_box warning, "credential conditions", "A credential capability reported a condition that does not stop the run.";
     // Box: ingress.
@@ -156,6 +158,7 @@ codes! {
     B0703 => strands_box warning, "unanswered ingress ports", "The agent's port did not answer a relayed caller.";
     B0704 => strands_box error, "ingress listener failures", "An ingress listener could not be bound or relayed, so the box did not start or stopped.";
     B0705 => strands_box warning, "unread HTTP ingress connections", "An HTTP ingress connection could not be read as HTTP/1.1, or switched protocols, so the rest of it is relayed as bytes alone, and until it closes no decision in the box carries an invocation id.";
+    B0706 => strands_box warning, "closed withholding connections", "An HTTP ingress connection that withholds request headers could not be read as HTTP/1.1, so the box closed it.";
     // Box: native filesystem policy.
     B0801 => strands_box note, "native filesystem limits", "This host's kernel limits what native filesystem policy can intercept.";
     B0802 => strands_box warning, "refused native filesystem requests", "Native filesystem policy refused a request it cannot decide.";

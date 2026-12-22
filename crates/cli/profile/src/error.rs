@@ -351,17 +351,17 @@ pub enum Error {
         /// `mcp.<name>`.
         writer: String,
     },
-    /// The program of a secret source, its `#!` interpreter, or a path in its `command`, lies under
-    /// a write grant, where the workload can replace it, or holds one, where the workload can change
-    /// what is in it. The path can be a file, a folder, or absent. A `deny_write` does not keep it,
-    /// because the program runs outside every sandbox.
+    /// A host program, its `#!` interpreter, or a path in its `command` lies under or holds a write
+    /// grant, which no `deny_write` keeps, because the program runs outside every sandbox.
     #[error(
-        "{program}{} {} the write grant {grant} of `[{writer}]`, so the workload can {}; keep the program of each secret source, its `#!` interpreter, and each path in its `command`, outside every write grant",
+        "{program}{} {} the write grant {grant} of `[{writer}]`, so the workload can {}; keep the program of each {kind}, its `#!` interpreter, and each path in its `command`, outside every write grant",
         completed(.reference.as_deref()),
         if *.holds { "holds" } else { "lies under" },
         if *.holds { "change what is in it" } else { "replace it" }
     )]
-    SourceProgramUnderWrite {
+    HostProgramUnderWrite {
+        /// What runs the program: `secret source` or `enterprise extension`.
+        kind: &'static str,
         /// The program or the path.
         program: PathBuf,
         /// The write grant.

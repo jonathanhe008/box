@@ -364,9 +364,22 @@ pub(crate) struct Boundary {
     #[cfg(target_os = "linux")]
     served_ports: Vec<u16>,
 
-    /// Where the box listens for the agent, the agent's own port, and how the relay reads it, one
-    /// per `[[agent.ingress]]` entry.
-    ingress: Vec<(std::net::SocketAddr, u16, IngressProtocol)>,
+    /// Where the box listens for the agent, the agent's own port, how the relay reads it, and the
+    /// headers it withholds in lowercase, one per `[[agent.ingress]]` entry.
+    ingress: Vec<IngressRelay>,
+}
+
+/// One `[[agent.ingress]]` entry as its relay starts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct IngressRelay {
+    /// Where the box listens for callers.
+    pub(crate) address: std::net::SocketAddr,
+    /// The agent's own port.
+    pub(crate) workload_port: u16,
+    /// How the relay reads each connection.
+    pub(crate) protocol: IngressProtocol,
+    /// The headers it withholds, in lowercase.
+    pub(crate) withhold: Vec<String>,
 }
 
 /// Every absolute directory the operator's own `PATH` names.
@@ -955,11 +968,12 @@ impl Boundary {
             ingress: ingress
                 .iter()
                 .filter_map(|ingress| {
-                    Some((
-                        ingress.listen_address()?,
-                        ingress.workload_port,
-                        ingress.protocol,
-                    ))
+                    Some(IngressRelay {
+                        address: ingress.listen_address()?,
+                        workload_port: ingress.workload_port,
+                        protocol: ingress.protocol,
+                        withhold: ingress.withheld(),
+                    })
                 })
                 .collect(),
         })
@@ -1050,9 +1064,9 @@ impl Boundary {
         String::from_utf8(output).expect("each message is UTF-8")
     }
 
-    /// Where the box listens for the agent, the agent's own port, and how the relay reads it, one
-    /// per entry.
-    pub(crate) fn ingress(&self) -> &[(std::net::SocketAddr, u16, IngressProtocol)] {
+    /// Where the box listens for the agent, the agent's own port, how the relay reads it, and the
+    /// headers it withholds, one per entry.
+    pub(crate) fn ingress(&self) -> &[IngressRelay] {
         &self.ingress
     }
 
@@ -3518,11 +3532,13 @@ mod tests {
                 listen: "127.0.0.1:8080".to_string(),
                 workload_port: 8081,
                 protocol: IngressProtocol::Tcp,
+                withhold: Vec::new(),
             },
             crate::record::config::ingress::Ingress {
                 listen: "127.0.0.1:8000".to_string(),
                 workload_port: 8001,
                 protocol: IngressProtocol::Http,
+                withhold: vec!["Txn-Token".to_string()],
             },
         ];
         let listening = |boundary: &Boundary| {
@@ -3538,16 +3554,18 @@ mod tests {
         assert_eq!(
             agent.ingress(),
             [
-                (
-                    "127.0.0.1:8080".parse().expect("an address"),
-                    8081,
-                    IngressProtocol::Tcp
-                ),
-                (
-                    "127.0.0.1:8000".parse().expect("an address"),
-                    8001,
-                    IngressProtocol::Http
-                ),
+                IngressRelay {
+                    address: "127.0.0.1:8080".parse().expect("an address"),
+                    workload_port: 8081,
+                    protocol: IngressProtocol::Tcp,
+                    withhold: Vec::new(),
+                },
+                IngressRelay {
+                    address: "127.0.0.1:8000".parse().expect("an address"),
+                    workload_port: 8001,
+                    protocol: IngressProtocol::Http,
+                    withhold: vec!["txn-token".to_string()],
+                },
             ]
         );
         assert_eq!(listening(&agent), vec![8081, 8001]);

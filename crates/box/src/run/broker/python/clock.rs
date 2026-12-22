@@ -38,7 +38,7 @@ fn unix_now() -> (i64, u32) {
 }
 
 /// Split a unix-epoch second count into UTC civil fields, by Howard Hinnant's `civil_from_days`.
-fn civil_from_unix(secs: i64) -> (i32, u8, u8, u8, u8, u8) {
+pub(crate) fn civil_from_unix(secs: i64) -> (i32, u8, u8, u8, u8, u8) {
     let days = secs.div_euclid(86_400);
     let tod = secs.rem_euclid(86_400);
     let hour = (tod / 3_600) as u8;

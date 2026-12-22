@@ -7,15 +7,18 @@
 #[cfg(feature = "tls-intercept")]
 const DIAGNOSTIC_SOURCE: diagnostics::Source = diagnostics::Source::StrandsBox;
 
+mod approval;
 mod audit;
 mod boundary;
 mod capability;
 #[cfg(feature = "tls-intercept")]
 mod client;
+mod context;
 mod effect;
 mod error;
 mod intercept;
 mod mcp;
+mod protocol;
 #[cfg(feature = "tls-intercept")]
 mod proxy;
 mod seams;
@@ -23,11 +26,17 @@ mod tap;
 #[cfg(feature = "tls-intercept")]
 mod transport;
 
+pub use approval::{
+    ApprovalGate, ApprovalTicket, ApprovalVerdict, ApprovalWait, Claim, HeldEffect,
+};
 pub use audit::{Decision as AuditDecision, EgressDecision, RequestId};
 pub use boundary::{
     HeaderMap, InterceptedRequest, InterceptedResponse, Mutation, MutationTarget, Target,
 };
 pub use capability::{CapabilitySet, CredentialCapability, is_bindable_host, normalize_host};
+#[cfg(feature = "tls-intercept")]
+pub use context::KeyedDigest;
+pub use context::{ContextCapability, ContextEdits, refused_context_header};
 pub use effect::{
     EffectAttempt, EffectInterceptor, EffectOutcome, EffectPermit, McpFrame, McpListReply,
     McpSource, ReplyObserver,
@@ -38,10 +47,13 @@ pub use mcp::{
     McpTarget, McpTargetIdentity, canonicalize_mcp_frame, canonicalize_resource_uri,
     mcp_denial_response, refuse_duplicate_mcp_keys,
 };
+pub use protocol::{
+    BodyState, HttpProtocol, JsonEnvelope, Lookup, OperationDirectory, ProtocolView, RequestParts,
+};
 pub use seams::{Emitter, StubEmitter};
 pub use tap::{ExchangeObserver, ExchangeOutcome, ExchangeTap, TappedRequest};
 
 #[cfg(feature = "tls-intercept")]
 pub use intercept::{
-    BackendDial, HostRoots, MitmConfig, MitmHandle, MitmInterceptor, ResponseLimits,
+    BackendDial, BodyDigestKey, HostRoots, MitmConfig, MitmHandle, MitmInterceptor, ResponseLimits,
 };

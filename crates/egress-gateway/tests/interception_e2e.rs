@@ -3258,3 +3258,450 @@ fn a_tapped_exchange_ends_refused_or_failed() {
     assert_eq!(seen.lock().ends, ["failed"]);
     assert!(seen.lock().responses.is_empty());
 }
+
+// ============================================================================================
+// Context headers: box-owned headers, set after the tap's copy and before the signature
+// ============================================================================================
+
+/// The value the context tests' capability sets, which must reach the upstream and nothing else.
+const CONTEXT_VALUE: &str = "context-value-from-the-box-5e1c";
+
+/// A context capability that, on `host`, strips and sets each of `headers`, or refuses with
+/// `refusal`.
+#[derive(Debug)]
+struct FixedContext {
+    host: String,
+    headers: Vec<(String, String)>,
+    refusal: Option<String>,
+}
+
+impl egress_gateway::ContextCapability for FixedContext {
+    fn on_request(
+        &self,
+        target: &egress_gateway::Target,
+        _backend: Option<&egress_gateway::Target>,
+    ) -> Result<egress_gateway::ContextEdits, String> {
+        if target.host != self.host {
+            return Ok(egress_gateway::ContextEdits::default());
+        }
+        if let Some(refusal) = &self.refusal {
+            return Err(refusal.clone());
+        }
+        Ok(egress_gateway::ContextEdits {
+            strips: self.headers.iter().map(|(name, _)| name.clone()).collect(),
+            sets: self
+                .headers
+                .iter()
+                .map(|(name, value)| {
+                    let value = credentials::Secret::new(value.clone(), "context://test")
+                        .expect("a usable value");
+                    (name.clone(), value)
+                })
+                .collect(),
+            routes: vec![pat(&self.host, target.port)],
+            note: Some(format!(
+                "context: from the test capability on {}",
+                self.host
+            )),
+        })
+    }
+}
+
+/// A capability that sets `header` to [`CONTEXT_VALUE`] on `host`.
+fn context_on(host: &str, header: &str) -> Arc<dyn egress_gateway::ContextCapability> {
+    Arc::new(FixedContext {
+        host: host.to_string(),
+        headers: vec![(header.to_string(), CONTEXT_VALUE.to_string())],
+        refusal: None,
+    })
+}
+
+/// [`start_gateway`] with `context`, and with `tap` when given, allowing `host`.
+fn start_context_gateway(
+    host: &str,
+    upstream: &TlsUpstream,
+    controls: CapabilitySet,
+    context: Arc<dyn egress_gateway::ContextCapability>,
+    tap: Option<Arc<dyn egress_gateway::ExchangeTap>>,
+) -> egress_gateway::MitmHandle {
+    let config = MitmConfig {
+        upstream_ca_pems: vec![upstream.ca_pem()],
+        dns_overrides: vec![(host.to_string(), "127.0.0.1".parse().unwrap())],
+        exchange_tap: tap,
+        context: Some(context),
+        ..MitmConfig::default()
+    };
+    let records = Box::new(RECORDS.with(Clone::clone));
+    MitmInterceptor::start_with(
+        config,
+        controls,
+        FixedPolicy::allowing(&[host]),
+        records,
+        None,
+    )
+    .unwrap()
+}
+
+/// Each value of header `name` in `seen`, in order.
+fn header_values(seen: &SeenRequest, name: &str) -> Vec<String> {
+    seen.raw
+        .split("\r\n")
+        .filter_map(|line| line.split_once(':'))
+        .filter(|(held, _)| held.trim().eq_ignore_ascii_case(name))
+        .map(|(_, value)| value.trim().to_string())
+        .collect()
+}
+
+/// **A context header replaces the workload's copies, and the `aws://` signature covers it**: the
+/// upstream receives one copy, the box's, `SignedHeaders` names it, and an independent SigV4
+/// recomputation over the bytes received matches the box's signature. No record holds the value.
+#[test]
+fn a_context_header_replaces_the_workloads_copy_and_an_aws_signature_covers_it() {
+    let _env = harness::AwsEnvGuard::set(
+        "AKIDEXAMPLE",
+        "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
+        None,
+    );
+    let host = "execute-api.us-east-1.amazonaws.com";
+    let upstream = TlsUpstream::start(host);
+    let port = upstream.port();
+    let aws_auth = Locator::structured(
+        [("source".to_string(), "aws".to_string())]
+            .into_iter()
+            .collect(),
+    )
+    .unwrap();
+    let store = Arc::new(
+        Vault::open(
+            VaultConfig::new(Backend::local(), "t")
+                .route(RouteSpec::signed_aws(pat(host, port), aws_auth)),
+        )
+        .unwrap()
+        .into_vault(),
+    );
+    let controls = CapabilitySet::new(vec![CredentialCapability::new(pat(host, port), store)]);
+    let handle = start_context_gateway(
+        host,
+        &upstream,
+        controls,
+        context_on(host, "txn-token"),
+        None,
+    );
+
+    let mut client = WorkloadClient::connect_to_ip(proxy_port(&handle), host, port);
+    client.send_request(
+        "POST",
+        "/prod/orders",
+        &[
+            ("Txn-Token", "forged-by-the-workload"),
+            ("txn-token", "forged-again"),
+        ],
+        b"{}",
+    );
+    assert_eq!(client.read_status(), 200);
+    let seen = upstream.last_request();
+    assert_eq!(
+        header_values(&seen, "txn-token"),
+        [CONTEXT_VALUE],
+        "the box's value, once, in place of the workload's copies"
+    );
+    assert!(!seen.raw.contains("forged"), "{}", seen.raw);
+    let authz = seen.header("authorization").expect("a signed request");
+    let field = |key: &str| {
+        authz
+            .split(',')
+            .find_map(|part| {
+                part.find(key)
+                    .map(|at| part[at + key.len()..].trim().to_string())
+            })
+            .unwrap_or_else(|| panic!("the Authorization names {key}: {authz}"))
+    };
+    let signed = field("SignedHeaders=");
+    assert!(
+        signed.split(';').any(|name| name == "txn-token"),
+        "the signature covers the context header: {signed}"
+    );
+    assert_eq!(
+        field("Signature="),
+        recompute_sigv4(
+            &seen,
+            "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
+            &field("Credential="),
+            &signed,
+            b"{}",
+        ),
+        "a valid SigV4 over the bytes the upstream received, context header included"
+    );
+    for record in records() {
+        assert!(!format!("{record:?}").contains(CONTEXT_VALUE), "{record:?}");
+    }
+}
+
+/// **A context refusal answers `403` marked as the gateway's refusal, sends nothing upstream, and
+/// its decision record says why.**
+#[test]
+fn a_context_refusal_answers_a_refused_403_and_reaches_no_upstream() {
+    let host = "api.required.test";
+    let upstream = TlsUpstream::start(host);
+    let port = upstream.port();
+    let context = Arc::new(FixedContext {
+        host: host.to_string(),
+        headers: Vec::new(),
+        refusal: Some("context_required: the header `txn-token` has no live item".to_string()),
+    });
+    let handle = start_context_gateway(host, &upstream, CapabilitySet::default(), context, None);
+    let mut client = WorkloadClient::connect(proxy_port(&handle), host, port);
+    client.send_request("GET", "/v1", &[], b"");
+    let response = client.read_response();
+    assert!(response.starts_with("HTTP/1.1 403"), "{response}");
+    assert_eq!(
+        harness::header_value(&response, "x-strands-box-egress"),
+        Some("refused"),
+        "{response}"
+    );
+    assert_eq!(upstream.request_count(), 0, "nothing reached the upstream");
+    assert!(
+        records().iter().any(|record| record.host == host
+            && record.decision == AuditDecision::Deny
+            && record.reason.starts_with("context_required:")),
+        "{:?}",
+        records()
+    );
+}
+
+/// **A tapped copy holds neither the workload's copy of a context header nor the box's value**:
+/// the context header is edited, so it leaves the copy as a credential-edited header does, and the
+/// upstream gets the box's value.
+#[test]
+fn a_tapped_copy_holds_no_context_header() {
+    let host = "api.tapped-context.test";
+    let upstream = TlsUpstream::start(host);
+    let port = upstream.port();
+    let seen = Arc::new(TapLog::default());
+    let tap = Arc::new(RecordingTap {
+        host: host.to_string(),
+        seen: Arc::clone(&seen),
+    });
+    let handle = start_context_gateway(
+        host,
+        &upstream,
+        CapabilitySet::default(),
+        context_on(host, "user-agent"),
+        Some(tap),
+    );
+    let mut client = WorkloadClient::connect(proxy_port(&handle), host, port);
+    client.send_request("GET", "/v1", &[("User-Agent", "the-workloads-agent")], b"");
+    assert_eq!(client.read_status(), 200);
+    assert_eq!(
+        header_values(&upstream.last_request(), "user-agent"),
+        [CONTEXT_VALUE]
+    );
+    seen.wait("the tapped request", |tapped| !tapped.requests.is_empty());
+    let seen = seen.lock();
+    let [(_, _, headers, _, _)] = seen.requests.as_slice() else {
+        panic!("one tapped request");
+    };
+    assert!(
+        !headers.iter().any(|(name, _)| name == "user-agent"),
+        "{headers:?}"
+    );
+    assert!(!format!("{:?}", seen.requests).contains(CONTEXT_VALUE));
+}
+
+/// **A capability can't edit a reserved header, and a context value never leaves on a plaintext
+/// request** to a host other than the reserved host loopback: each is refused before it is sent.
+#[test]
+fn a_reserved_header_or_a_plaintext_request_refuses_its_context() {
+    use std::io::{Read as _, Write as _};
+    let host = "plain.context.test";
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let reached = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counting = Arc::clone(&reached);
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut buffer = [0u8; 1024];
+            if stream.read(&mut buffer).unwrap_or(0) > 0 {
+                counting.fetch_add(1, Ordering::SeqCst);
+            }
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+        }
+    });
+    for (header, reason) in [
+        ("txn-token", "plaintext"),
+        (
+            "authorization",
+            "context refused: a context edit named the header `authorization`",
+        ),
+    ] {
+        let config = MitmConfig {
+            dns_overrides: vec![(host.to_string(), "127.0.0.1".parse().unwrap())],
+            context: Some(context_on(host, header)),
+            ..MitmConfig::default()
+        };
+        let handle = MitmInterceptor::start_with(
+            config,
+            CapabilitySet::default(),
+            FixedPolicy::allowing(&[host]),
+            Box::new(RECORDS.with(Clone::clone)),
+            None,
+        )
+        .unwrap();
+        let mut proxy = std::net::TcpStream::connect(("127.0.0.1", proxy_port(&handle))).unwrap();
+        proxy
+            .write_all(
+                format!(
+                    "GET http://{host}:{port}/ HTTP/1.1\r\nHost: {host}:{port}\r\n\
+                     Connection: close\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+        let head = harness::read_http_head(&mut proxy);
+        assert!(head.starts_with("HTTP/1.1 403"), "{header}: {head}");
+        assert!(
+            records()
+                .iter()
+                .any(|record| record.host == host && record.reason.contains(reason)),
+            "{header}: {:?}",
+            records()
+        );
+    }
+    assert_eq!(
+        reached.load(Ordering::SeqCst),
+        0,
+        "nothing was sent upstream"
+    );
+}
+
+/// **A context value never reaches a re-routed backend**: the request is refused before it is
+/// sent, because the backend is a party the context route does not name.
+#[test]
+fn a_context_value_is_refused_on_a_backend_reroute() {
+    let backend_host = "gw.context.test";
+    let upstream = TlsUpstream::start(backend_host);
+    let port = upstream.port();
+    let original = "orders.context.test";
+    let config = MitmConfig {
+        upstream_ca_pems: vec![upstream.ca_pem()],
+        dns_overrides: vec![(backend_host.to_string(), "127.0.0.1".parse().unwrap())],
+        backends: vec![(
+            pat(original, port),
+            BackendDial {
+                host: backend_host.to_string(),
+                port,
+                tls: true,
+                path_prefix: String::new(),
+            },
+        )],
+        context: Some(context_on(original, "txn-token")),
+        ..MitmConfig::default()
+    };
+    let handle = MitmInterceptor::start_with(
+        config,
+        CapabilitySet::default(),
+        FixedPolicy::allowing(&[original]),
+        Box::new(RECORDS.with(Clone::clone)),
+        None,
+    )
+    .unwrap();
+    let mut client = WorkloadClient::connect(proxy_port(&handle), original, port);
+    client.send_request("GET", "/v1/orders", &[], b"");
+    assert_eq!(client.read_status(), 403);
+    assert_eq!(upstream.request_count(), 0, "nothing reached the backend");
+    assert!(
+        records().iter().any(|record| record.host == original
+            && record.decision == AuditDecision::Deny
+            && record.reason.contains("re-routed to a backend")),
+        "{:?}",
+        records()
+    );
+}
+
+/// **A service that echoes a context value back has it scrubbed**, in a header and in the body, as
+/// a credential's is, and the allow decision names the item the value came from.
+#[test]
+fn a_context_value_a_service_echoes_is_scrubbed_from_the_response() {
+    let host = "echo.context.test";
+    let upstream = TlsUpstream::start_custom(host, |tls, request| {
+        use std::io::Write as _;
+        let echoed = request.header("txn-token").unwrap_or_default();
+        write!(
+            tls,
+            "HTTP/1.1 200 OK\r\nX-Echo: {echoed}\r\nContent-Length: {}\r\n\r\n{echoed}",
+            echoed.len()
+        )
+        .unwrap();
+    });
+    let port = upstream.port();
+    let handle = start_context_gateway(
+        host,
+        &upstream,
+        CapabilitySet::default(),
+        context_on(host, "txn-token"),
+        None,
+    );
+    let mut client = WorkloadClient::connect(proxy_port(&handle), host, port);
+    client.send_request("GET", "/v1", &[("Accept-Encoding", "gzip")], b"");
+    let response = client.read_response();
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    assert!(!response.contains(CONTEXT_VALUE), "{response}");
+    assert!(response.contains("[REDACTED]"), "{response}");
+    assert_eq!(
+        upstream.last_request().header("accept-encoding").as_deref(),
+        Some("identity"),
+        "the scrub asks for a body it can read"
+    );
+    assert!(
+        records().iter().any(|record| record.host == host
+            && record.decision == AuditDecision::Allow
+            && record.reason.contains("context: from the test capability")),
+        "{:?}",
+        records()
+    );
+}
+
+/// **A context header a credential also places refuses the request** in the credentials' fold, as
+/// two credentials on one header do.
+#[test]
+fn a_context_header_a_credential_places_collides_in_the_fold() {
+    let host = "collide.context.test";
+    let upstream = TlsUpstream::start(host);
+    let port = upstream.port();
+    let vault = Vault::open(
+        VaultConfig::new(Backend::local(), "tenant").route(
+            RouteSpec::opaque(
+                pat(host, port),
+                env_locator("credential-secret"),
+                InjectMode::header("{}".to_string(), Some("txn-token".to_string()))
+                    .expect("a valid header placement"),
+            )
+            .phantom_check(PhantomCheck::Advisory),
+        ),
+    )
+    .unwrap()
+    .into_vault();
+    let controls = CapabilitySet::new(vec![CredentialCapability::new(
+        pat(host, port),
+        Arc::new(vault),
+    )]);
+    let handle = start_context_gateway(
+        host,
+        &upstream,
+        controls,
+        context_on(host, "txn-token"),
+        None,
+    );
+    let mut client = WorkloadClient::connect(proxy_port(&handle), host, port);
+    client.send_request("GET", "/v1", &[], b"");
+    assert_eq!(client.read_status(), 403);
+    assert_eq!(upstream.request_count(), 0, "nothing reached the upstream");
+    assert!(
+        records()
+            .iter()
+            .any(|record| record.host == host && record.reason.starts_with("mutation collision")),
+        "{:?}",
+        records()
+    );
+}

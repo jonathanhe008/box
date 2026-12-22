@@ -42,6 +42,10 @@ struct SourceRequestSchema {
     schema: Result<Arc<RequestSchema>, Arc<PolicyError>>,
 }
 
+/// One authored rule: its position, its macro-expanded text, and the per-tool actions its head
+/// names.
+pub(super) type AuthoredRule = (usize, String, BTreeSet<(String, String)>);
+
 #[derive(Debug, Clone)]
 struct ProposalState {
     operator: Operator,
@@ -84,6 +88,8 @@ struct LiveAuthority {
     degraded_tools: BTreeSet<(String, String)>,
     /// Whether an authored policy is installed; with none, log-only mode lets nothing through.
     installed_policy: bool,
+    /// How many reloads replaced the authored policy, which a held call compares on its answer.
+    reloads: u64,
 }
 
 enum StagedAuthority<'a> {
@@ -131,6 +137,7 @@ impl Authority {
                 pending_tools: BTreeSet::new(),
                 degraded_tools: BTreeSet::new(),
                 installed_policy: !sources.is_empty(),
+                reloads: 0,
             }),
             warnings,
             log_only: false,
@@ -245,6 +252,7 @@ impl Authority {
                 pending_tools,
                 degraded_tools: BTreeSet::new(),
                 installed_policy: !sources.is_empty(),
+                reloads: 0,
             }),
             warnings,
             log_only: false,
@@ -328,6 +336,7 @@ impl Authority {
                 // through, so a forbid source on a box with no policy never turns a default deny
                 // into an allow.
                 live.installed_policy = !sources.is_empty();
+                live.reloads += 1;
                 drop(live);
                 *proposal_guard = Some(proposed);
                 return Ok(displaced);
@@ -383,6 +392,7 @@ impl Authority {
         if live.readiness == Readiness::Discovering {
             live.pending_tools = pending_typed_tools(&proposed);
         }
+        live.reloads += 1;
         proposed.request_schemas.clear();
         drop(live);
         *proposal_guard = Some(proposed);
@@ -405,6 +415,66 @@ impl Authority {
             }),
             StagedAuthority::Rejected { reason } => Ok(SchemaStage::Rejected { reason }),
         }
+    }
+
+    /// Each authored rule, by its position, as its macro-expanded text and the per-tool actions
+    /// its head names; empty when the authority was not opened for staging.
+    pub(super) fn authored_rules(&self) -> Vec<AuthoredRule> {
+        let Ok(proposal) = self.proposal.lock() else {
+            return Vec::new();
+        };
+        proposal.as_ref().map_or_else(Vec::new, |proposal| {
+            proposal
+                .candidates
+                .iter()
+                .map(|candidate| {
+                    (
+                        candidate.ordinal,
+                        candidate.expanded_source.clone(),
+                        candidate.head_tools.clone(),
+                    )
+                })
+                .collect()
+        })
+    }
+
+    /// Each rule of the complete policy that does not validate against every schema staged so
+    /// far, named by its `@id` or position, with why; `None` when every rule validates, or when
+    /// the authority was not opened for staging.
+    pub(super) fn complete_refusal(&self) -> Option<String> {
+        let proposal = self.proposal.lock().ok()?;
+        let proposal = proposal.as_ref()?;
+        let refused = check_canonical_policy_set(
+            &proposal.complete_policy_set(),
+            &proposal.grammar_schemas,
+            &proposal.schema_sources(),
+            &proposal.operator,
+            &[],
+        )
+        .err()?;
+        let named: Vec<String> = refused
+            .findings
+            .iter()
+            .map(|finding| {
+                let rules: Vec<String> = finding
+                    .rules()
+                    .iter()
+                    .map(|rule| match rule.id() {
+                        Some(id) => format!("rule {id:?}"),
+                        None => format!("rule {}", rule.position()),
+                    })
+                    .collect();
+                match rules.as_slice() {
+                    [] => finding.message().to_string(),
+                    rules => format!("{}: {}", rules.join(", "), finding.message()),
+                }
+            })
+            .collect();
+        Some(if named.is_empty() {
+            refused.error.to_string()
+        } else {
+            named.join("; ")
+        })
     }
 
     /// Returns the selected schema's authority while its live lock remains held.
@@ -588,6 +658,66 @@ impl Authority {
         request: ActionRequest<'_>,
     ) -> (Decision, Option<RequestId>) {
         self.decide_as_authored(governed, principal, request)
+    }
+
+    /// Whether an authored rule's head names `identity`'s per-tool or per-operation action. A
+    /// poisoned or absent proposal reads as named, so an unreadable body still denies.
+    #[cfg(feature = "egress-adapter")]
+    pub(super) fn names_action(&self, identity: &ActionIdentity) -> bool {
+        let ActionIdentity::McpTool { namespace, tool } = identity else {
+            return false;
+        };
+        let named = (namespace.clone(), tool.clone());
+        self.proposal.lock().map_or(true, |proposal| {
+            proposal.as_ref().is_none_or(|proposal| {
+                proposal
+                    .candidates
+                    .iter()
+                    .any(|candidate| candidate.head_tools.contains(&named))
+            })
+        })
+    }
+
+    /// Whether a rule's head names any action of `namespace`; a poisoned or absent proposal reads
+    /// as named, so a body whose call Box can't read still denies.
+    #[cfg(feature = "egress-adapter")]
+    pub(super) fn names_any_action_of(&self, namespace: &str) -> bool {
+        self.proposal.lock().map_or(true, |proposal| {
+            proposal.as_ref().is_none_or(|proposal| {
+                proposal.candidates.iter().any(|candidate| {
+                    candidate
+                        .head_tools
+                        .iter()
+                        .any(|(named, _)| named == namespace)
+                })
+            })
+        })
+    }
+
+    /// Whether `request` fits the staged schema of `identity`'s action; an action not staged yet
+    /// fits, since its refinement decides it as pending.
+    #[cfg(feature = "egress-adapter")]
+    pub(super) fn conforms(
+        &self,
+        principal: &Principal,
+        request: &Request<'_>,
+        identity: &ActionIdentity,
+    ) -> bool {
+        self.live.lock().is_ok_and(|live| {
+            let schema = live.engine.request_schema();
+            identity
+                .cedar_uid()
+                .is_ok_and(|action| !schema.declares_tool_action(&action))
+                || schema.admits(principal, request, identity)
+        })
+    }
+
+    /// The name of each installed log-only rule.
+    pub(super) fn log_only_rules(&self) -> Vec<String> {
+        self.live
+            .lock()
+            .map(|live| live.engine.log_only_rules())
+            .unwrap_or_default()
     }
 
     /// Whether log-only mode applies to `live`: it is on, and an authored policy is installed, so
@@ -779,6 +909,22 @@ impl Authority {
         request: &Request<'_>,
         identity: &ActionIdentity,
     ) -> (Decision, Option<PendingToolResponse>) {
+        let (decision, pending) =
+            self.refine_locked(live, request_schema, governed, principal, request, identity);
+        // A call that goes on to the server, or waits for an approver to let it, owes a response.
+        let pending = pending.filter(|_| decision.is_allow() || decision.requires_approval());
+        (decision, pending)
+    }
+
+    fn refine_locked(
+        &self,
+        live: &LiveAuthority,
+        request_schema: &RequestSchema,
+        governed: &GovernedBox,
+        principal: &Principal,
+        request: &Request<'_>,
+        identity: &ActionIdentity,
+    ) -> (Decision, Option<PendingToolResponse>) {
         if let ActionIdentity::McpTool { namespace, tool } = identity {
             let key = (namespace.clone(), tool.clone());
             if live.degraded_tools.contains(&key) {
@@ -806,23 +952,61 @@ impl Authority {
             (Decision::no_match(), None)
         };
         let decision = match decision {
-            // No per-tool rule matched: ride the coarse `mcp:call` allow rather than default-denying.
+            // No per-tool rule matched: ride the coarse `mcp:call` allow rather than default-denying,
+            // naming any log-only `forbid` that would have denied it.
             Decision::Deny {
                 reason: crate::DenyReason::NoMatch,
+                attribution,
                 ..
-            } => Decision::Allow {
-                rule: crate::RuleId::default_deny(),
-                attribution: Vec::new(),
-                resource: String::new(),
-                would_deny: None,
+            } => match attribution.first().map(|witness| witness.rule.clone()) {
+                Some(rule) => Decision::Allow {
+                    rule,
+                    attribution,
+                    resource: String::new(),
+                    would_deny: Some(crate::DenyReason::Forbidden),
+                    approval: None,
+                },
+                None => Decision::Allow {
+                    rule: crate::RuleId::default_deny(),
+                    attribution: Vec::new(),
+                    resource: String::new(),
+                    would_deny: None,
+                    approval: None,
+                },
             },
-            // An explicit `forbid`, an internal fault, or an allow — enforce as decided, unless
-            // log-only mode lets a recorded `forbid` through.
-            other => other.unenforced_when(self.lets_denials_through(live), pending.is_some()),
+            other => other,
         };
-        // Only a call that goes on to the server owes a response.
-        let pending = pending.filter(|_| decision.is_allow());
+        // An explicit `forbid`, an internal fault, or an allow — enforce as decided, unless
+        // log-only mode lets a recorded `forbid` through; an enforced `forbid` whose rules all
+        // carry `@approve` waits for an approver.
+        let decision = decision
+            .unenforced_when(self.lets_denials_through(live), pending.is_some())
+            .awaiting_approval();
+        // Only a call that goes on to the server, now or once approved, owes a response.
+        let pending = pending.filter(|_| decision.is_allow() || decision.requires_approval());
         (decision, pending)
+    }
+
+    /// How many reloads have replaced the authored policy.
+    pub(super) fn reloads(&self) -> Option<u64> {
+        self.live.lock().ok().map(|live| live.reloads)
+    }
+
+    /// The `held` refinement verdict, decided while `reloads` reloads had run, once its approval
+    /// ended as `outcome`, under the live lock: a reload since then refuses it.
+    pub(super) fn resolve_held(
+        &self,
+        held: Decision,
+        reloads: u64,
+        mut outcome: crate::ApprovalOutcome,
+    ) -> Decision {
+        let Ok(live) = self.live.lock() else {
+            return Decision::internal_fault();
+        };
+        if live.reloads != reloads && outcome.state == crate::ApprovalState::Approved {
+            outcome.state = crate::ApprovalState::Superseded;
+        }
+        held.resolved(outcome)
     }
 
     /// Records the `::response` that one allowed per-tool `tools/call` owes.
@@ -859,6 +1043,7 @@ impl Authority {
                 pending_tools: BTreeSet::new(),
                 degraded_tools: BTreeSet::new(),
                 installed_policy: !sources.is_empty(),
+                reloads: 0,
             }),
             warnings: Vec::new(),
             log_only: false,
@@ -888,6 +1073,7 @@ impl Authority {
                 pending_tools: BTreeSet::new(),
                 degraded_tools: BTreeSet::new(),
                 installed_policy: !sources.is_empty(),
+                reloads: 0,
             }),
             warnings: Vec::new(),
             log_only: false,
@@ -1770,6 +1956,7 @@ permit(principal, action == Box::Action::"mcp:call", resource) when { context.in
                     body_bytes: 1,
                     intercepted: true,
                     websocket: false,
+                    view: crate::HttpView::UNKNOWN,
                 }),
             )
             .1
@@ -1786,6 +1973,7 @@ permit(principal, action == Box::Action::"mcp:call", resource) when { context.in
             status: Some(200),
             intercepted: true,
             websocket: false,
+            view: crate::HttpView::UNKNOWN,
         }
     }
 

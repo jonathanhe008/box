@@ -148,11 +148,11 @@ impl PolicySources {
             }
         }
         let kept: Vec<_> = composition.forbids.values().cloned().collect();
-        (inner.controls)(
-            PolicyIdentity::of(sources)
-                .with_forbids(&kept)
-                .installed(inner.enforcement),
-        );
+        (inner.controls)(installed(
+            &PolicyIdentity::of(sources).with_forbids(&kept),
+            inner.enforcement,
+            &inner.engine,
+        ));
         composition.operator = sources.to_vec();
         Ok(())
     }
@@ -290,8 +290,7 @@ impl Sources {
             }
             Ok(_) => {
                 (self.controls)(
-                    identity
-                        .installed(self.enforcement)
+                    installed(&identity, self.enforcement, &self.engine)
                         .sourced(name, version.as_deref()),
                 );
                 composition.forbids = forbids;
@@ -420,6 +419,22 @@ impl Capability for PolicyDoor {
     fn stopped(&self, _peer: &Peer) {}
 }
 
+/// The `policy_installed` record of `engine`'s new composition, disclosing its log-only rules.
+fn installed(
+    identity: &PolicyIdentity,
+    enforcement: &'static str,
+    engine: &policy::PolicyEngine,
+) -> telemetry::ControlRecord {
+    let log_only = engine.log_only_rules();
+    // A disclosure that cannot be written leaves the record, which names the same rules.
+    let _ = crate::run::telemetry::write_log_only_rules_disclosure(
+        enforcement,
+        &log_only,
+        ::diagnostics::stderr().lock(),
+    );
+    identity.installed(enforcement, log_only)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -504,9 +519,11 @@ when { context.input.host == "paste.example" };"#;
         } else {
             "other"
         };
-        let source = debug
-            .rsplit_once("source: ")
-            .map_or("", |(_, rest)| rest.trim_end_matches(" }"));
+        let source = debug.rsplit_once("source: ").map_or("", |(_, rest)| {
+            let rest = rest.trim_end_matches(" }");
+            rest.split_once(", invocation: ")
+                .map_or(rest, |(source, _)| source)
+        });
         format!("{operation} {source}")
     }
 

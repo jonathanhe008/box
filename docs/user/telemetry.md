@@ -216,8 +216,17 @@ log record's `event_name` field is `strands.box.policy.decision`, and the scope 
 | The decision | `strands.box.policy.action`, `.resource`, `.verdict`, `.cause`, `.reason` on a denial, and `.principal` |
 | The governing rule | `strands.box.policy.rule`, `.description`, `.category`, and `.determining.ids`, which lists every policy that determined the decision |
 | The rule's source | `strands.box.policy.origin`, `.origin_version`, and `.origin_digest`, when the governing rule came from an [extension's policy source](enterprise-extension.md#policy-sources) |
+| An approval | `strands.box.approval.id`, `.state`, and `.approver`, on the one decision of a call an [`@approve` rule](policy.md#a-rule-that-waits-for-an-approver) held |
 | Correlation | `strands.box.request.id` on an egress decision, `jsonrpc.request.id` on an MCP request, `strands.box.invocation.id` while exactly one inbound request is open, and `strands.box.trace.parent_span_id` on the log record |
 | What it was about | `server.address` and `server.port` on a network decision, `http.request.method` on a request, `file.path` on an `fs:*` decision, and `process.command`, `process.command_args`, and `process.working_directory` on a shell decision |
+| The call an HTTP request makes | `strands.box.http.protocol` and `.body_state`, and `rpc.service` and `rpc.method` for the service and operation, as [`http:request`](policy/actions.md#network) reads them; `rpc.system` is `aws-api` for `aws-json` and `aws-query`. `strands.box.http.body.keyed_digest` is the HMAC-SHA-256 of a named call's body of at most 1 MiB, as `hmac-sha256:` and lowercase hex, keyed with the box's [body digest key](config.md#the-body-digest-key) |
+
+The keys are on each decision about an HTTP request that is no WebSocket handshake. `rpc.service`
+and `rpc.method` are present when the request names them. Each holds a name: an identifier, a shape
+name, or identifiers joined by `.` or `/`. A request the gateway refuses for naming two calls
+carries none of them; its `.reason` says why. The digest tells which records carry the same body,
+such as a retried call: one box gives one body the same digest on every run, and a reader without
+the key can't test a guessed body against it.
 
 `strands.box.invocation.id` holds the id, such as `inv-018f6d2e4a1b9c3d5e7f0a2b4c6d`, that Box gave
 the one request an [HTTP-mode `[[agent.ingress]]`](config.md#http-mode) had open when the decision
@@ -230,10 +239,21 @@ made while one request is open carries that request's id, and an agent can shift
 later request's window. Only the ingress relay names an invocation. The agent's own records arrive
 with every `strands.box.` key removed, so the agent cannot claim one.
 
-`strands.box.policy.verdict` holds `deny` or `permit`. `strands.box.policy.cause` holds one of six
-values: `permitted`, `forbidden`, `no_match`, `policy_pending`, `internal_fault`, and `enforcement`.
+A request whose operation a [declared model](config.md#gateway) types also carries
+`strands.box.http.operation_type`: `read` for an operation the model marks `@readonly`, else
+`write`. When a per-operation rule decided it, `.action` names the per-operation action, such as
+`com_example_Orders::Action::"CancelOrder"`, and `.rule` that rule; when none did, the record names
+the `http:request` rule that admitted it. A `@sensitive` member reaches no record.
 
-In [log-only mode](policy.md#log-only-mode), a denial that Box let through keeps `verdict = deny` and
+`strands.box.policy.verdict` holds `deny` or `permit`. `strands.box.policy.cause` holds one of
+twelve values: `permitted`, `forbidden`, `no_match`, `policy_pending`, `internal_fault`,
+`enforcement`; `body_unreadable`, for a [per-operation action](policy/actions.md#per-operation-actions)
+a rule names whose body Box couldn't read; and, for a held call that wasn't approved,
+`approval_rejected`, `approval_expired`, `approval_unavailable`, `approval_abandoned`, and
+`approval_superseded`. An approved call is a `permit` with the cause `permitted` and
+`strands.box.approval.state = approved`.
+
+In [log-only mode](policy.md#log-only-mode), and for a [log-only rule](policy.md#a-rules-enforcement), a denial that Box let through keeps `verdict = deny` and
 the policy's own cause and rules, and also carries `strands.box.policy.enforced = false`. The run's
 first such denial also carries `strands.box.policy.first_flip = true`, because later decisions can
 differ from what an enforcing run would decide. `strands.box.policy.would_deny.ids` lists every
@@ -242,7 +262,9 @@ missing `permit` appears as `<default-deny>`. A record Box applied carries `woul
 when a step log-only let through came before what really blocked the action, such as the kernel or
 a floor, so a trial still finds that rule. An applied record never carries `enforced` or
 `first_flip`, so `verdict == "deny"` finds every would-deny, and `enforced` separates them from real
-blocks.
+blocks. A would-deny whose every rule carries `@approve` also carries
+`strands.box.policy.would_approve = true`: enforced, it would have held the call for an approver
+rather than refused it.
 
 A record whose cause is `internal_fault` also carries the key `error.type`, with the value
 `strands.box.policy.evaluation_error`.
@@ -347,15 +369,21 @@ A control-plane record states one change to the authority this box holds. The sc
 
 | Key | Value |
 |---|---|
-| `strands.box.control.operation` | `policy_installed`, `policy_refused`, `schema_installed`, `discovery_complete`, `box_started`, `workload_started`, `box_stopped`, `secret_fetched`, `extension_started`, `extension_stopped`, `ingress_unread`, or `ingress_unread_closed` |
+| `strands.box.control.operation` | `policy_installed`, `policy_refused`, `schema_installed`, `discovery_complete`, `box_started`, `workload_started`, `box_stopped`, `secret_fetched`, `extension_started`, `extension_stopped`, `ingress_unread`, `ingress_unread_closed`, `context_set`, `context_cleared`, `context_withheld`, `approval_requested`, or `approval_resolved` |
 | `strands.box.control.outcome` | `ok`, or `refused` |
 | `strands.box.control.subject` | what the operation was about |
 | `strands.box.control.reason` | why a refusal happened |
 | `strands.box.control.detail` | further text the operation carries |
 | `strands.box.control.enforcement` | on `policy_installed`, how the policy's verdicts apply: `enforce` or `log_only` |
-| `strands.box.control.digest` | on `policy_installed`, the SHA-256 of each policy source's text, as `sha256:` and lowercase hex, comma-separated in the order the subject names the sources. Absent when no policy source is composed. On `extension_started`, the SHA-256 of the extension's program file |
+| `strands.box.control.digest` | on `policy_installed`, the SHA-256 of each policy source's text, as `sha256:` and lowercase hex, comma-separated in the order the subject names the sources. Absent when no policy source is composed. On `extension_started`, the SHA-256 of the extension's program file. On `context_set`, the [keyed digest](enterprise-extension.md#context-records) of the item's value, `hmac-sha256:` and lowercase hex, and on `context_withheld`, of each withheld value, in the order the detail names the headers |
 | `strands.box.control.origin` | on a `policy_installed` or `policy_refused` record an extension's `policy/set` or `policy/remove` caused, the source that changed, as `<extension>/<name>` |
 | `strands.box.control.origin_version` | with `strands.box.control.origin`, the version `policy/set` gave it. Absent on a removal |
+| `strands.box.control.log_only.ids` | on `policy_installed`, each installed rule that states [`@enforcement("log_only")`](policy.md#a-rules-enforcement), by its `@id` or engine id, comma-separated. Absent when there is none |
+| `strands.box.invocation.id` | on `approval_requested` and `approval_resolved`, the one HTTP-mode ingress request open as the call was held, when exactly one was |
+
+An `approval_requested` record states that a call an [`@approve` rule](policy.md#a-rule-that-waits-for-an-approver)
+held was sent to the extension granted `approval`, and an `approval_resolved` record states how
+its approval ended. [Approvals](enterprise-extension.md#approvals) lists what each carries.
 
 A `workload_started` record states that the box finished its setup and the workload is running inside
 its containment. The box writes `box_started` before it records `policy_installed` and builds the sandbox, and
@@ -401,6 +429,13 @@ port, such as `port 8080`, and the detail is the reason, such as
 `the connection was upgraded`. An `ingress_unread_closed` record, with the same subject, states
 that one such connection closed. Stamping is off while more `ingress_unread` than
 `ingress_unread_closed` records are open.
+
+A `context_set` record states one [context item](enterprise-extension.md#contextset) an extension declared
+or set, or one Box refused: its id as the subject, the digest of a value, and a detail with its
+header, routes, invocation, expiry, requirement, provenance, and extension. A `context_cleared` record
+states one item cleared. A `context_withheld` record states the headers an
+[ingress withheld](config.md#withhold) from one request, with the invocation as the subject. No
+context record carries a value.
 
 ## Reading a records file
 
