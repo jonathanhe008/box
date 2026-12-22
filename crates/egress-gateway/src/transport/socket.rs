@@ -262,6 +262,10 @@ impl<S> Counted<S> {
             head,
         }
     }
+
+    pub(crate) fn into_inner(self) -> S {
+        self.inner
+    }
 }
 
 impl<S: AsyncRead + Unpin> AsyncRead for Counted<S> {
