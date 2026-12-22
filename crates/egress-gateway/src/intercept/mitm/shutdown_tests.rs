@@ -83,6 +83,8 @@ impl Gateway {
             effect_interceptor: policy,
             reply_copies: Arc::new(body::CopyBudget::for_limit(1024)),
             listening: None,
+            pool: Arc::default(),
+            dns: Default::default(),
         });
         let connections = Arc::new(Connections::new(max));
         let worker_connections = connections.clone();

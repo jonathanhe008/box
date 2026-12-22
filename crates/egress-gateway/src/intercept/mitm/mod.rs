@@ -19,8 +19,10 @@ use rustls::ClientConfig;
 
 use self::ca::EphemeralCa;
 use self::handle::BoundTransport;
+use self::resolve::DnsCache;
 use crate::audit::EgressDecision;
 use crate::capability::CapabilitySet;
+use crate::client::pool::IdlePool;
 use crate::effect::EffectInterceptor;
 use crate::error::{ProxyError, Result};
 use crate::seams::Emitter;
@@ -175,6 +177,10 @@ pub(crate) struct SharedState {
     pub(crate) reply_copies: Arc<body::CopyBudget>,
     /// The TCP address this gateway listens on, which it never dials; `None` for AF_UNIX.
     pub(crate) listening: Option<SocketAddr>,
+    /// Idle upstream connections a later request to the same decided address can reuse.
+    pub(crate) pool: Arc<IdlePool>,
+    /// Recent resolver answers, consulted only after the host decision.
+    dns: DnsCache,
 }
 
 impl SharedState {
@@ -365,6 +371,8 @@ impl MitmInterceptor {
                 Bound::Tcp(_, address) => Some(*address),
                 Bound::Unix(..) => None,
             },
+            pool: Arc::default(),
+            dns: DnsCache::default(),
         });
 
         let connections = Arc::new(listener::Connections::new(config.max_connections));

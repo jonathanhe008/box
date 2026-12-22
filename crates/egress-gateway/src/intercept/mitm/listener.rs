@@ -13,6 +13,7 @@ use super::connect::{ConnectRequest, Invited};
 use super::l7::{self, WorkloadResponse};
 use super::resolve::PinnedDestination;
 use crate::audit::Decision as AuditDecision;
+use crate::client::pool::{PoolKey, UpstreamSocket};
 use crate::effect::{ClaimedEffectPermit, EffectAttempt, EffectOutcome};
 use crate::transport::socket::{Socket, SocketShutdown};
 
@@ -180,14 +181,16 @@ impl OpenUpstreamError {
 ///
 /// When the destination re-routes to a backend, the returned [`BackendDial`] names the host the
 /// upstream leg must present (SNI, certificate, `Host`); `None` leaves the upstream leg on the
-/// original destination.
+/// original destination. `tls_without_backend` is whether the leg speaks TLS when no backend
+/// decides it: a CONNECT tunnel or an upgraded plain request.
 pub(crate) fn open_governed_upstream(
     state: &SharedState,
     connect: &ConnectRequest,
     correlation: &RequestId,
     // Every dial comes through here, so a path that dials with no caller check does not compile.
     _invited: Invited,
-) -> std::result::Result<(TcpStream, Option<BackendDial>), OpenUpstreamError> {
+    tls_without_backend: bool,
+) -> std::result::Result<(UpstreamSocket, Option<BackendDial>), OpenUpstreamError> {
     // Policy decides the host before it is resolved, so a denied destination sends no DNS query: a
     // workload cannot carry data out in the labels of a name the gateway looks up and then refuses.
     // The host decision is the ORIGINAL destination — the agent's intent — even when a backend
@@ -248,60 +251,66 @@ pub(crate) fn open_governed_upstream(
         Some(dial) => (dial.host.as_str(), dial.port),
         None => (connect.host.as_str(), connect.port),
     };
+    // The leg is part of what a kept connection can serve, so it is fixed before the dial.
+    let (leg_host, leg_tls) =
+        l7::upstream_leg(backend.as_ref(), &connect.host, tls_without_backend);
+    let tls_name = leg_tls.then(|| leg_host.to_string());
 
     // Resolve-once + pin, honoring any supervisor DNS override. A resolution failure
     // is a hard 502, never a retry — and never a fallback to the original destination.
     // Policy permitted the host, so the failure is that permit's outcome, a connect that did not
-    // open, as for an address that refuses the dial below; it is not a deny.
+    // open, as for an address that refuses the dial below; it is not a deny. A recent answer for
+    // the same name is reused; every address in it is still decided below.
     let override_ip = state.dns_override(resolve_host);
-    let pinned =
-        match PinnedDestination::resolve_with_override(resolve_host, resolve_port, override_ip) {
-            Ok(pinned) => pinned,
-            Err(error) => {
-                emit_connect_decision(
-                    state,
-                    connect,
-                    AuditDecision::Allow,
-                    &error.to_string(),
-                    correlation.clone(),
-                );
-                // A permit carries no reason, so the resolver's error goes to stderr, as for a
-                // request that fails after it is admitted.
-                let via = backend
-                    .as_ref()
-                    .map(|dial| format!(" (backend {}:{})", dial.host, dial.port))
-                    .unwrap_or_default();
-                diagnostics::diag!(
-                    B0501,
-                    "egress request to {}:{}{via} failed: {error}",
-                    connect.host,
-                    connect.port
-                );
-                // `NotFound` names a host that did not resolve; `PinnedDestination` keeps only the
-                // resolver's message, not its kind.
-                host_permit
-                    .record_outcome(EffectOutcome::ConnectFailed(io::ErrorKind::NotFound))
-                    .map_err(|_| OpenUpstreamError::Failed)?;
-                return Err(OpenUpstreamError::Failed);
-            }
-        };
+    let pinned = match state.dns.resolve(resolve_host, resolve_port, override_ip) {
+        Ok(pinned) => pinned,
+        Err(error) => {
+            emit_connect_decision(
+                state,
+                connect,
+                AuditDecision::Allow,
+                &error.to_string(),
+                correlation.clone(),
+            );
+            // A permit carries no reason, so the resolver's error goes to stderr, as for a
+            // request that fails after it is admitted.
+            let via = backend
+                .as_ref()
+                .map(|dial| format!(" (backend {}:{})", dial.host, dial.port))
+                .unwrap_or_default();
+            diagnostics::diag!(
+                B0501,
+                "egress request to {}:{}{via} failed: {error}",
+                connect.host,
+                connect.port
+            );
+            // `NotFound` names a host that did not resolve; `PinnedDestination` keeps only the
+            // resolver's message, not its kind.
+            host_permit
+                .record_outcome(EffectOutcome::ConnectFailed(io::ErrorKind::NotFound))
+                .map_err(|_| OpenUpstreamError::Failed)?;
+            return Err(OpenUpstreamError::Failed);
+        }
+    };
 
     // Authorization is Cedar's, enforced inside `open_upstream` through the `EffectInterceptor` seam
     // (`EffectAttempt::Connect`) before the socket opens — there is no allow/deny authority in this
     // crate. The Connect carries the ORIGINAL host and port; the backend address and port appear only
     // in the dialled `address`. Every connection is terminated and inspected; see `open_upstream`'s
     // `http_visibility` for why no route is an opaque tunnel.
-    let upstream = open_upstream(state, connect, &pinned, correlation)?;
+    let upstream = open_upstream(state, connect, &pinned, correlation, tls_name)?;
     Ok((upstream, backend))
 }
 
-/// Claim and perform pinned upstream socket attempts shared by TLS and opaque paths.
+/// Claim and perform pinned upstream socket attempts shared by TLS and opaque paths. `tls_name` is
+/// the upstream leg's TLS name, or `None` for a plaintext leg.
 fn open_upstream(
     state: &SharedState,
     connect: &ConnectRequest,
     pinned: &PinnedDestination,
     correlation: &RequestId,
-) -> std::result::Result<TcpStream, OpenUpstreamError> {
+    tls_name: Option<String>,
+) -> std::result::Result<UpstreamSocket, OpenUpstreamError> {
     for address in pinned.pinned_addrs() {
         // A deny-only floor beneath policy, not a destination list: a dial to the gateway's own
         // listener connects the gateway to itself, so the request meets the gateway in place of a
@@ -370,6 +379,24 @@ fn open_upstream(
             correlation.clone(),
         );
 
+        // A connection kept from an earlier exchange to this same permitted address takes the
+        // place of the dial, on this request's own permit. Only a decided address gets here, so a
+        // refused request never touches a kept connection.
+        let key = PoolKey {
+            host: connect.host.clone(),
+            port: connect.port,
+            address,
+            tls_name: tls_name.clone(),
+        };
+        if let Some(kept) = state.pool.checkout(&key)
+            && let Ok(peer) = kept.tcp.peer_addr()
+        {
+            permit
+                .record_outcome(EffectOutcome::Connected(peer))
+                .map_err(|_| OpenUpstreamError::Failed)?;
+            return Ok(kept);
+        }
+
         let upstream = match TcpStream::connect(address) {
             Ok(upstream) => upstream,
             Err(error) => {
@@ -388,7 +415,11 @@ fn open_upstream(
         permit
             .record_outcome(EffectOutcome::Connected(peer))
             .map_err(|_| OpenUpstreamError::Failed)?;
-        return Ok(upstream);
+        return Ok(UpstreamSocket {
+            tcp: upstream,
+            session: None,
+            key,
+        });
     }
 
     Err(OpenUpstreamError::Failed)
@@ -714,6 +745,8 @@ mod tests {
             effect_interceptor: policy,
             reply_copies: Arc::new(super::super::body::CopyBudget::for_limit(1024)),
             listening: None,
+            pool: Arc::default(),
+            dns: Default::default(),
         }
     }
 
@@ -752,7 +785,13 @@ mod tests {
         let pinned = PinnedDestination::from_ips(port, vec![b, a]);
         assert!(
             matches!(
-                open_upstream(&shared, &connect_to(host, port), &pinned, &correlation),
+                open_upstream(
+                    &shared,
+                    &connect_to(host, port),
+                    &pinned,
+                    &correlation,
+                    None
+                ),
                 Err(OpenUpstreamError::Denied(_))
             ),
             "a refused first address aborts the connect"
@@ -773,10 +812,16 @@ mod tests {
         let policy = AddressPolicy::permitting(a);
         let shared = state(policy.clone());
         let pinned = PinnedDestination::from_ips(port, vec![a, b]);
-        let upstream = open_upstream(&shared, &connect_to(host, port), &pinned, &correlation)
-            .ok()
-            .expect("the permitted address connects");
-        assert_eq!(upstream.peer_addr().unwrap(), SocketAddr::new(a, port));
+        let upstream = open_upstream(
+            &shared,
+            &connect_to(host, port),
+            &pinned,
+            &correlation,
+            None,
+        )
+        .ok()
+        .expect("the permitted address connects");
+        assert_eq!(upstream.tcp.peer_addr().unwrap(), SocketAddr::new(a, port));
         assert_eq!(policy.seen(), vec![(SocketAddr::new(a, port), true)]);
         assert_eq!(
             permitted.accepted_reaching(permitted_before + 1),
@@ -816,6 +861,7 @@ mod tests {
                         &connect_to("host.box.internal", port),
                         &pinned,
                         &RequestId::new("test"),
+                        None,
                     ),
                     Err(OpenUpstreamError::Denied(_))
                 ),
@@ -837,11 +883,12 @@ mod tests {
             &connect_to("origin.test", port),
             &pinned,
             &RequestId::new("test"),
+            None,
         )
         .ok()
         .expect("the origin connects");
         assert!(
-            upstream.nodelay().unwrap(),
+            upstream.tcp.nodelay().unwrap(),
             "Nagle's algorithm is off on the upstream socket"
         );
     }
@@ -903,10 +950,16 @@ mod tests {
         let permissive = AddressPolicy::permit_all();
         let shared = state(permissive.clone());
         let pinned = PinnedDestination::from_ips(port, vec![dead.ip(), b]);
-        let upstream = open_upstream(&shared, &connect_to(host, port), &pinned, &correlation)
-            .ok()
-            .expect("a permissive authority lets the dial fall through to the second answer");
-        assert_eq!(upstream.peer_addr().unwrap(), SocketAddr::new(b, port));
+        let upstream = open_upstream(
+            &shared,
+            &connect_to(host, port),
+            &pinned,
+            &correlation,
+            None,
+        )
+        .ok()
+        .expect("a permissive authority lets the dial fall through to the second answer");
+        assert_eq!(upstream.tcp.peer_addr().unwrap(), SocketAddr::new(b, port));
         assert_eq!(
             permissive.seen(),
             vec![(dead, true), (SocketAddr::new(b, port), true)]
@@ -923,7 +976,13 @@ mod tests {
         let pinned = PinnedDestination::from_ips(port, vec![dead.ip(), b]);
         assert!(
             matches!(
-                open_upstream(&shared, &connect_to(host, port), &pinned, &correlation),
+                open_upstream(
+                    &shared,
+                    &connect_to(host, port),
+                    &pinned,
+                    &correlation,
+                    None
+                ),
                 Err(OpenUpstreamError::Denied(_))
             ),
             "a dead permitted address does not open the refused one"
@@ -1015,6 +1074,8 @@ mod tests {
             effect_interceptor: policy,
             reply_copies: Arc::new(super::super::body::CopyBudget::for_limit(1024)),
             listening: None,
+            pool: Arc::default(),
+            dns: Default::default(),
         }
     }
 
@@ -1048,13 +1109,14 @@ mod tests {
             &connect_to("api.github.com", 443),
             &correlation,
             invited(&shared),
+            true,
         )
         .ok()
         .expect("the backend address connects");
 
         // The dial landed on the backend recorder, not the original destination.
         assert_eq!(
-            upstream.peer_addr().unwrap(),
+            upstream.tcp.peer_addr().unwrap(),
             SocketAddr::new(backend_ip, backend_port)
         );
         assert_eq!(
@@ -1103,6 +1165,7 @@ mod tests {
             &connect_to("api.github.com", 443),
             &RequestId::new("t"),
             invited(&shared),
+            true,
         );
         assert!(
             matches!(result, Err(OpenUpstreamError::Denied(_))),
@@ -1137,6 +1200,7 @@ mod tests {
             &connect_to("api.github.com", 443),
             &RequestId::new("t"),
             invited(&shared),
+            true,
         );
         assert!(
             matches!(result, Err(OpenUpstreamError::Failed)),
@@ -1184,6 +1248,7 @@ mod tests {
             &connect_to("no-such-host.invalid", 443),
             &RequestId::new("t"),
             invited(&shared),
+            true,
         );
 
         assert!(
@@ -1234,6 +1299,7 @@ mod tests {
             &connect_to("api.github.com", 8443),
             &RequestId::new("t"),
             invited(&shared),
+            true,
         );
         assert!(
             matches!(result, Err(OpenUpstreamError::Denied(_))),
@@ -1270,6 +1336,7 @@ mod tests {
                 &connect_to("api.github.com", 443),
                 &RequestId::new("t"),
                 invited(&shared),
+                true,
             );
             assert!(
                 matches!(result, Err(OpenUpstreamError::Denied(_))),
@@ -1305,10 +1372,135 @@ mod tests {
             &connect_to(&ip.to_string(), port),
             &correlation,
             invited(&shared),
+            true,
         )
         .ok()
         .expect("the destination connects directly");
         assert!(backend_leg.is_none(), "no backend means no re-route leg");
         drop(upstream);
+    }
+
+    /// A listener that holds what it accepts open, and an idle connection to it already kept in
+    /// `shared`'s pool for `host`.
+    fn seeded(shared: &SharedState, host: &str) -> (TcpListener, Vec<TcpStream>) {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let gateway = TcpStream::connect(address).unwrap();
+        let (accepted, _) = listener.accept().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        shared.pool.checkin(UpstreamSocket {
+            tcp: gateway,
+            session: None,
+            key: PoolKey {
+                host: host.to_string(),
+                port: address.port(),
+                address,
+                tls_name: None,
+            },
+        });
+        assert_eq!(
+            shared.pool.len(),
+            1,
+            "required setup: the connection is kept"
+        );
+        (listener, vec![accepted])
+    }
+
+    /// A kept connection to the permitted address is used in place of a dial, after the address
+    /// was decided for this request.
+    #[test]
+    fn a_kept_connection_to_the_permitted_address_takes_the_place_of_the_dial() {
+        let policy = AddressPolicy::permit_all();
+        let shared = state(policy.clone());
+        let (listener, _held) = seeded(&shared, "kept.test");
+        let address = listener.local_addr().unwrap();
+        let pinned = PinnedDestination::from_ips(address.port(), vec![address.ip()]);
+        let upstream = open_upstream(
+            &shared,
+            &connect_to("kept.test", address.port()),
+            &pinned,
+            &RequestId::new("test"),
+            None,
+        )
+        .ok()
+        .expect("the kept connection is used");
+        assert_eq!(upstream.tcp.peer_addr().unwrap(), address);
+        assert_eq!(
+            policy.seen(),
+            vec![(address, true)],
+            "the address was decided"
+        );
+        assert_eq!(shared.pool.len(), 0);
+        assert_eq!(
+            listener.accept().map(|_| ()).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock,
+            "no new connection was dialed"
+        );
+    }
+
+    /// A request whose address is refused fails before the pool, so the kept connection stays
+    /// kept and is never read or written.
+    #[test]
+    fn a_denied_address_never_checks_out_its_pooled_connection() {
+        let policy = AddressPolicy::permitting(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 9)));
+        let shared = state(policy.clone());
+        let (listener, _held) = seeded(&shared, "kept.test");
+        let address = listener.local_addr().unwrap();
+        let pinned = PinnedDestination::from_ips(address.port(), vec![address.ip()]);
+        assert!(matches!(
+            open_upstream(
+                &shared,
+                &connect_to("kept.test", address.port()),
+                &pinned,
+                &RequestId::new("test"),
+                None,
+            ),
+            Err(OpenUpstreamError::Denied(_))
+        ));
+        assert_eq!(policy.seen(), vec![(address, false)]);
+        assert_eq!(shared.pool.len(), 1, "the kept connection was not taken");
+    }
+
+    /// A request pinned to another permitted address, or to the same address under another host or
+    /// leg, dials fresh and leaves the kept connection in the pool.
+    #[test]
+    fn a_different_address_host_or_leg_dials_fresh_and_leaves_the_pooled_one() {
+        let recorder = Recorder::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).unwrap();
+        recorder.assert_live();
+        let before = recorder.accepted();
+        let shared = state(AddressPolicy::permit_all());
+        let (listener, _held) = seeded(&shared, "kept.test");
+        let kept = listener.local_addr().unwrap();
+        let elsewhere = PinnedDestination::from_ips(recorder.addr.port(), vec![recorder.addr.ip()]);
+        let upstream = open_upstream(
+            &shared,
+            &connect_to("kept.test", recorder.addr.port()),
+            &elsewhere,
+            &RequestId::new("test"),
+            None,
+        )
+        .ok()
+        .expect("the other address connects");
+        assert_eq!(upstream.tcp.peer_addr().unwrap(), recorder.addr);
+        assert_eq!(recorder.accepted_reaching(before + 1), before + 1);
+
+        let same = PinnedDestination::from_ips(kept.port(), vec![kept.ip()]);
+        for (host, tls_name) in [("other.test", None), ("kept.test", Some("kept.test"))] {
+            let upstream = open_upstream(
+                &shared,
+                &connect_to(host, kept.port()),
+                &same,
+                &RequestId::new("test"),
+                tls_name.map(str::to_string),
+            )
+            .ok()
+            .expect("the same address dials fresh");
+            assert_eq!(upstream.tcp.peer_addr().unwrap(), kept);
+            assert!(
+                listener.accept().is_ok(),
+                "{host} {tls_name:?} dialed a new connection"
+            );
+        }
+        assert_eq!(shared.pool.len(), 1, "the kept connection stays kept");
     }
 }
