@@ -2,7 +2,6 @@
 
 use std::borrow::Cow;
 use std::io;
-use std::net::TcpStream;
 
 use http_body_util::BodyExt;
 use zeroize::Zeroizing;
@@ -16,6 +15,7 @@ use crate::audit::Decision as AuditDecision;
 use crate::audit::EgressDecision;
 use crate::boundary::{HeaderMap, InterceptedRequest, Target};
 use crate::client::http::{RequestBody, ResponseCompletion, ResponseProgress, Upstream};
+use crate::client::pool::UpstreamSocket;
 use crate::effect::{ClaimedEffectPermit, EffectAttempt, McpFrame, McpListReply, McpSource};
 use crate::error::{ProxyError, Result};
 use crate::mcp::{
@@ -31,22 +31,19 @@ use crate::proxy::websocket::{self, Handshake};
 /// cannot pivot.
 pub(crate) async fn forward_tls(
     (mut parsed, handshake): (http1::ParsedRequest, Handshake<websocket::Upgrade>),
-    upstream: TcpStream,
+    upstream: UpstreamSocket,
     backend: Option<&BackendDial>,
     connect: &ConnectRequest,
     state: &SharedState,
     correlation: RequestId,
     completion: &ResponseCompletion,
 ) -> Result<WorkloadResponse> {
-    // The upstream leg presents the backend host when a backend re-routes, else the original
-    // destination. A TLS backend terminates a fresh handshake to the backend's own certificate; a
-    // plaintext backend forwards without one. With no backend the client's CONNECT leg is mirrored.
-    // The TLS name is checked before any request effect.
-    let (upstream_host, upstream_tls) = match backend {
-        Some(dial) => (dial.host.as_str(), dial.tls),
-        None => (connect.host.as_str(), true),
-    };
-    let upstream = make_upstream(upstream, upstream_host, upstream_tls, state, completion)?;
+    // The upstream leg, fixed by `upstream_leg` before the dial, presents the backend host when a
+    // backend re-routes, else the original destination. A TLS backend terminates a fresh handshake
+    // to the backend's own certificate; a plaintext backend forwards without one. With no backend
+    // the client's CONNECT leg is mirrored. The TLS name is checked before any request effect.
+    let upstream_tls = upstream.key.tls_name.is_some();
+    let upstream = make_upstream(upstream, state, completion)?;
     let correlation = correlation.with_headers(&parsed.headers);
     // Pre-leg binding: the inner request must name the CONNECT authority, before any mutation.
     if let Err(error) =
@@ -81,22 +78,19 @@ pub(crate) async fn forward_tls(
     .await
 }
 
-/// Build the upstream leg: a TLS handshake to `host`'s certificate, or a plaintext forward.
+/// Build the upstream leg: TLS to the certificate of the socket's TLS name, or a plaintext forward.
 fn make_upstream<'a>(
-    socket: TcpStream,
-    host: &str,
-    tls: bool,
+    socket: UpstreamSocket,
     state: &SharedState,
     completion: &'a ResponseCompletion,
 ) -> Result<Upstream<'a>> {
-    let server_name = if tls {
-        Some(
-            rustls::pki_types::ServerName::try_from(host.to_string()).map_err(|_| {
+    let server_name = match &socket.key.tls_name {
+        Some(host) => Some(
+            rustls::pki_types::ServerName::try_from(host.clone()).map_err(|_| {
                 ProxyError::UpstreamConnect(format!("invalid upstream host {host}"))
             })?,
-        )
-    } else {
-        None
+        ),
+        None => None,
     };
     Ok(Upstream::new(socket, server_name, state, completion))
 }
@@ -575,7 +569,7 @@ async fn run_l7_legs(
 /// [`MitmConfig::upgrade_http`](super::MitmConfig::upgrade_http), whose upstream leg speaks TLS.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn forward_plain(
-    upstream: TcpStream,
+    upstream: UpstreamSocket,
     backend: Option<&BackendDial>,
     connect: &ConnectRequest,
     parsed: http1::ParsedRequest,
@@ -585,8 +579,9 @@ pub(crate) async fn forward_plain(
     correlation: RequestId,
     completion: &ResponseCompletion,
 ) -> Result<WorkloadResponse> {
-    let (upstream_host, upstream_tls) = plain_upstream_leg(backend, &connect.host, upgraded);
-    let upstream = make_upstream(upstream, upstream_host, upstream_tls, state, completion)?;
+    // `upstream_leg(backend, host, upgraded)` fixed the leg before the dial.
+    let upstream_tls = upstream.key.tls_name.is_some();
+    let upstream = make_upstream(upstream, state, completion)?;
     let originally_empty_query = has_empty_query(&origin_target);
     let streamed = parsed.streamed;
     let parsed = http1::ParsedRequest {
@@ -621,17 +616,18 @@ pub(crate) async fn forward_plain(
     .await
 }
 
-/// The host a plain-HTTP request's upstream leg presents, and whether that leg speaks TLS. A backend
-/// decides both. Without one, an upgraded request speaks TLS to its own host, checked against the
-/// gateway's upstream roots, and any other request forwards over plaintext.
-fn plain_upstream_leg<'a>(
+/// The host an upstream leg presents, and whether that leg speaks TLS. A backend decides both.
+/// Without one, the leg goes to the request's own host, over TLS when `tls_without_backend` (a
+/// CONNECT tunnel, or an upgraded plain request), checked against the gateway's upstream roots, and
+/// otherwise over plaintext.
+pub(crate) fn upstream_leg<'a>(
     backend: Option<&'a BackendDial>,
     host: &'a str,
-    upgraded: bool,
+    tls_without_backend: bool,
 ) -> (&'a str, bool) {
     match backend {
         Some(dial) => (dial.host.as_str(), dial.tls),
-        None => (host, upgraded),
+        None => (host, tls_without_backend),
     }
 }
 
@@ -1163,11 +1159,11 @@ mod tests {
     #[test]
     fn an_upgraded_plain_request_speaks_tls_to_its_own_host() {
         assert_eq!(
-            plain_upstream_leg(None, "static.rust-lang.org", true),
+            upstream_leg(None, "static.rust-lang.org", true),
             ("static.rust-lang.org", true)
         );
         assert_eq!(
-            plain_upstream_leg(None, "example.com", false),
+            upstream_leg(None, "example.com", false),
             ("example.com", false),
             "a request that is not upgraded forwards over plaintext, as before"
         );
@@ -1178,7 +1174,7 @@ mod tests {
             path_prefix: String::new(),
         };
         assert_eq!(
-            plain_upstream_leg(Some(&dial), "static.rust-lang.org", true),
+            upstream_leg(Some(&dial), "static.rust-lang.org", true),
             ("gw.example.com", false),
             "a backend of the upgraded destination decides the leg, as for a CONNECT to it"
         );

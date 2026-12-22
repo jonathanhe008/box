@@ -192,7 +192,9 @@ an originally nonempty query still removes the delimiter.
 
 After `http:request` permits the request, the gateway opens TLS to the server. It verifies the
 server's certificate against a compiled-in set of public root certificates and the roots the host
-trusts, then forwards the request. Each connection carries one request.
+trusts, then forwards the request. The workload's connection to the gateway carries one request.
+Upstream, a request may reuse an idle connection to the same pinned address and TLS name, taken
+only after that request's own `net:connect` permit. An idle connection closes after 30 seconds.
 
 The host's roots are read once, when the gateway starts, by `rustls-native-certs`. On macOS that is
 the keychain's trusted roots, including an administrator's TLS-inspection root. On Linux it is the
