@@ -1,6 +1,6 @@
 //! An extension that speaks the extension protocol for `box_extensions` and `box_credentials`:
-//! `initialize`, one `feed/subscribe`, the taps it is asked for, then `initialized`, and each fd 3
-//! frame copied to a file.
+//! `initialize`, one `feed/subscribe`, the taps it is asked for, then `initialized`, each fd 3
+//! frame copied to a file, and each approval answered as it is told.
 //!
 //! | Variable | Says |
 //! |---|---|
@@ -16,6 +16,8 @@
 //! | `BOX_EXTENSION_PROBE_FORWARD` | a JSON object `{"header", "routes"}`: each `context/needed` that carries that inbound header is answered with a `context/set` of its value on `routes`, for its invocation, with a `derived` provenance |
 //! | `BOX_EXTENSION_PROBE_ENV` | the file the probe writes the names of its environment to, when set |
 //! | `BOX_EXTENSION_PROBE_PID` | the file the probe writes its process id to once it runs, when set |
+//! | `BOX_EXTENSION_PROBE_APPROVE` | how each `approval/request` is answered: `allow`, `deny`, `ignore`, or `exit` (the probe exits); unset ignores each |
+//! | `BOX_EXTENSION_PROBE_APPROVE_DELAY_MS` | how long the probe waits before it sends each `allow` or `deny`, when set |
 
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead as _, BufReader, Write as _};
@@ -165,16 +167,44 @@ fn main() {
         copying.join().expect("the frame copier");
         return;
     }
+    let approve = std::env::var("BOX_EXTENSION_PROBE_APPROVE").ok();
     let copying = std::thread::spawn(move || copy_frames(frames));
     let forward: Option<serde_json::Value> = std::env::var("BOX_EXTENSION_PROBE_FORWARD")
         .ok()
         .map(|forward| serde_json::from_str(&forward).expect("a forward object"));
     let mut sets = 100;
+    let mut answers = 200;
     while let Some(line) = receive(&mut stdin, &mut log) {
-        let Some(forward) = &forward else { continue };
         let Ok(message) = serde_json::from_str::<serde_json::Value>(&line) else {
             continue;
         };
+        if message["method"] == "approval/request" {
+            let Some(approve) = approve.as_deref() else {
+                continue;
+            };
+            match approve {
+                "exit" => std::process::exit(0),
+                "allow" | "deny" => {
+                    if let Some(delay) = std::env::var("BOX_EXTENSION_PROBE_APPROVE_DELAY_MS")
+                        .ok()
+                        .and_then(|delay| delay.parse::<u64>().ok())
+                    {
+                        std::thread::sleep(std::time::Duration::from_millis(delay));
+                    }
+                    answers += 1;
+                    let answer = serde_json::json!({
+                        "jsonrpc": "2.0", "id": answers, "method": "approval/answer",
+                        "params": {
+                            "id": message["params"]["id"], "decision": approve, "approver": "probe",
+                        },
+                    });
+                    send(&answer.to_string());
+                }
+                _ => {}
+            }
+            continue;
+        }
+        let Some(forward) = &forward else { continue };
         if message["method"] != "context/needed" {
             continue;
         }

@@ -125,6 +125,15 @@ pub struct PolicyEngine {
     operations: Arc<crate::operations::OperationCatalog>,
 }
 
+/// What a per-operation refinement that waits for an approver keeps until its approval ends.
+#[cfg(feature = "egress-adapter")]
+pub(crate) struct HeldOperation {
+    /// The input its rules read in `context.input`, `{"body": …}` without `@sensitive` members.
+    pub(crate) input: serde_json::Value,
+    /// Whether the operation's model marks it read-only.
+    pub(crate) readonly: bool,
+}
+
 /// A number that no other engine in this process holds.
 fn next_issuer() -> u64 {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -860,13 +869,19 @@ impl PolicyEngine {
     /// input, it denies with
     /// [`DenyReason::BodyUnreadable`](crate::DenyReason::BodyUnreadable). `@sensitive` members are
     /// removed before the decision, so they reach no rule, history, or record.
+    ///
+    /// When `hold` is set, a call that waits for an approver comes back undecided with the
+    /// [`HeldOperation`] that [`Self::resolve_held`] concludes it from. A body Box can't read is
+    /// never held: an approver would be asked about a call no one could read, so it is refused as
+    /// unreadable.
     #[cfg(feature = "egress-adapter")]
     pub(crate) fn refine_operation(
         &self,
         governed: &GovernedBox,
         principal: &Principal,
         call: crate::operations::OperationCall<'_>,
-    ) -> Option<Decision> {
+        hold: bool,
+    ) -> Option<(Decision, Option<HeldOperation>)> {
         fn called<'a>(
             call: crate::operations::OperationCall<'a>,
             arguments: &'a serde_json::Value,
@@ -886,10 +901,13 @@ impl PolicyEngine {
             egress_gateway::Lookup::Missing => return None,
             // A catalog that can't be read identifies nothing for certain, so the call is refused.
             egress_gateway::Lookup::Ambiguous | egress_gateway::Lookup::Unsure => {
-                return Some(self.conclude(
-                    &identity,
-                    format!("{}/{}", call.service, call.operation),
-                    Decision::internal_fault(),
+                return Some((
+                    self.conclude(
+                        &identity,
+                        format!("{}/{}", call.service, call.operation),
+                        Decision::internal_fault(),
+                    ),
+                    None,
                 ));
             }
         };
@@ -926,10 +944,11 @@ impl PolicyEngine {
             .authority
             .refine_tool_call(governed, principal, &request, &identity);
         // No rule decided an unreadable body, so log-only mode doesn't let it through: whatever
-        // a rule would have said of it is unknown.
+        // a rule would have said of it is unknown. Nor does an approver: they would be asked
+        // about a body no one read.
         let decision = if declared.typed
             && !readable
-            && decision.is_allow()
+            && (decision.is_allow() || decision.requires_approval())
             && self.authority.names_action(&identity)
         {
             Decision::body_unreadable()
@@ -937,15 +956,38 @@ impl PolicyEngine {
             decision
         };
         let decision = decision.naming(request.resource());
+        // A held call is concluded once, when its approval ends.
+        if hold && decision.requires_approval() {
+            let held = HeldOperation {
+                input: arguments.clone(),
+                readonly: declared.readonly,
+            };
+            return Some((decision, Some(held)));
+        }
+        Some((
+            self.conclude_operation(&identity, decision, declared.readonly),
+            None,
+        ))
+    }
+
+    /// Report the named verdict of one declared operation's action once, and whether its model
+    /// marks it read-only.
+    #[cfg(feature = "egress-adapter")]
+    fn conclude_operation(
+        &self,
+        identity: &crate::schema::ActionIdentity,
+        decision: Decision,
+        readonly: bool,
+    ) -> Decision {
         if let Some(observer) = &self.observer {
             observer.observed_operation(
                 identity.observer_action().as_ref(),
                 decision.resource(),
                 &decision,
-                declared.readonly,
+                readonly,
             );
         }
-        Some(decision)
+        decision
     }
 
     /// Name the resource on the verdict, then report it once.
@@ -1014,11 +1056,16 @@ impl PolicyEngine {
         tool: &str,
         arguments: &serde_json::Value,
     ) -> (Decision, Option<crate::PendingToolResponse>) {
-        self.refine_tool_call_in_schema(governed, principal, server, tool, arguments, None)
+        self.refine_tool_call_in_schema(governed, principal, server, tool, arguments, None, false)
     }
 
-    /// Refines a tool call under its source's schema in one authority transaction.
+    /// Refines a tool call under its source's schema in one authority transaction; a call that
+    /// waits for an approver comes back undecided for [`Self::resolve_held`] when `hold` is set.
     #[cfg(feature = "egress-adapter")]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "one refinement's identity, schema, and hold"
+    )]
     pub(crate) fn refine_tool_call_with_schema(
         &self,
         governed: &GovernedBox,
@@ -1026,18 +1073,18 @@ impl PolicyEngine {
         server: &str,
         tool: &str,
         arguments: &serde_json::Value,
-        fragment: &std::sync::Arc<str>,
+        fragment: Option<&std::sync::Arc<str>>,
+        hold: bool,
     ) -> (Decision, Option<crate::PendingToolResponse>) {
         self.refine_tool_call_in_schema(
-            governed,
-            principal,
-            server,
-            tool,
-            arguments,
-            Some(fragment),
+            governed, principal, server, tool, arguments, fragment, hold,
         )
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "one refinement's identity, schema, and hold"
+    )]
     fn refine_tool_call_in_schema(
         &self,
         governed: &GovernedBox,
@@ -1046,6 +1093,7 @@ impl PolicyEngine {
         tool: &str,
         arguments: &serde_json::Value,
         fragment: Option<&std::sync::Arc<str>>,
+        hold: bool,
     ) -> (Decision, Option<crate::PendingToolResponse>) {
         let identity = crate::schema::ActionIdentity::mcp_tool(server, tool);
         let request = Request::McpCall {
@@ -1064,10 +1112,43 @@ impl PolicyEngine {
                 .authority
                 .refine_tool_call(governed, principal, &request, &identity),
         };
+        // A held call is concluded once, when its approval ends.
+        if hold && decision.requires_approval() {
+            return (decision.naming(request.resource()), pending);
+        }
         (
             self.conclude(&identity, request.resource(), decision),
             pending,
         )
+    }
+
+    /// How many reloads have replaced the authored policy, read before a call is held.
+    #[cfg(feature = "egress-adapter")]
+    pub(crate) fn reloads(&self) -> Option<u64> {
+        self.authority.reloads()
+    }
+
+    /// Conclude the `held` refinement of `server`'s `tool`, or of a declared service's operation
+    /// when `operation` states whether it is read-only, decided after `reloads` reloads, once its
+    /// approval ended as `outcome`.
+    #[cfg(feature = "egress-adapter")]
+    pub(crate) fn resolve_held(
+        &self,
+        (server, tool): (&str, &str),
+        held: Decision,
+        reloads: u64,
+        outcome: crate::ApprovalOutcome,
+        operation: Option<bool>,
+    ) -> Decision {
+        let identity = crate::schema::ActionIdentity::mcp_tool(server, tool);
+        let resource = held.resource().to_string();
+        let decision = self.authority.resolve_held(held, reloads, outcome);
+        match operation {
+            Some(readonly) => {
+                self.conclude_operation(&identity, decision.naming(resource), readonly)
+            }
+            None => self.conclude(&identity, resource, decision),
+        }
     }
 
     /// Record the `::response` of one per-tool `tools/call`, beside its `mcp:call::response`.

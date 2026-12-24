@@ -58,7 +58,7 @@ From the top:
   one of the fields `fs:read` carries.
 
 A rule may carry `@id` and `@description`, and a `forbid` may also carry
-[`@enforcement`](#a-rules-enforcement), each at most once. [Any other
+[`@enforcement`](#a-rules-enforcement), [`@approve` and `@approve_ttl`](#a-rule-that-waits-for-an-approver), each at most once. [Any other
 annotation](#an-annotation-the-box-does-not-know) and [a repeated
 one](#an-annotation-written-twice-on-one-rule) refuse to load.
 
@@ -89,6 +89,8 @@ these shapes:
   a [per-operation action](policy/actions.md#per-operation-actions), and the request's body is
   coded, too large, malformed, doesn't fit the operation's input, or is sent in a protocol the
   model's service isn't typed in. Send it uncoded and whole, in the protocol `B0504` names.
+- `because it requires an approval`, `because an approver denied it`, or another ending of a
+  [held call](#a-rule-that-waits-for-an-approver), then the rule: the call was not approved.
 
 A denial of an experimental [tool grammar](config.md#toolnamegrammar) action reads the same way,
 on the path of the program. The decision log names the grammar action.
@@ -562,6 +564,55 @@ reads as fully enforcing.
 Box installs a log-only `forbid` as a rule the engine evaluates like any other and that never
 grants. **Switching a rule between `log_only` and `enforce` changes its installed text, so its
 history starts again**: a rate cap trialled for a day counts from zero once it enforces.
+
+<a id="a-rule-that-waits-for-an-approver"></a>
+
+## A rule that waits for an approver
+
+`@approve` turns a `forbid` into a question. A remote MCP tool call, or a call to an operation of a
+[declared model](policy/actions.md#per-operation-actions), that the rule denies is held until the
+[extension granted `approval`](enterprise-extension.md#approvals) answers it:
+
+```text
+@id("ask-before-delete")
+@approve("Delete note {context.input.id}?")
+@approve_ttl("120")
+forbid (principal, action == notes::Action::"delete_note", resource);
+
+@id("ask-before-cancel")
+@approve("Cancel order {context.input.body.orderId}?")
+forbid (principal, action == com_example_Orders::Action::"CancelOrder", resource);
+```
+
+| Annotation | Value |
+|---|---|
+| `@approve` | The question, up to 1024 bytes. Each `{context.input.<path>}` is filled with the call's value as a quoted string, cut to 64 bytes and followed by `…` when cut, with every character outside printable ASCII escaped, as in `"7 \u{202e}"`. A path the input doesn't hold reads `<absent>`. The quoted text is the workload's own. |
+| `@approve_ttl` | How long the call is held, in whole seconds, from 1 to 240. `120` when absent. |
+
+- **When a call waits.** Only when every `forbid` that denies it carries `@approve`. A `forbid`
+  with no `@approve` still denies at once. When several approvable rules deny one call, the first
+  asks and the shortest `@approve_ttl` applies.
+- **What an answer does.** The call is decided once, when it arrives; the answer only concludes that
+  decision. `allow` sends the call once. A rejection, no answer by the deadline, no approver, the
+  workload closing its connection, and a policy reload during the wait all deny it.
+- **Where it applies.** `@approve` sits only on a `forbid` whose head names MCP tool actions, such
+  as `notes::Action::"delete_note"`, or the per-operation actions of a typed route, such as
+  `com_example_Orders::Action::"CancelOrder"`. Any other head refuses the policy, as does
+  `@approve_ttl` without `@approve`. A tool call to a stdio MCP server isn't held: the rule denies
+  it at once, with the cause `approval_unavailable`. An operation's question reads its typed body
+  as `{context.input.body.<path>}`, without its `@sensitive` members, which the approver never
+  sees. An operation whose body Box can't read isn't held: it's denied at once with
+  `body_unreadable`.
+- **In log-only mode.** An approvable rule holds nothing; its denial is recorded with
+  `strands.box.policy.would_approve` `true`.
+
+While a call waits, the gateway writes nothing to the client, so a client needs a read timeout of at
+least the rule's `@approve_ttl`. A client that closes its connection, or only its sending side, ends
+the hold. Each held call keeps one connection, and a quarter of the gateway's connections at most
+are held at once; past that, a call is denied at once with the cause `approval_unavailable`.
+
+An approval lifts a denial you wrote. Keep `@approve` for actions a person may let through case by
+case.
 
 ## History persistence and process crashes
 
@@ -1162,8 +1213,8 @@ policy gives one @id to more than one rule: @id("project_read") is on rules 1, 2
 
 ### An annotation the box does not know
 
-The box reads `@id`, `@description`, and [`@enforcement`](#a-rules-enforcement), and no other
-annotation. A denial message written under
+The box reads `@id`, `@description`, [`@enforcement`](#a-rules-enforcement), and
+[`@approve` and `@approve_ttl`](#a-rule-that-waits-for-an-approver), and no other annotation. A denial message written under
 another name would never reach the agent, so the load refuses the rule and names the annotation to
 write:
 
@@ -1175,7 +1226,7 @@ when { context.input.path == "~/project/package.json" };
 ```
 
 ```text
-policy uses an unknown annotation: rule @id("no_new_dependencies") (rule 1) carries the unknown annotation `@reason` (did you mean `@description`?); Box reads only `@id`, `@description`, and `@enforcement`; keep any other note as a `//` comment
+policy uses an unknown annotation: rule @id("no_new_dependencies") (rule 1) carries the unknown annotation `@reason` (did you mean `@description`?); Box reads only `@id`, `@description`, `@enforcement`, `@approve`, and `@approve_ttl`; keep any other note as a `//` comment
 ```
 
 The refusal suggests a name Box reads when it's written in another case, such as `@ID`, and
@@ -1197,7 +1248,7 @@ forbid (principal, action == Box::Action::"fs:read", resource);
 ```
 
 ```text
-policy repeats an annotation on one rule: rule @id("no_secrets") (rule 1) carries `@description` 2 times ("Secrets stay unread.", "Ask the team before you read a secret."); a rule carries each of `@id`, `@description`, and `@enforcement` at most once, so keep one
+policy repeats an annotation on one rule: rule @id("no_secrets") (rule 1) carries `@description` 2 times ("Secrets stay unread.", "Ask the team before you read a secret."); a rule carries each of `@id`, `@description`, `@enforcement`, `@approve`, and `@approve_ttl` at most once, so keep one
 ```
 
 A rule with two `@id` values is named by its position alone, such as `rule 2`, because neither
@@ -1216,6 +1267,24 @@ permit (principal, action == Box::Action::"http:request", resource);
 ```text
 policy uses an annotation Box refuses here: the permit rule with no @id (rule 1) carries `@enforcement` on a `permit`; only a `forbid` has one
 ```
+
+### An approval the box refuses
+
+`@approve` and `@approve_ttl` have values and places Box refuses, because a rule that loaded with one
+would apply in a way its author didn't write:
+
+```text
+@approve("Fetch it?")
+forbid (principal, action == Box::Action::"http:request", resource);
+```
+
+```text
+policy uses an annotation Box refuses here: the forbid rule with no @id (rule 1) carries `@approve` on a rule whose head names an action that is not a refinement; name per-tool or per-operation actions only, such as `server::Action::"tool"`
+```
+
+The refusal names the rule and the fault: `@approve` on a `permit` or on any head but MCP tool
+actions and per-operation actions; an empty question or one over 1024 bytes; `@approve_ttl` without `@approve`, or
+outside 1 to 240 whole seconds.
 
 ### A rule that names only the reserved action
 

@@ -714,6 +714,8 @@ pub(crate) struct HostedBox {
 
     /// Where an HTTP ingress hands the headers it withholds from the agent.
     withheld: Arc<dyn ingress::Withheld>,
+    /// The calls held for an approval, which shutdown ends unavailable before it stops the gateway.
+    approvals: Option<Arc<super::extensions::approval::Approvals>>,
 
     /// What this run's boundary reads. Plain data, so its position carries nothing.
     attachment: Attachment,
@@ -1008,7 +1010,7 @@ impl HostedBox {
                         .map(|(_, name)| (name.clone(), McpServerKind::Http)),
                 ),
         ));
-        let egress_policy = EgressPolicyInterceptor::into_handle_with_discovery(
+        let egress_policy = EgressPolicyInterceptor::into_handle_with_approvals(
             Arc::clone(&policy),
             Principal::agent(),
             GovernedBox::assigned(root.name()),
@@ -1019,6 +1021,8 @@ impl HostedBox {
                 let coordinator = Arc::clone(&coordinator);
                 Arc::new(move || coordinator.report_finished(DiscoveryDoor::Egress))
             },
+            // A held refinement waits for the run's approvers; with no extensions, it is refused.
+            extensions.map(|hub| hub.approval_gate(Arc::clone(&invocations))),
         );
         // Drawn before the limit is raised, so a failed draw leaves the process as it was.
         let caller = CallerToken::draw()?;
@@ -1244,6 +1248,7 @@ impl HostedBox {
             invocations,
             ingress_tap,
             withheld,
+            approvals: extensions.map(super::extensions::ExtensionHub::approvals),
             attachment,
             approved,
             _record: published,
@@ -1301,6 +1306,11 @@ impl HostedBox {
 
     /// Stop every event producer before the final history flush.
     pub(crate) fn shutdown(&mut self) -> Result<(), BoxError> {
+        // A held call ends denied now: the gateway's workers that wait for an approver must return
+        // before the gateway below joins them, and no late answer may send a call once the box stops.
+        if let Some(approvals) = &self.approvals {
+            approvals.close();
+        }
         *RUNNING_POLICY
             .lock()
             .unwrap_or_else(|error| error.into_inner()) = None;

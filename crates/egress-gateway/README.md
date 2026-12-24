@@ -15,7 +15,7 @@ operators inspecting egress decisions.
 
 ## Public Interface
 
-The crate root is the complete public API — 54 names, 46 unconditional and 8
+The crate root is the complete public API — 60 names, 52 unconditional and 8
 behind the `tls-intercept` feature:
 
 | Area | Items |
@@ -26,6 +26,7 @@ behind the `tls-intercept` feature:
 | Credential mutators | `CapabilitySet`, `CredentialCapability` |
 | Host spelling | `is_bindable_host`, `normalize_host` |
 | Effect lifecycle | `EffectAttempt`, `EffectInterceptor`, `EffectOutcome`, `EffectPermit`, `McpFrame`, `McpListReply`, `McpSource`, `ReplyObserver` |
+| Approval hold | `ApprovalGate`, `ApprovalTicket`, `ApprovalVerdict`, `ApprovalWait`, `Claim`, `HeldEffect` |
 | Remote MCP | `McpTarget`, `McpTargetIdentity`, `canonicalize_mcp_frame`, `mcp_denial_response`, `refuse_duplicate_mcp_keys` |
 | Audit seam | `Emitter`, `StubEmitter` |
 | Exchange tap | `ExchangeTap`, `ExchangeObserver`, `TappedRequest`, `ExchangeOutcome` |
@@ -61,6 +62,14 @@ pub trait ReplyObserver: Send {
     fn abandoned(self: Box<Self>);
 }
 ```
+
+An interceptor can hold a request for an approver: its `claim` answers `Claim::Held` with a
+`HeldEffect`, decided once. The gateway waits for the interceptor's `approval_gate` on that
+connection's own task, ends the wait at the ticket's time to live or when the workload leaves, and
+calls `HeldEffect::resolve` once with the `ApprovalVerdict`. Nothing reaches the upstream before
+`resolve` grants a permit. With no gate, the verdict is `Unavailable` at once. An approved request
+is sent on a new connection to the address its `net:connect` permit admitted, because the
+connection opened or reused before the wait may have idled past the upstream's own timeout.
 
 The seam speaks `std::io::Result`, not `ProxyError`. There are three attempt
 kinds, and the proxy presents each one immediately before its effect:

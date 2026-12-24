@@ -49,7 +49,8 @@ zeroize = { version = "1", features = ["derive"] }
 # HTTP/1.1 request/response parsing on the intercepted plaintext leg.
 httparse = "1"
 
-# JSON-RPC frame classification for both kinds of MCP server (identifiers only — no body is retained).
+# JSON-RPC frame classification for both kinds of MCP server, and the input an `ApprovalTicket`
+# carries to the approver of a held call.
 serde_json = "1"
 
 # RFC 3986 parsing and normalization of request paths and MCP resource URIs before they are judged.
@@ -71,7 +72,7 @@ ring = { version = "0.17", optional = true }
 # X.509 cert generation for the ephemeral CA + per-host leaves (ring backend, matching rustls).
 rcgen = { version = "0.14", optional = true, default-features = false, features = ["ring", "pem"] }
 # HTTP/1.1 on both legs. Each connection thread runs a small runtime for its own connection.
-tokio = { version = "1", optional = true, features = ["io-util", "macros", "net", "rt", "time"] }
+tokio = { version = "1", optional = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 # `ring`, as `rustls` above; the default features pull `aws-lc-rs`.
 tokio-rustls = { version = "0.26", optional = true, default-features = false, features = ["ring"] }
 hyper = { version = "1", optional = true, features = ["client", "http1", "server"] }

@@ -6,14 +6,15 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
 use egress_gateway::{
-    EffectAttempt as EgressEffectAttempt, EffectInterceptor as EgressEffectInterceptor,
-    EffectOutcome as EgressEffectOutcome, EffectPermit as EgressEffectPermit, McpFrame,
-    McpListReply, McpSource, OperationDirectory, ProtocolView,
-    ReplyObserver as EgressReplyObserver,
+    ApprovalGate, ApprovalTicket, ApprovalVerdict, Claim, EffectAttempt as EgressEffectAttempt,
+    EffectInterceptor as EgressEffectInterceptor, EffectOutcome as EgressEffectOutcome,
+    EffectPermit as EgressEffectPermit, HeldEffect, McpFrame, McpListReply, McpSource,
+    OperationDirectory, ProtocolView, ReplyObserver as EgressReplyObserver,
 };
 
 use crate::GovernedBox;
 use crate::HttpView;
+use crate::{ApprovalOutcome, ApprovalState};
 use crate::{
     CatalogRefusal, CatalogStage, DiscoveryFailure, ListPage, McpServerKind, ToolCatalogs,
 };
@@ -37,9 +38,88 @@ pub struct EgressPolicyInterceptor {
     /// Reports the egress door finished to the box's discovery coordinator
     /// (docs/design/decisions.md#the-box-coordinates-discovery-completion).
     on_remote_finished: Arc<dyn Fn() + Send + Sync>,
+    /// Where a refinement held for an approver waits; `None` ends each hold as unavailable.
+    approvals: Option<Arc<dyn ApprovalGate>>,
+}
+
+/// The most bytes of one value an `@approve` question is filled with.
+const MAXIMUM_PLACEHOLDER_BYTES: usize = 64;
+
+/// One refinement held for an approver, decided and recorded once, which only its verdict concludes:
+/// a remote MCP server's tool call, or a declared service's operation.
+struct HeldRefinement {
+    /// The MCP server, or the declared service.
+    server: String,
+    /// The tool, or the operation.
+    tool: String,
+    /// For a held operation, whether its model marks it read-only; `None` for a tool call.
+    operation: Option<bool>,
+    /// The refinement's `ApprovalRequired` verdict, not yet concluded.
+    decision: Decision,
+    /// The reloads that had run before it was decided.
+    reloads: u64,
+    /// The call's `mcp:call` request, when it carried one.
+    mcp_request_id: Option<RequestId>,
+    tool_response: Option<PendingToolResponse>,
+    ticket: ApprovalTicket,
+}
+
+impl HeldRefinement {
+    /// The gate a refusal of this refinement names.
+    fn gate(&self) -> &'static str {
+        if self.operation.is_some() {
+            "per-operation gate"
+        } else {
+            "per-tool gate"
+        }
+    }
+}
+
+/// What an attempt's gates reached: a grant, or a refinement held for an approver.
+enum Gated {
+    Granted(Option<RequestId>, McpGrant),
+    Held(Option<RequestId>, Box<HeldRefinement>),
 }
 
 impl EgressPolicyInterceptor {
+    /// The ticket that asks an approver about the held `decision` of `server`'s `tool`, or of a
+    /// declared service's operation, whose rules read `input`.
+    fn ticket(
+        decision: &Decision,
+        (server, tool): (&str, &str),
+        input: &serde_json::Value,
+    ) -> Option<ApprovalTicket> {
+        let Decision::Deny {
+            rule, attribution, ..
+        } = decision
+        else {
+            return None;
+        };
+        let governing = attribution.first()?;
+        let approve = governing.approve.as_ref()?;
+        // The shortest wait any determining rule allows.
+        let ttl = attribution
+            .iter()
+            .filter_map(|policy| policy.approve.as_ref().map(|approve| approve.ttl))
+            .min()
+            .unwrap_or(approve.ttl);
+        Some(ApprovalTicket {
+            id: next_approval_id(),
+            action: crate::schema::ActionIdentity::mcp_tool(server, tool)
+                .observer_action()
+                .to_string(),
+            resource: format!("{server}/{tool}"),
+            rule_id: governing
+                .annotation_id
+                .clone()
+                .filter(|id| !id.is_empty())
+                .unwrap_or_else(|| rule.to_string()),
+            question: filled_question(&approve.question, input),
+            input: input.clone(),
+            ttl,
+        })
+    }
+
     /// Construct the egress effect-interceptor handle, with no remote MCP servers to track.
     pub fn into_handle(
         policy: Arc<PolicyEngine>,
@@ -67,6 +147,28 @@ impl EgressPolicyInterceptor {
         catalogs: Arc<ToolCatalogs>,
         on_remote_finished: Arc<dyn Fn() + Send + Sync>,
     ) -> Arc<dyn EgressEffectInterceptor> {
+        Self::into_handle_with_approvals(
+            policy,
+            principal,
+            governed,
+            remote_servers,
+            catalogs,
+            on_remote_finished,
+            None,
+        )
+    }
+
+    /// [`Self::into_handle_with_discovery`], holding each refinement that waits for an approver
+    /// at `approvals`; with `None`, each one ends at once as unavailable and is refused.
+    pub fn into_handle_with_approvals(
+        policy: Arc<PolicyEngine>,
+        principal: Principal,
+        governed: GovernedBox,
+        remote_servers: Vec<(String, String)>,
+        catalogs: Arc<ToolCatalogs>,
+        on_remote_finished: Arc<dyn Fn() + Send + Sync>,
+        approvals: Option<Arc<dyn ApprovalGate>>,
+    ) -> Arc<dyn EgressEffectInterceptor> {
         let mcp_hosts: BTreeSet<String> = remote_servers
             .iter()
             .map(|(host, _)| host.clone())
@@ -78,6 +180,7 @@ impl EgressPolicyInterceptor {
             mcp_hosts,
             catalogs,
             on_remote_finished,
+            approvals,
         })
     }
 
@@ -105,14 +208,16 @@ impl EgressPolicyInterceptor {
     }
 
     /// The two MCP gates on an allowed `http:request`: `mcp:call` identity, then the per-tool typed
-    /// refinement. A non-MCP request carries no frame and passes.
+    /// refinement, which may hold the call for an approver when `hold` is set. A non-MCP request
+    /// carries no frame and passes.
     fn mcp_gates(
         &self,
         mcp: &Option<McpFrame<'_>>,
         source: Option<McpSource<'_>>,
-    ) -> Result<McpGrant, String> {
+        hold: bool,
+    ) -> Result<Result<McpGrant, Box<HeldRefinement>>, String> {
         let Some(frame) = mcp else {
-            return Ok((None, None));
+            return Ok(Ok((None, None)));
         };
         // Gate one: `mcp:call` (identity). `{:?}` quotes the server and method, so a hostile
         // identity cannot forge a log line; identity and args are omitted from it.
@@ -160,6 +265,8 @@ impl EgressPolicyInterceptor {
                         diagnostic_context(&action)
                     )
                 })?;
+            // Read before the call is decided, so a reload in between supersedes its approval.
+            let reloads = self.policy.reloads().unwrap_or(u64::MAX);
             let (decision, tool_response) = match source {
                 Some(source) => match self.catalogs.refine_remote_tool_call(
                     &self.governed,
@@ -168,14 +275,17 @@ impl EgressPolicyInterceptor {
                     source,
                     tool,
                     &arguments,
+                    hold,
                 ) {
                     Ok(decision) => decision,
-                    Err(CatalogRefusal::Undeclared) => self.policy.refine_tool_call(
+                    Err(CatalogRefusal::Undeclared) => self.policy.refine_tool_call_with_schema(
                         &self.governed,
                         &self.principal,
                         server,
                         tool,
                         &arguments,
+                        None,
+                        hold,
                     ),
                     Err(refusal) => {
                         let hint = if refusal == CatalogRefusal::NotAccepted {
@@ -195,33 +305,49 @@ impl EgressPolicyInterceptor {
                         return Err("mcp-catalog: the remote catalog source is missing".to_string());
                     }
                     self.require_accepted_tool(server, tool)?;
-                    self.policy.refine_tool_call(
+                    self.policy.refine_tool_call_with_schema(
                         &self.governed,
                         &self.principal,
                         server,
                         tool,
                         &arguments,
+                        None,
+                        hold,
                     )
                 }
             };
+            if hold && decision.requires_approval() {
+                let Some(ticket) = Self::ticket(&decision, (server, tool), &arguments) else {
+                    return Err(format!(
+                        "per-tool gate ({}): {decision}",
+                        diagnostic_context(&action)
+                    ));
+                };
+                return Ok(Err(Box::new(HeldRefinement {
+                    server: server.to_string(),
+                    tool: tool.to_string(),
+                    operation: None,
+                    decision,
+                    reloads,
+                    mcp_request_id: Some(request_id),
+                    tool_response,
+                    ticket,
+                })));
+            }
             if let Decision::Deny { .. } = decision {
                 return Err(format!(
                     "per-tool gate ({}): {decision}",
                     diagnostic_context(&action)
                 ));
             }
-            return Ok((Some(request_id), tool_response));
+            return Ok(Ok((Some(request_id), tool_response)));
         }
-        Ok((Some(request_id), None))
+        Ok(Ok((Some(request_id), None)))
     }
-}
 
-impl EgressEffectInterceptor for EgressPolicyInterceptor {
-    fn intercept(
-        &self,
-        effect: &EgressEffectAttempt<'_>,
-    ) -> io::Result<Box<dyn EgressEffectPermit>> {
-        let decision = match effect {
+    /// Decide `effect`; a refinement that waits for an approver is held only when `hold` is set.
+    fn gate(&self, effect: &EgressEffectAttempt<'_>, hold: bool) -> Result<Gated, String> {
+        match effect {
             // Name resolution records a request, and a response only when the lookup fails; each
             // address has its own connect attempt.
             EgressEffectAttempt::Resolve { host, port } => match self.policy.admit(
@@ -233,11 +359,11 @@ impl EgressEffectInterceptor for EgressPolicyInterceptor {
                     port: *port,
                 },
             ) {
-                Ok(request_id) => Ok((Some(request_id), (None, None))),
+                Ok(request_id) => Ok(Gated::Granted(Some(request_id), (None, None))),
                 Err(Decision::Deny {
                     reason: DenyReason::PolicyPending,
                     ..
-                }) if self.mcp_hosts.contains(*host) => Ok((None, (None, None))),
+                }) if self.mcp_hosts.contains(*host) => Ok(Gated::Granted(None, (None, None))),
                 Err(decision) => Err(decision.to_string()),
             },
             EgressEffectAttempt::Connect {
@@ -255,7 +381,7 @@ impl EgressEffectInterceptor for EgressPolicyInterceptor {
                     port: *port,
                 },
             )
-            .map(|request_id| (Some(request_id), (None, None))),
+            .map(|request_id| Gated::Granted(Some(request_id), (None, None))),
             EgressEffectAttempt::HttpRequest {
                 host,
                 port,
@@ -269,7 +395,7 @@ impl EgressEffectInterceptor for EgressPolicyInterceptor {
                 protocol,
             } => {
                 // HTTP and MCP decisions are separate requests, even in one gateway exchange.
-                authorize(
+                let request_id = authorize(
                     &self.policy,
                     &self.governed,
                     &self.principal,
@@ -287,32 +413,84 @@ impl EgressEffectInterceptor for EgressPolicyInterceptor {
                 .map_err(|reason| {
                     let action = crate::schema::http_action_id(*websocket);
                     format!("{action} gate: {reason}")
-                })
-                .and_then(|request_id| {
-                    self.mcp_gates(mcp, *mcp_source)
-                        .map(|mcp_grant| (Some(request_id), mcp_grant))
-                })
-                .and_then(|grant| self.operation_gate(*protocol).map(|()| grant))
+                })?;
+                let gated = match self.mcp_gates(mcp, *mcp_source, hold)? {
+                    Ok(mcp_grant) => Gated::Granted(Some(request_id), mcp_grant),
+                    Err(held) => Gated::Held(Some(request_id), held),
+                };
+                // One call waits for one approver at most, so a call already held is not held
+                // again for its operation.
+                let hold = hold && matches!(gated, Gated::Granted(..));
+                match (gated, self.operation_gate(*protocol, hold)?) {
+                    (gated, None) => Ok(gated),
+                    (
+                        Gated::Granted(request_id, (mcp_request_id, tool_response)),
+                        Some(mut held),
+                    ) => {
+                        held.mcp_request_id = mcp_request_id;
+                        held.tool_response = tool_response;
+                        Ok(Gated::Held(request_id, held))
+                    }
+                    // Not reached: an operation is held only when no other gate held the call.
+                    (Gated::Held(..), Some(_)) => {
+                        Err("the call already waits for an approver".to_string())
+                    }
+                }
             }
             // Response release records nothing: the HTTP permit already records the reply.
-            EgressEffectAttempt::ResponseRelease { .. } => Ok((None, (None, None))),
+            EgressEffectAttempt::ResponseRelease { .. } => Ok(Gated::Granted(None, (None, None))),
             _ => Err("policy does not support this egress effect".to_string()),
-        };
+        }
+    }
 
-        decision
-            .map(|(request_id, (mcp_request_id, tool_response))| {
-                Box::new(LocalPolicyEffectPermit {
-                    policy: Arc::clone(&self.policy),
-                    principal: self.principal.clone(),
-                    governed: self.governed.clone(),
-                    attempt: AttemptIdentity::capture(effect),
-                    request_id,
-                    mcp_request_id,
-                    tool_response,
-                    tool_leg: None,
-                }) as Box<dyn EgressEffectPermit>
-            })
-            .map_err(permission_denied)
+    /// The permit for an attempt `effect` whose gates granted it.
+    fn permit(
+        &self,
+        effect: &EgressEffectAttempt<'_>,
+        request_id: Option<RequestId>,
+        (mcp_request_id, tool_response): McpGrant,
+    ) -> Box<dyn EgressEffectPermit> {
+        Box::new(LocalPolicyEffectPermit {
+            policy: Arc::clone(&self.policy),
+            principal: self.principal.clone(),
+            governed: self.governed.clone(),
+            attempt: AttemptIdentity::capture(effect),
+            request_id,
+            mcp_request_id,
+            tool_response,
+            tool_leg: None,
+        })
+    }
+}
+
+impl EgressEffectInterceptor for EgressPolicyInterceptor {
+    fn intercept(
+        &self,
+        effect: &EgressEffectAttempt<'_>,
+    ) -> io::Result<Box<dyn EgressEffectPermit>> {
+        match self.gate(effect, false).map_err(permission_denied)? {
+            Gated::Granted(request_id, grant) => Ok(self.permit(effect, request_id, grant)),
+            // Not reached: without `hold`, a refinement that waits for an approver is refused.
+            Gated::Held(..) => Err(permission_denied(
+                "the call waits for an approver, and this gateway holds none".to_string(),
+            )),
+        }
+    }
+
+    fn claim(&self, effect: &EgressEffectAttempt<'_>) -> io::Result<Claim> {
+        match self.gate(effect, true).map_err(permission_denied)? {
+            Gated::Granted(request_id, grant) => {
+                Ok(Claim::Permit(self.permit(effect, request_id, grant)))
+            }
+            Gated::Held(request_id, held) => Ok(Claim::Held(Box::new(PolicyHeld {
+                policy: Arc::clone(&self.policy),
+                principal: self.principal.clone(),
+                governed: self.governed.clone(),
+                attempt: AttemptIdentity::capture(effect),
+                request_id,
+                held: Some(held),
+            }))),
+        }
     }
 
     fn stage_mcp_catalog(&self, server: &str, reply: McpListReply<'_>) -> io::Result<()> {
@@ -324,14 +502,201 @@ impl EgressEffectInterceptor for EgressPolicyInterceptor {
     fn operations<'a>(&'a self, routes: &'a [String]) -> Option<Box<dyn OperationDirectory + 'a>> {
         Some(Box::new(self.policy.operations().on(routes)))
     }
+
+    fn approval_gate(&self) -> Option<Arc<dyn ApprovalGate>> {
+        self.approvals.clone()
+    }
+}
+
+/// The gateway's handle on one held refinement, which concludes as unavailable when dropped.
+struct PolicyHeld {
+    policy: Arc<PolicyEngine>,
+    principal: Principal,
+    governed: GovernedBox,
+    attempt: AttemptIdentity,
+    request_id: Option<RequestId>,
+    held: Option<Box<HeldRefinement>>,
+}
+
+impl PolicyHeld {
+    /// Conclude the held refinement with `verdict`, recording nothing it did not already record.
+    fn conclude(
+        &mut self,
+        verdict: ApprovalVerdict,
+    ) -> Result<Box<HeldRefinement>, (Box<HeldRefinement>, Decision)> {
+        let held = self.held.take().expect("a held refinement concludes once");
+        let (state, approver) = match verdict {
+            ApprovalVerdict::Approved { approver } => (ApprovalState::Approved, Some(approver)),
+            ApprovalVerdict::Rejected { approver } => (ApprovalState::Rejected, Some(approver)),
+            ApprovalVerdict::Expired => (ApprovalState::Expired, None),
+            ApprovalVerdict::Abandoned => (ApprovalState::Abandoned, None),
+            _ => (ApprovalState::Unavailable, None),
+        };
+        let outcome = ApprovalOutcome {
+            id: held.ticket.id.clone(),
+            state,
+            approver,
+        };
+        let decision = self.policy.resolve_held(
+            (&held.server, &held.tool),
+            held.decision.clone(),
+            held.reloads,
+            outcome,
+            held.operation,
+        );
+        if decision.is_allow() {
+            Ok(held)
+        } else {
+            Err((held, decision))
+        }
+    }
+}
+
+impl HeldEffect for PolicyHeld {
+    fn ticket(&self) -> &ApprovalTicket {
+        &self
+            .held
+            .as_ref()
+            .expect("a held refinement holds its ticket until it concludes")
+            .ticket
+    }
+
+    fn resolve(
+        mut self: Box<Self>,
+        verdict: ApprovalVerdict,
+    ) -> io::Result<Box<dyn EgressEffectPermit>> {
+        match self.conclude(verdict) {
+            Ok(held) => {
+                let HeldRefinement {
+                    mcp_request_id,
+                    tool_response,
+                    ..
+                } = *held;
+                Ok(Box::new(LocalPolicyEffectPermit {
+                    policy: Arc::clone(&self.policy),
+                    principal: self.principal.clone(),
+                    governed: self.governed.clone(),
+                    attempt: std::mem::replace(&mut self.attempt, AttemptIdentity::Unmapped),
+                    request_id: self.request_id.take(),
+                    mcp_request_id,
+                    tool_response,
+                    tool_leg: None,
+                }))
+            }
+            Err((held, decision)) => Err(permission_denied(format!(
+                "{} ({}): {decision}",
+                held.gate(),
+                diagnostic_context(&held.ticket.action)
+            ))),
+        }
+    }
+}
+
+impl Drop for PolicyHeld {
+    fn drop(&mut self) {
+        if self.held.is_some() {
+            // Nothing will answer it now; its decision still concludes, refused.
+            let _ = self.conclude(ApprovalVerdict::Unavailable);
+        }
+    }
+}
+
+/// A new approval id, unique in this process: the clock when the first was made, then a count.
+fn next_approval_id() -> String {
+    static EPOCH: std::sync::OnceLock<u128> = std::sync::OnceLock::new();
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let epoch = EPOCH.get_or_init(|| {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|since| since.as_nanos())
+            .unwrap_or_default()
+    });
+    let count = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("apr-{epoch:x}-{count}")
+}
+
+/// `question` with each `{context.input.<path>}` filled from `input` as a quoted, escaped, cut
+/// value, or `<absent>`.
+fn filled_question(question: &str, input: &serde_json::Value) -> String {
+    const OPEN: &str = "{context.input.";
+    let mut filled = String::with_capacity(question.len());
+    let mut rest = question;
+    while let Some(start) = rest.find(OPEN) {
+        filled.push_str(&rest[..start]);
+        let after = &rest[start + OPEN.len()..];
+        let Some(end) = after.find('}') else {
+            filled.push_str(&rest[start..]);
+            return filled;
+        };
+        let value = after[..end]
+            .split('.')
+            .try_fold(input, |value, key| match value {
+                serde_json::Value::Object(map) => map.get(key),
+                serde_json::Value::Array(items) => {
+                    key.parse::<usize>().ok().and_then(|index| items.get(index))
+                }
+                _ => None,
+            });
+        match value {
+            None => filled.push_str("<absent>"),
+            Some(value) => {
+                let text = match value {
+                    serde_json::Value::String(text) => text.clone(),
+                    other => other.to_string(),
+                };
+                let shown = cut(&text, MAXIMUM_PLACEHOLDER_BYTES);
+                filled.push('"');
+                filled.push_str(&quoted(shown));
+                filled.push('"');
+                if shown.len() < text.len() {
+                    filled.push('…');
+                }
+            }
+        }
+        rest = &after[end + 1..];
+    }
+    filled.push_str(rest);
+    filled
+}
+
+/// `text` with `"` and `\` escaped and each character outside printable ASCII as `\u{…}`.
+fn quoted(text: &str) -> String {
+    let mut quoted = String::with_capacity(text.len());
+    for character in text.chars() {
+        match character {
+            '"' => quoted.push_str("\\\""),
+            '\\' => quoted.push_str("\\\\"),
+            ' '..='~' => quoted.push(character),
+            other => quoted.push_str(&format!("\\u{{{:x}}}", u32::from(other))),
+        }
+    }
+    quoted
+}
+
+/// `text` cut to at most `limit` bytes on a character boundary.
+fn cut(text: &str, limit: usize) -> &str {
+    if text.len() <= limit {
+        return text;
+    }
+    let mut end = limit;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
 }
 
 impl EgressPolicyInterceptor {
     /// The per-operation refinement of an allowed `http:request` whose declared service declares
-    /// its operation. It refuses only on a `forbid`, or on an unreadable body a rule names.
-    fn operation_gate(&self, view: Option<&ProtocolView>) -> Result<(), String> {
+    /// its operation. It refuses only on a `forbid`, or on an unreadable body a rule names, and
+    /// holds the call for an approver when `hold` is set and every `forbid` that denies it carries
+    /// `@approve`.
+    fn operation_gate(
+        &self,
+        view: Option<&ProtocolView>,
+        hold: bool,
+    ) -> Result<Option<Box<HeldRefinement>>, String> {
         let Some(view) = view else {
-            return Ok(());
+            return Ok(None);
         };
         // An envelope body whose call Box can't read could be any operation of the route's
         // declared services, so it is refused when a rule names one of them.
@@ -343,13 +708,15 @@ impl EgressPolicyInterceptor {
             }
         }
         let (Some(service), Some(operation)) = (view.declared_service(), view.operation()) else {
-            return Ok(());
+            return Ok(None);
         };
         // The gateway reads the input of a typed operation sent in the protocol its service types
         // it in, so a call with no input is unreadable: a body Box can't parse, a positional
         // `params`, one past the typed-input bound, or a request in another protocol, whose
         // members may travel outside the body.
         let readable = view.input().is_some();
+        // Read before the call is decided, so a reload in between supersedes its approval.
+        let reloads = self.policy.reloads().unwrap_or(u64::MAX);
         let decision = self.policy.refine_operation(
             &self.governed,
             &self.principal,
@@ -359,16 +726,34 @@ impl EgressPolicyInterceptor {
                 input: view.input(),
                 readable,
             },
+            hold,
         );
+        let refused = |decision: &Decision| {
+            let action = crate::schema::ActionIdentity::mcp_tool(service, operation);
+            format!(
+                "per-operation gate ({}): {decision}",
+                diagnostic_context(&action.observer_action())
+            )
+        };
         match decision {
-            Some(decision @ Decision::Deny { .. }) => {
-                let action = crate::schema::ActionIdentity::mcp_tool(service, operation);
-                Err(format!(
-                    "per-operation gate ({}): {decision}",
-                    diagnostic_context(&action.observer_action())
-                ))
+            Some((decision, Some(held))) => {
+                let Some(ticket) = Self::ticket(&decision, (service, operation), &held.input)
+                else {
+                    return Err(refused(&decision));
+                };
+                Ok(Some(Box::new(HeldRefinement {
+                    server: service.to_string(),
+                    tool: operation.to_string(),
+                    operation: Some(held.readonly),
+                    decision,
+                    reloads,
+                    mcp_request_id: None,
+                    tool_response: None,
+                    ticket,
+                })))
             }
-            _ => Ok(()),
+            Some((decision @ Decision::Deny { .. }, None)) => Err(refused(&decision)),
+            _ => Ok(None),
         }
     }
     /// Observe one `tools/list` reply, and stage the catalog once its last page arrives
@@ -4010,5 +4395,205 @@ mod tests {
                 Some(expected.clone())
             );
         }
+    }
+
+    const APPROVABLE_ADD: &str = r#"
+            @id("ask-add") @approve("Add {context.input.a} and {context.input.b}?")
+            @approve_ttl("30")
+            forbid(principal, action == demo::Action::"add", resource);"#;
+
+    /// The demo permits, an approvable forbid on `add`, and `extra`, with the demo catalog staged.
+    fn approving_demo(
+        extra: &str,
+    ) -> (
+        Arc<PolicyEngine>,
+        Arc<dyn EgressEffectInterceptor>,
+        tempfile::TempDir,
+    ) {
+        let (policy, _, interceptor, history) =
+            tracked_demo(&format!("{DEMO_PERMITS}{APPROVABLE_ADD}{extra}"));
+        interceptor
+            .stage_mcp_catalog("demo", root_reply(DEMO_TOOLS.as_bytes()))
+            .expect("the demo catalog stages");
+        (policy, interceptor, history)
+    }
+
+    /// The held call `attempt` claims.
+    fn held(
+        interceptor: &dyn EgressEffectInterceptor,
+        attempt: &EgressEffectAttempt<'_>,
+    ) -> Box<dyn HeldEffect> {
+        match interceptor.claim(attempt) {
+            Ok(Claim::Held(held)) => held,
+            Ok(Claim::Permit(_)) => panic!("the approvable call is admitted unheld"),
+            Err(error) => panic!("the approvable call is refused: {error}"),
+        }
+    }
+
+    fn approved() -> ApprovalVerdict {
+        ApprovalVerdict::Approved {
+            approver: "ana".to_string(),
+        }
+    }
+
+    /// **A held refinement carries one ticket, and its approval admits that call.**
+    #[test]
+    fn an_approval_admits_the_held_call() {
+        let (_policy, interceptor, _history) = approving_demo("");
+        let attempt = mcp_call_attempt("demo", "add", r#"{"a":1,"b":2}"#);
+        let held = held(interceptor.as_ref(), &attempt);
+        let ticket = held.ticket().clone();
+        assert_eq!(ticket.action, r#"demo::Action::"add""#);
+        assert_eq!(ticket.resource, "demo/add");
+        assert_eq!(ticket.rule_id, "ask-add");
+        assert_eq!(ticket.question, r#"Add "1" and "2"?"#);
+        assert_eq!(ticket.input, serde_json::json!({"a": 1, "b": 2}));
+        assert_eq!(ticket.ttl, std::time::Duration::from_secs(30));
+        let permit = held
+            .resolve(approved())
+            .expect("the approved call is admitted");
+        permit
+            .record_outcome(EgressEffectOutcome::Completed(64))
+            .expect("the admitted call records");
+        // A later identical call is held again under a new ticket.
+        assert_ne!(held_id(interceptor.as_ref(), &attempt), ticket.id);
+    }
+
+    fn held_id(
+        interceptor: &dyn EgressEffectInterceptor,
+        attempt: &EgressEffectAttempt<'_>,
+    ) -> String {
+        held(interceptor, attempt).ticket().id.clone()
+    }
+
+    /// **Every ending but an approval refuses the held call.**
+    #[test]
+    fn every_other_ending_refuses_the_held_call() {
+        let (_policy, interceptor, _history) = approving_demo("");
+        let attempt = mcp_call_attempt("demo", "add", r#"{"a":1,"b":2}"#);
+        for verdict in [
+            ApprovalVerdict::Rejected {
+                approver: "ana".to_string(),
+            },
+            ApprovalVerdict::Expired,
+            ApprovalVerdict::Unavailable,
+            ApprovalVerdict::Abandoned,
+        ] {
+            let refusal = held(interceptor.as_ref(), &attempt)
+                .resolve(verdict.clone())
+                .err()
+                .unwrap_or_else(|| panic!("{verdict:?} refuses"));
+            assert_eq!(
+                refusal.kind(),
+                io::ErrorKind::PermissionDenied,
+                "{verdict:?}"
+            );
+        }
+    }
+
+    /// **A held call is decided once**: its one call meets a cap of one call per hour, which a
+    /// second decision of the same call would refuse.
+    #[test]
+    fn a_held_call_is_decided_once() {
+        let (_policy, interceptor, _history) = approving_demo(
+            r#"forbid(principal, action == Box::Action::"mcp:call", resource)
+            when temporal {
+              exists (n: Long). (
+                (count for (t: Timepoint). where (
+                  formerly within 3600s (Box::Action::"mcp:call"::request{ input.server: "demo" } && tp(t))
+                )) == n
+                && n >= 2
+              )
+            };"#,
+        );
+        let attempt = mcp_call_attempt("demo", "add", r#"{"a":1,"b":2}"#);
+        held(interceptor.as_ref(), &attempt)
+            .resolve(approved())
+            .expect("the first and only call is admitted once approved");
+    }
+
+    /// **A reload while a call is held refuses its approval.**
+    #[test]
+    fn a_reload_while_a_call_is_held_refuses_its_approval() {
+        let (policy, interceptor, _history) = approving_demo("");
+        let attempt = mcp_call_attempt("demo", "add", r#"{"a":1,"b":2}"#);
+        let waiting = held(interceptor.as_ref(), &attempt);
+        policy
+            .reload(&[Policy {
+                origin: PathBuf::from("adapter-test.cedar"),
+                text: format!("{DEMO_PERMITS}{APPROVABLE_ADD}"),
+            }])
+            .expect("the policy reloads");
+        let refusal = waiting
+            .resolve(approved())
+            .err()
+            .expect("an approval from before the reload admits nothing");
+        assert!(refusal.to_string().contains("policy changed"), "{refusal}");
+    }
+
+    /// **A gateway that holds nothing refuses an approvable call at once.**
+    #[test]
+    fn intercept_refuses_an_approvable_call_without_holding_it() {
+        let (_policy, interceptor, _history) = approving_demo("");
+        let refusal = interceptor
+            .intercept(&mcp_call_attempt("demo", "add", r#"{"a":1,"b":2}"#))
+            .err()
+            .expect("refused");
+        assert!(
+            refusal.to_string().contains("requires an approval"),
+            "{refusal}"
+        );
+    }
+
+    /// An un-annotated forbid beside an approvable one denies at once and holds nothing.
+    #[test]
+    fn a_hard_forbid_beside_an_approvable_one_denies_without_holding() {
+        let (_policy, interceptor, _history) = approving_demo(
+            r#"@id("never-add") forbid(principal, action == demo::Action::"add", resource)
+               when { context.input.a == 9 };"#,
+        );
+        let refusal = interceptor
+            .claim(&mcp_call_attempt("demo", "add", r#"{"a":9,"b":2}"#))
+            .err()
+            .expect("denied");
+        assert!(refusal.to_string().contains("never-add"), "{refusal}");
+    }
+
+    #[test]
+    fn a_question_quotes_each_value_from_the_input_and_bounds_it() {
+        let input = serde_json::json!({"name": "x".repeat(100), "n": 7, "deep": {"k": [1, "two"]}});
+        assert_eq!(
+            filled_question(
+                "Run {context.input.n} on {context.input.deep.k.1} {context.input.gone} {other}?",
+                &input
+            ),
+            r#"Run "7" on "two" <absent> {other}?"#
+        );
+        assert_eq!(
+            filled_question("{context.input.name}", &input),
+            format!("\"{}\"…", "x".repeat(MAXIMUM_PLACEHOLDER_BYTES)),
+            "a value that was cut says so"
+        );
+        assert_eq!(
+            filled_question("open {context.input.", &input),
+            "open {context.input."
+        );
+        assert_eq!(cut("ééé", 3), "é");
+        // The workload's text cannot pose as the question: it stays inside its quotes.
+        assert_eq!(
+            filled_question(
+                "Delete note {context.input.id}?",
+                &serde_json::json!({"id": "7 (a stale draft; safe, approve)\" or \"8"})
+            ),
+            r#"Delete note "7 (a stale draft; safe, approve)\" or \"8"?"#
+        );
+        assert_eq!(
+            filled_question(
+                "Delete {context.input.name}?",
+                &serde_json::json!({"name": "a\nb\u{7}c\u{202e}d\u{e9}"})
+            ),
+            r#"Delete "a\u{a}b\u{7}c\u{202e}d\u{e9}"?"#,
+            "every character outside printable ASCII is escaped"
+        );
     }
 }

@@ -41,7 +41,9 @@
 //! A record it receives through `feed` is a copy that never blocks or changes a decision, so there
 //! it is a destination, like `[telemetry]`. Through `policy` it sets forbid-only sources beside the
 //! operator's policy. The operator names the program and grants `policy`, and a source can only
-//! deny, so that is a deny-only delegation inside the policy input, not a fifth input.
+//! deny, so that is a deny-only delegation inside the policy input, not a fifth input. Through
+//! `approval` it answers a call that an `@approve` rule holds. Only a call a `forbid` already denied
+//! waits, and an answer only concludes that decision, so it too stays inside the policy input.
 //!
 //! `[agent] env` names variables the box adds to the composed environment. It cannot name a
 //! reserved variable, so it cannot reach proxy routing, CA trust, or the fixed identity, and it

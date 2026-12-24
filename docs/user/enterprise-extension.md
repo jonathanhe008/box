@@ -8,8 +8,9 @@ granted `ingress` or `egress` also receives a copy of the inbound or outbound HT
 taps. Box never waits on the extension to make a copy. A copy changes no verdict; an extension
 granted `policy` can add denies, and never widens what the operator's policy permits. An extension
 granted `context` receives the inbound headers an ingress withholds from the agent, and sets
-headers the gateway puts on outbound requests in place of any copy the workload sent. This page is
-the reference for the protocol an extension speaks, version `1`. [`examples/enterprise-extension/acme`](../../examples/enterprise-extension/acme/) is a
+headers the gateway puts on outbound requests in place of any copy the workload sent. An extension
+granted `approval` answers the calls an [`@approve` rule](policy.md#a-rule-that-waits-for-an-approver)
+holds. This page is the reference for the protocol an extension speaks, version `1`. [`examples/enterprise-extension/acme`](../../examples/enterprise-extension/acme/) is a
 small extension that speaks it directly.
 
 ## Declare an extension
@@ -88,7 +89,7 @@ two reasons:
 
 | Reason | When |
 |---|---|
-| `not supported by this box` | This build has no module for the capability. This build supports `feed`, `policy`, `ingress`, `egress`, and `context`, so any other name gets this reason. |
+| `not supported by this box` | This build has no module for the capability. This build supports `feed`, `policy`, `approval`, `ingress`, `egress`, and `context`, so any other name gets this reason. |
 | `not granted by the operator` | The table's `grant` list leaves the capability out. |
 
 <a id="startup-and-the-deadline"></a>
@@ -119,7 +120,7 @@ strands-box: warning[B0901]: [enterprise-extension.audit] did not start, and the
 A started extension gets one line:
 
 ```text
-strands-box: note[B0217]: [enterprise-extension.audit] started; granted: feed, policy; refused: approval (not supported by this box)
+strands-box: note[B0217]: [enterprise-extension.audit] started; granted: feed, policy; refused: example (not supported by this box)
 ```
 
 ## Methods
@@ -331,8 +332,8 @@ isolate callers: an agent that answers caller A and then works for A while calle
 that work carry B's value. To keep one caller's value on that caller's work, run one inbound request
 at a time.
 
-**Retry a `context_required` refusal.** Box never waits on an extension: the gateway reads the
-values as they are when the request arrives. A call the agent makes before your `context/set` for
+**Retry a `context_required` refusal.** Box never waits on an extension for a context value: the
+gateway reads the values as they are when the request arrives. A call the agent makes before your `context/set` for
 its invocation lands gets the box-wide value, or, for a required header, `403` with a reason that
 begins `context_required:`. An agent that calls right away retries that refusal.
 
@@ -345,6 +346,57 @@ route names it exactly, with a port, as a credential does; a value is refused on
 re-routes to a backend. Policy reads no header, so a context header doesn't change a decision, but
 the service that receives it acts on the caller's behalf. An extension that stops leaves its values
 in force until they expire.
+
+<a id="approvals"></a>
+
+### `approval/request` and `approval/answer`
+
+Capability `approval`. When an [`@approve` rule](policy.md#a-rule-that-waits-for-an-approver)
+denies a remote MCP tool call or a call to a
+[declared operation](policy/actions.md#per-operation-actions), the egress gateway holds the call
+and Box sends the extension the notification `approval/request` when it is granted `approval`:
+
+```json
+{"jsonrpc":"2.0","method":"approval/request","params":{"id":"apr-18f6d2e4a1b9c3d0-1","action":"notes::Action::\"delete_note\"","resource":"notes/delete_note","rule_id":"ask-before-delete","question":"Delete note \"7\"?","input":{"id":7},"expires_at":"2026-12-18T09:32:01.000000000Z","invocation":"inv-018f6d2e4a1b9c3d5e7f0a2b4c6d"}}
+```
+
+| Parameter | Meaning |
+|---|---|
+| `id` | The approval, unique in this run of the box. |
+| `action` | The held call's action, such as `com_example_Orders::Action::"CancelOrder"` for an operation. |
+| `resource` | The held call's resource, as the decision log spells it: `<server>/<tool>`, or `<service shape ID>/<operation>`, such as `com.example#Orders/CancelOrder`. |
+| `rule_id` | The `@id` of the rule that asks, or its engine name. |
+| `question` | The rule's `@approve` text, each `{context.input.<path>}` filled with the call's value as a quoted string, every character outside printable ASCII escaped, cut to 64 bytes and followed by `…` when cut. |
+| `input` | The call's input, as the rule reads it in `context.input`. An operation's is `{"body": …}`, its typed body without `@sensitive` members. |
+| `expires_at` | When the call stops waiting, in RFC 3339 UTC. |
+| `invocation` | The [HTTP-mode ingress](config.md#http-mode) request open as the call was held, when exactly one was. |
+
+An extension answers with the request `approval/answer`, and Box answers `{}`:
+
+```json
+{"jsonrpc":"2.0","id":7,"method":"approval/answer","params":{"id":"apr-18f6d2e4a1b9c3d0-1","decision":"allow","approver":"oncall@acme.example"}}
+```
+
+| Parameter | Meaning |
+|---|---|
+| `id` | The approval it answers. |
+| `decision` | `allow` or `deny`. |
+| `approver` | Who answered, 1 to 256 bytes. Box records it and reads nothing into it. |
+
+- **One answer.** The first answer decides. A second answer and an answer to an unknown or ended
+  `id` are refused with `-33003`.
+- **Only `allow` releases the call**, once. The call was decided once, when it arrived; the answer
+  only concludes that decision, so it records nothing new.
+- **Everything else denies.** `deny`, no answer by `expires_at`, the extension stopping, an
+  extension not granted `approval`, the box stopping, the workload closing its connection, and a policy
+  reload while the call waits each deny it. An answer that arrives later is refused.
+- **Nothing reaches the client while the call waits.** The gateway writes no byte, not even
+  `102 Processing`, so a client needs a read timeout of at least the rule's `@approve_ttl`.
+- **The question quotes the workload.** Each filled value is a quoted string the workload chose;
+  read it as data, not as advice.
+
+Box holds a remote MCP tool call and a declared operation's call only. A tool call to a stdio MCP
+server that an `@approve` rule denies is refused at once, with the cause `approval_unavailable`.
 
 ## Frames
 
@@ -484,6 +536,23 @@ A digest is `hmac-sha256:<hex>`, keyed by a secret Box draws when the box starts
 the same digest within one run, so a value's `context_set` joins the `context_withheld` it came
 from, and a different digest in any other run.
 
+In a box with an `[enterprise-extension.<name>]` table, each held call writes two records, and its final
+decision states how its approval ended. In a box with none, a call an `@approve` rule denies is
+refused at once, and only its decision records it, as `unavailable`.
+
+| Operation | Outcome | Carries |
+|---|---|---|
+| `approval_requested` | `ok` | The approval's `id` as the subject, and the action, resource, rule, expiry, and the extensions asked as the detail. |
+| `approval_requested` | `refused` | The `id`, and the reason `no running extension holds the approval capability`, or `the box is stopping`. |
+| `approval_resolved` | `ok` | The `id`, and `approved; approver <approver>; latency <n> ms` as the detail. |
+| `approval_resolved` | `refused` | The `id`, the reason `rejected`, `expired`, `unavailable`, or `withdrawn` or `abandoned` (the workload left before an answer), and the approver and latency as the detail. |
+
+Both records carry `strands.box.invocation.id` when exactly one HTTP-mode ingress request was open
+as the call was held, and so does the call's one decision, written when the hold ends. It carries
+`strands.box.approval.id`, `.state` (`approved`, `rejected`, `expired`, `unavailable`,
+`abandoned`, or `superseded`), and `.approver`. A refused call's cause is `approval_` followed by
+its state.
+
 ## Errors
 
 | Code | Meaning |
@@ -496,3 +565,4 @@ from, and a different digest in any other run.
 | `-33001` | The method belongs to a capability that `initialize` did not grant. |
 | `-33002` | The policy source was refused. `data.findings` holds one `{"message"}` that says why. |
 | `-33005` | The context item was refused, and nothing was set; or `context/clear` names no item this extension set. |
+| `-33003` | The approval answer was refused: the approval is unknown, already answered, or ended, or was not sent to this extension. |

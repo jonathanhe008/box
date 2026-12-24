@@ -127,7 +127,7 @@ async fn run_l7_legs(
     backend: Option<&BackendDial>,
     (mut req, streamed): (InterceptedRequest, Option<http1::StreamedBody>),
     originally_empty_query: bool,
-    upstream: Upstream<'_>,
+    mut upstream: Upstream<'_>,
     // Whether the WORKLOAD connection (agent→box) is TLS, read from the caller — a CONNECT tunnel
     // (`forward_tls`) is `true`, a plain-HTTP request (`forward_plain`) is `false`. NOT the backend
     // leg's transport: with a re-route the box→backend leg may differ in scheme, so the plaintext
@@ -552,16 +552,24 @@ async fn run_l7_legs(
         }),
         mcp_source,
     };
-    let mut request_permit = match claim_effect(state, &request_attempt) {
-        Ok(permit) => permit,
-        Err(error) => {
-            let mcp_request = state.mcp_server_for(&connect.host).map(|_| &req.body[..]);
-            return Ok(refuse(
-                &format!("request effect interception failed: {error}"),
-                interceptor_error(&error, mcp_request),
-            ));
-        }
-    };
+    let mut request_permit =
+        match claim_request(state, &request_attempt, upstream.departure()).await {
+            Ok((permit, held)) => {
+                // The exchange deadline covers the exchange, not the wait for an approver, and the
+                // exchange gets a connection that did not idle through the wait.
+                if held {
+                    upstream.admit_after_hold(state);
+                }
+                permit
+            }
+            Err(error) => {
+                let mcp_request = state.mcp_server_for(&connect.host).map(|_| &req.body[..]);
+                return Ok(refuse(
+                    &format!("request effect interception failed: {error}"),
+                    interceptor_error(&error, mcp_request),
+                ));
+            }
+        };
     let request = (method.as_str(), workload_path.as_str());
     emit_decision(
         state,
@@ -916,6 +924,37 @@ impl WorkloadResponse {
             ..Self::bare(200)
         }
     }
+}
+
+/// Claim the request effect, waiting for its approver when the interceptor holds it.
+///
+/// The wait blocks only this connection's task and ends at the ticket's time to live, when the
+/// workload leaves, or when no slot or gate is free. The answer says whether the call was held.
+async fn claim_request(
+    state: &SharedState,
+    attempt: &EffectAttempt<'_>,
+    departure: &crate::transport::socket::Departure,
+) -> io::Result<(ClaimedEffectPermit, bool)> {
+    let held = match state.effect_interceptor.claim(attempt)? {
+        crate::Claim::Permit(permit) => return Ok((ClaimedEffectPermit::new(permit), false)),
+        crate::Claim::Held(held) => held,
+    };
+    let ticket = held.ticket().clone();
+    // A held call keeps its connection, so past a quarter of the gateway's connections a call is
+    // refused unasked, and the calls no rule holds still find a connection.
+    let verdict = match (state.effect_interceptor.approval_gate(), state.holds.take()) {
+        (Some(gate), Some(_slot)) => {
+            tokio::select! {
+                verdict = tokio::time::timeout(ticket.ttl, gate.wait(ticket.clone())) => {
+                    verdict.unwrap_or(crate::ApprovalVerdict::Expired)
+                }
+                () = departure.gone() => crate::ApprovalVerdict::Abandoned,
+            }
+        }
+        _ => crate::ApprovalVerdict::Unavailable,
+    };
+    held.resolve(verdict)
+        .map(|permit| (ClaimedEffectPermit::new(permit), true))
 }
 
 /// Claim one effect from the authorization authority.

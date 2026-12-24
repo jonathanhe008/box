@@ -4143,6 +4143,375 @@ when temporal {
     );
 }
 
+/// A remote echo that an `@approve` rule holds for `ttl` seconds unless its text is `free`, with an
+/// approval extension that answers `approve` (`allow`, `deny`, `ignore`, or `exit`) after
+/// `delay_ms`, or none at all.
+fn held_echo_box(
+    name: &str,
+    approve: Option<&str>,
+    upstream: &TraceUpstream,
+    files: &std::path::Path,
+    (ttl, delay_ms): (&str, &str),
+) -> Configured {
+    let quoted = |text: &str| toml::Value::String(text.to_string()).to_string();
+    let extension = approve
+        .map(|_| {
+            format!(
+                "[enterprise-extension.approver]\nprotocol = \"box.extension.v1\"\ncommand = [{}]\n\
+                 pass-env = [\"BOX_EXTENSION_PROBE_*\"]\ngrant = [\"approval\"]\n",
+                quoted(env!("CARGO_BIN_EXE_box-extension-probe")),
+            )
+        })
+        .unwrap_or_default();
+    let request = Request::with_config(
+        name,
+        &r#"permit(principal, action == Box::Action::"net:connect", resource);
+permit(principal, action == Box::Action::"http:request", resource);
+permit(principal, action == Box::Action::"mcp:call", resource)
+when { context.input.server == "demo" };
+@id("ask-echo") @approve("Echo {context.input.text}?") @approve_ttl("TTL")
+forbid(principal, action == demo::Action::"echo", resource)
+when { context.input.text != "free" };"#
+            .replace("TTL", ttl),
+        &format!(
+            "[mcp.demo]\ntype = \"http\"\ndestinations = [\"{}\"]\n{extension}",
+            upstream.authority
+        ),
+    );
+    match approve {
+        Some(approve) => request
+            .env(
+                "BOX_EXTENSION_PROBE_FRAMES",
+                files.join("frames").to_str().expect("UTF-8"),
+            )
+            .env(
+                "BOX_EXTENSION_PROBE_LOG",
+                files.join("log").to_str().expect("UTF-8"),
+            )
+            .env("BOX_EXTENSION_PROBE_CAPABILITIES", "[\"approval\"]")
+            .env("BOX_EXTENSION_PROBE_APPROVE", approve)
+            .env("BOX_EXTENSION_PROBE_APPROVE_DELAY_MS", delay_ms)
+            .expect(),
+        None => request.expect(),
+    }
+}
+
+/// **An approval holds a remote tool call and admits it exactly once**; a rejection, a timeout,
+/// an approver that stops, and no approver at all each refuse it, and a call no rule holds goes
+/// ahead meanwhile. The final decision record states the approval, and the approver was asked
+/// the filled question.
+#[test]
+fn an_approvable_remote_tool_call_waits_for_its_approver() {
+    if !fixture::namespace_launcher_is_usable() {
+        return;
+    }
+    let list = json!({"jsonrpc": "2.0", "id": "catalog", "method": "tools/list"});
+    let echo = |id: &str, text: &str| {
+        json!({
+            "jsonrpc": "2.0", "id": id, "method": "tools/call",
+            "params": {"name": "echo", "arguments": {"text": text}}
+        })
+    };
+    for (approve, held_status, state) in [
+        (Some("allow"), 200, "approved"),
+        (Some("deny"), 403, "rejected"),
+        (Some("ignore"), 403, "expired"),
+        (Some("exit"), 403, "unavailable"),
+        (None, 403, "unavailable"),
+    ] {
+        let upstream = TraceUpstream::start();
+        let files = fixture::short_temporary_home();
+        let name = format!("held-echo-{}", approve.unwrap_or("none"));
+        let box_ = held_echo_box(&name, approve, &upstream, files.path(), ("2", "0"));
+        let requests = json!(
+            [list.clone(), echo("held", "please"), echo("free", "free")]
+                .iter()
+                .map(|frame| json!({
+                    "url": format!("http://{}/mcp", upstream.authority),
+                    "headers": {},
+                    "body": frame
+                }))
+                .collect::<Vec<_>>()
+        );
+        let started = std::time::Instant::now();
+        let replies = trace_probe(&box_, &requests);
+        let statuses: Vec<Value> = replies
+            .iter()
+            .map(|reply| reply["status"].clone())
+            .collect();
+        assert_eq!(
+            statuses,
+            [json!(200), json!(held_status), json!(200)],
+            "{approve:?}: {replies:?}"
+        );
+        if approve == Some("ignore") {
+            assert!(
+                started.elapsed() >= std::time::Duration::from_secs(2),
+                "the call was held until it expired"
+            );
+        }
+        let held_calls = upstream
+            .finish()
+            .iter()
+            .filter(|request| request.body["params"]["arguments"]["text"] == "please")
+            .count();
+        assert_eq!(
+            held_calls,
+            usize::from(held_status == 200),
+            "{approve:?}: the held call reaches the server exactly when approved, once"
+        );
+        let records = std::fs::read_to_string(box_.root().join("private/telemetry/records.jsonl"))
+            .unwrap_or_default();
+        assert!(
+            records.contains("strands.box.approval.state")
+                && records.contains(&format!("\"{state}\"")),
+            "{approve:?}: the final decision states the approval {state}"
+        );
+        if approve.is_some() {
+            assert!(
+                records.contains("approval_resolved"),
+                "{approve:?}: the approval's end is recorded"
+            );
+            let asked = std::fs::read_to_string(files.path().join("log")).unwrap_or_default();
+            assert!(
+                asked.contains("approval/request") && asked.contains(r#"Echo \"please\"?"#),
+                "{approve:?}: the approver was asked the filled question: {asked}"
+            );
+        }
+    }
+}
+
+/// **An approval holds a declared operation's call and admits it exactly once**, in a real box: an
+/// `@approve` forbid on `CancelOrder`, on an envelope route a Smithy model types, holds the call
+/// until the approver answers, with the question filled from its typed body. A rejection, a
+/// timeout, an approver that stops, and no approver at all each refuse it, and the service never
+/// sees it. An operation no rule names goes ahead, and a forbid with no `@approve` beside the
+/// approvable one denies at once, unasked.
+#[test]
+fn an_approvable_operation_call_waits_for_its_approver() {
+    if !fixture::namespace_launcher_is_usable() {
+        eprintln!("skipped: the namespace launcher is not usable on this host");
+        return;
+    }
+    let model = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../policy/tests/fixtures/acme-orders.smithy.json"
+    );
+    let call = |operation: &str, input: &str| {
+        format!(
+            r#"{{"Operation":"com.example#{operation}","Service":"com.example#Orders","Input":{input}}}"#
+        )
+    };
+    let get = call("GetOrder", r#"{"orderId":"ORD-1"}"#);
+    let cancel = call("CancelOrder", r#"{"orderId":"ORD-1"}"#);
+    let fraud = call("CancelOrder", r#"{"orderId":"ORD-9","reason":"fraud"}"#);
+    for (approve, held_status, state, cause) in [
+        (Some("allow"), "200 OK", "approved", "permitted"),
+        (
+            Some("deny"),
+            "403 Forbidden",
+            "rejected",
+            "approval_rejected",
+        ),
+        (
+            Some("ignore"),
+            "403 Forbidden",
+            "expired",
+            "approval_expired",
+        ),
+        (
+            Some("exit"),
+            "403 Forbidden",
+            "unavailable",
+            "approval_unavailable",
+        ),
+        (None, "403 Forbidden", "unavailable", "approval_unavailable"),
+    ] {
+        let service = BodyService::start();
+        let files = fixture::short_temporary_home();
+        let quoted = |text: &str| toml::Value::String(text.to_string()).to_string();
+        let extension = approve
+            .map(|_| {
+                format!(
+                    "[enterprise-extension.approver]\nprotocol = \"box.extension.v1\"\n\
+                     command = [{}]\npass-env = [\"BOX_EXTENSION_PROBE_*\"]\n\
+                     grant = [\"approval\"]\n",
+                    quoted(env!("CARGO_BIN_EXE_box-extension-probe")),
+                )
+            })
+            .unwrap_or_default();
+        let policy = format!(
+            "{}\n@id(\"orders.ask-cancel\")\n\
+             @approve(\"Cancel order {{context.input.body.orderId}}?\") @approve_ttl(\"2\")\n\
+             forbid (principal, action == com_example_Orders::Action::\"CancelOrder\", resource);\n\
+             @id(\"orders.never-fraud\")\n\
+             forbid (principal, action == com_example_Orders::Action::\"CancelOrder\", resource)\n\
+             when {{ context.input has body && context.input.body has reason &&\n\
+                     context.input.body.reason == \"fraud\" }};\n",
+            permit_egress_to("host.box.internal", service.port)
+        );
+        let request = Request::with_config(
+            &format!("held-cancel-{}", approve.unwrap_or("none")),
+            &policy,
+            &format!(
+                "[gateway]\nsmithy_models = [{{ path = {model:?}, routes = [\"orders\"] }}]\n\
+                 [egress.orders]\ndestinations = [\"host.box.internal:{}\"]\n\
+                 [egress.orders.envelope]\noperation = \"Operation\"\nservice = \"Service\"\n\
+                 input = \"Input\"\n{extension}",
+                service.port
+            ),
+        );
+        let box_ = match approve {
+            Some(approve) => request
+                .env(
+                    "BOX_EXTENSION_PROBE_FRAMES",
+                    files.path().join("frames").to_str().expect("UTF-8"),
+                )
+                .env(
+                    "BOX_EXTENSION_PROBE_LOG",
+                    files.path().join("log").to_str().expect("UTF-8"),
+                )
+                .env("BOX_EXTENSION_PROBE_CAPABILITIES", "[\"approval\"]")
+                .env("BOX_EXTENSION_PROBE_APPROVE", approve)
+                .env("BOX_EXTENSION_PROBE_APPROVE_DELAY_MS", "0")
+                .expect(),
+            None => request.expect(),
+        };
+
+        let started = std::time::Instant::now();
+        let output = workload(
+            &box_,
+            &[
+                json_post_to_host_loopback(service.port, "GetOrder", &get),
+                json_post_to_host_loopback(service.port, "CancelOrder", &cancel),
+                json_post_to_host_loopback(service.port, "Fraud", &fraud),
+            ]
+            .join("\n"),
+        );
+        assert_ran(&output);
+        assert_eq!(
+            stdout(&output),
+            format!(
+                "GetOrder=HTTP/1.1 200 OK\nCancelOrder=HTTP/1.1 {held_status}\n\
+                 Fraud=HTTP/1.1 403 Forbidden"
+            ),
+            "{approve:?}: {output:?}"
+        );
+        if approve == Some("ignore") {
+            assert!(
+                started.elapsed() >= std::time::Duration::from_secs(2),
+                "the call was held until it expired"
+            );
+        }
+        let reached = service.bodies.lock().expect("service lock").clone();
+        let expected = if held_status == "200 OK" {
+            vec![get.clone(), cancel.clone()]
+        } else {
+            vec![get.clone()]
+        };
+        assert_eq!(
+            reached, expected,
+            "{approve:?}: the held call reaches the service exactly when approved, once, and \
+             the call a hard forbid denies never does"
+        );
+        let records = std::fs::read_to_string(box_.root().join("private/telemetry/records.jsonl"))
+            .unwrap_or_default();
+        assert!(
+            records.contains("strands.box.approval.state")
+                && records.contains(&format!("\"{state}\""))
+                && records.contains(cause),
+            "{approve:?}: the final decision states the approval {state} and the cause {cause}"
+        );
+        if approve.is_some() {
+            assert!(
+                records.contains("approval_requested") && records.contains("approval_resolved"),
+                "{approve:?}: the approval's request and end are recorded"
+            );
+            let asked = std::fs::read_to_string(files.path().join("log")).unwrap_or_default();
+            assert!(
+                asked.contains("approval/request")
+                    && asked.contains(r#"Cancel order \"ORD-1\"?"#)
+                    && asked.contains("com.example#Orders/CancelOrder"),
+                "{approve:?}: the approver was asked about the operation, the question filled \
+                 from its typed body: {asked}"
+            );
+            assert!(
+                !asked.contains("ORD-9"),
+                "{approve:?}: a call a hard forbid denies is never sent to the approver: {asked}"
+            );
+        }
+    }
+}
+
+/// **A box whose workload leaves while a call is held stops at once and sends nothing after**:
+/// the workload's client gives up after 5 s on a call held for 30 s, which ends the hold as
+/// abandoned, and the approver's `allow`, due 8 s in, sends nothing.
+#[test]
+fn a_box_stops_promptly_with_a_call_held_and_sends_nothing_after_it_stops() {
+    if !fixture::namespace_launcher_is_usable() {
+        return;
+    }
+    let upstream = TraceUpstream::start();
+    let files = fixture::short_temporary_home();
+    let box_ = held_echo_box(
+        "held-echo-stop",
+        Some("allow"),
+        &upstream,
+        files.path(),
+        ("30", "8000"),
+    );
+    let frame = |id: &str, text: &str| {
+        json!({
+            "jsonrpc": "2.0", "id": id, "method": "tools/call",
+            "params": {"name": "echo", "arguments": {"text": text}}
+        })
+    };
+    let requests = json!(
+        [
+            json!({"jsonrpc": "2.0", "id": "catalog", "method": "tools/list"}),
+            frame("held", "please"),
+        ]
+        .iter()
+        .map(|frame| json!({
+            "url": format!("http://{}/mcp", upstream.authority),
+            "headers": {},
+            "body": frame
+        }))
+        .collect::<Vec<_>>()
+    );
+    let started = std::time::Instant::now();
+    let output = box_.run(&[
+        env!("CARGO_BIN_EXE_box-egress-probe"),
+        "trace-requests",
+        &requests.to_string(),
+    ]);
+    let elapsed = started.elapsed();
+    assert!(
+        !output.status.success(),
+        "the workload's client gave up on the held call: {output:?}"
+    );
+    assert!(
+        elapsed < std::time::Duration::from_secs(20),
+        "the box stopped well within the 30 s hold: {elapsed:?}"
+    );
+    // The box process is gone, so no later answer can send the call.
+    let held_calls = upstream
+        .finish()
+        .iter()
+        .filter(|request| request.body["params"]["arguments"]["text"] == "please")
+        .count();
+    assert_eq!(
+        held_calls, 0,
+        "no held call reached the server after the box stopped"
+    );
+    let records = std::fs::read_to_string(box_.root().join("private/telemetry/records.jsonl"))
+        .unwrap_or_default();
+    assert!(
+        records.contains("\"abandoned\""),
+        "the held call ended abandoned when its client left: {records}"
+    );
+}
+
 #[test]
 fn remote_mcp_policy_spans_prefer_message_parent_and_link_transport() {
     if !fixture::namespace_launcher_is_usable() {

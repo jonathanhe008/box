@@ -5,7 +5,7 @@
 //! took, is unreachable since protocol 9 refuses that mode. The interpreter is stateless per Call,
 //! which is why this is a function rather than a host.
 
-mod clock;
+pub(crate) mod clock;
 mod effects;
 mod fetch;
 

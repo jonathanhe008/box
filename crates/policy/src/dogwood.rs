@@ -76,6 +76,8 @@ pub(crate) struct DogwoodEngine {
     engine: Mutex<DurableTemporalEngine>,
     request_scope: Arc<()>,
     rule_ids: HashMap<PolicyToken, RuleId>,
+    /// The `@approve` of each installed rule that carries one.
+    rule_approvals: HashMap<PolicyToken, crate::Approvable>,
     /// The forbid source of each composed statement, which every later commit indexes again.
     source_tags: SourceTags,
     /// The forbid source of each installed rule that came from one.
@@ -348,6 +350,93 @@ fn rule_ids(engine: &DurableTemporalEngine) -> HashMap<PolicyToken, RuleId> {
         .collect()
 }
 
+/// The `@approve_ttl` of an approvable rule that states none, in seconds.
+pub(crate) const DEFAULT_APPROVE_TTL_SECONDS: u64 = 120;
+
+/// The longest `@approve_ttl`, in seconds, which keeps a signature made before a hold fresh.
+pub(crate) const MAXIMUM_APPROVE_TTL_SECONDS: u64 = 240;
+
+/// The longest `@approve` question, in bytes.
+const MAXIMUM_QUESTION_BYTES: usize = 1024;
+
+/// The `@approve` of each forbid in `lowered`, by rule index, read from its Cedar annotations.
+fn lowered_approvals(lowered: &LoweredPolicySet) -> HashMap<usize, crate::Approvable> {
+    let cedar = lowered.as_cedar();
+    lowered
+        .rules()
+        .filter_map(|rule| {
+            let id = rule
+                .cedar_policy_id
+                .parse::<cedar_policy::PolicyId>()
+                .ok()?;
+            let policy = cedar.policy(&id)?;
+            if policy.effect() != cedar_policy::Effect::Forbid {
+                return None;
+            }
+            let question = policy.annotation("approve")?;
+            let ttl = match policy.annotation("approve_ttl") {
+                Some(text) => approve_ttl(text).ok()?,
+                None => DEFAULT_APPROVE_TTL_SECONDS,
+            };
+            Some((
+                rule.rule_index,
+                crate::Approvable {
+                    question: question.to_string(),
+                    ttl: Duration::from_secs(ttl),
+                },
+            ))
+        })
+        .collect()
+}
+
+/// The `@approve` of each rule `engine` holds, from its installed set lowered once.
+///
+/// A set that does not lower again yields none, so each `@approve` rule then denies outright.
+fn rule_approvals(engine: &DurableTemporalEngine) -> HashMap<PolicyToken, crate::Approvable> {
+    let (Some(source), Some(schema)) = (engine.policy_source(), engine.action_schema()) else {
+        return HashMap::new();
+    };
+    let Ok(policy_schema) = PolicySchema::from_cedarschema_str(&schema) else {
+        return HashMap::new();
+    };
+    let Ok(service) = service_schema() else {
+        return HashMap::new();
+    };
+    let Some(lowered) = dogwood_language::ParsedPolicySet::parse(&source, &service)
+        .ok()
+        .and_then(|parsed| parsed.lower(&policy_schema).ok())
+    else {
+        return HashMap::new();
+    };
+    let entries = engine.list();
+    if entries.len() != lowered.rules().count() {
+        return HashMap::new();
+    }
+    let mut approvals = lowered_approvals(&lowered);
+    entries
+        .into_iter()
+        .enumerate()
+        .filter_map(|(index, entry)| Some((entry.token, approvals.remove(&index)?)))
+        .collect()
+}
+
+/// The seconds an `@approve_ttl` value states, or why it is refused.
+fn approve_ttl(text: &str) -> Result<u64, String> {
+    let seconds = text
+        .parse::<u64>()
+        .ok()
+        .filter(|_| !text.starts_with('+') && !text.is_empty())
+        .ok_or_else(|| {
+            format!("`@approve_ttl({text:?})`, which is not a whole number of seconds")
+        })?;
+    if !(1..=MAXIMUM_APPROVE_TTL_SECONDS).contains(&seconds) {
+        return Err(format!(
+            "`@approve_ttl({text:?})`, which is outside 1 to {MAXIMUM_APPROVE_TTL_SECONDS} seconds"
+        ));
+    }
+    Ok(seconds)
+}
+
 /// The forbid source of each composed statement, in composed order: `None` for the operator's.
 pub(crate) type SourceTags = HashMap<String, Vec<Option<Arc<crate::ForbidSource>>>>;
 
@@ -552,6 +641,7 @@ impl DogwoodEngine {
         Ok((
             Self {
                 rule_ids: rule_ids(&engine),
+                rule_approvals: rule_approvals(&engine),
                 source_tags: SourceTags::new(),
                 rule_sources: HashMap::new(),
                 log_only: witnesses_of(&engine).map_err(PolicyError::Evaluation)?,
@@ -611,6 +701,7 @@ impl DogwoodEngine {
 
         Ok(Self {
             rule_ids: rule_ids(&engine),
+            rule_approvals: rule_approvals(&engine),
             source_tags: SourceTags::new(),
             rule_sources: HashMap::new(),
             log_only: witnesses_of(&engine).map_err(PolicyStagingError::Durable)?,
@@ -742,6 +833,7 @@ impl DogwoodEngine {
             }
         };
         self.rule_ids = rule_ids(&engine);
+        self.rule_approvals = rule_approvals(&engine);
         self.rule_sources = rule_sources(&engine, &self.source_tags, &self.log_only);
         drop(engine);
         self.request_schema = request_schema.into();
@@ -814,6 +906,7 @@ impl DogwoodEngine {
 
         Ok(Self {
             rule_ids: rule_ids(&engine),
+            rule_approvals: rule_approvals(&engine),
             source_tags: SourceTags::new(),
             rule_sources: HashMap::new(),
             log_only: witnesses_of(&engine).map_err(PolicyError::Evaluation)?,
@@ -859,6 +952,7 @@ impl DogwoodEngine {
 
         Ok(Self {
             rule_ids: rule_ids(&engine),
+            rule_approvals: rule_approvals(&engine),
             source_tags: SourceTags::new(),
             rule_sources: HashMap::new(),
             log_only: witnesses_of(&engine).map_err(PolicyError::Evaluation)?,
@@ -1207,6 +1301,7 @@ impl DogwoodEngine {
                         annotation_id: reference.annotation_id().map(str::to_owned),
                         description: reference.description().map(str::to_owned),
                         source: self.rule_sources.get(&reference.token).cloned(),
+                        approve: self.rule_approvals.get(&reference.token).cloned(),
                     },
                 ))
             })
@@ -1260,12 +1355,14 @@ impl DogwoodEngine {
                     attribution: witnesses,
                     resource: String::new(),
                     would_deny: Some(DenyReason::Forbidden),
+                    approval: None,
                 },
                 DogwoodDecision::Allow => Decision::Allow {
                     rule,
                     attribution,
                     resource: String::new(),
                     would_deny: None,
+                    approval: None,
                 },
                 DogwoodDecision::Deny => {
                     let reason = if attribution.is_empty() {
@@ -1322,6 +1419,7 @@ pub(crate) fn expand_policy_source(source: &str) -> Result<Vec<ExpandedPolicy>, 
     refuse_repeated_annotations(&parsed, &[])?;
     refuse_providers(&parsed, &[])?;
     refuse_unknown_annotations(&parsed, &[])?;
+    refuse_approval_annotations(&parsed, &[])?;
     refuse_unrecorded_mcp_errors(&parsed, &[])?;
     refuse_unrecorded_connect_errors(&parsed, &[])?;
     refuse_unknown_mcp_replies(&parsed, &[])?;
@@ -1785,6 +1883,7 @@ pub(crate) fn check_against(
     refuse_repeated_annotations(&parsed, positions)?;
     refuse_providers(&parsed, positions)?;
     refuse_unknown_annotations(&parsed, positions)?;
+    refuse_approval_annotations(&parsed, positions)?;
     refuse_unrecorded_mcp_errors(&parsed, positions)?;
     refuse_unrecorded_connect_errors(&parsed, positions)?;
     refuse_unknown_mcp_replies(&parsed, positions)?;
@@ -1920,11 +2019,11 @@ fn refuse_providers(
 }
 
 /// What the refusal of a repeated annotation tells its author to do.
-const ONE_OF_EACH: &str =
-    "a rule carries each of `@id`, `@description`, and `@enforcement` at most once, so keep one";
+const ONE_OF_EACH: &str = "a rule carries each of `@id`, `@description`, `@enforcement`, `@approve`, \
+                           and `@approve_ttl` at most once, so keep one";
 
 /// The annotations Box reads.
-const READ_ANNOTATIONS: [&str; 3] = ["id", "description", ENFORCEMENT];
+const READ_ANNOTATIONS: [&str; 5] = ["id", "description", ENFORCEMENT, "approve", "approve_ttl"];
 
 /// Refuse a bundle in which a rule carries an annotation Box reads more than once.
 fn refuse_repeated_annotations(
@@ -1965,6 +2064,8 @@ fn refuse_repeated_annotations(
             ("id", ids),
             ("description", values("description")),
             (ENFORCEMENT, values(ENFORCEMENT)),
+            ("approve", values("approve")),
+            ("approve_ttl", values("approve_ttl")),
         ]
         .into_iter()
         .filter(|(_, values)| values.len() > 1)
@@ -1991,8 +2092,8 @@ fn refuse_repeated_annotations(
 }
 
 /// What the refusal of an unknown annotation tells its author to do with any other note.
-const KNOWN_ANNOTATIONS: &str = "Box reads only `@id`, `@description`, and `@enforcement`; keep \
-                                 any other note as a `//` comment";
+const KNOWN_ANNOTATIONS: &str = "Box reads only `@id`, `@description`, `@enforcement`, `@approve`, \
+                                 and `@approve_ttl`; keep any other note as a `//` comment";
 
 /// Refuse a bundle in which a rule carries an annotation Box does not read.
 fn refuse_unknown_annotations(
@@ -2043,6 +2144,88 @@ fn refuse_unknown_annotations(
     }
     Err(Refused::new(
         PolicyError::UnknownAnnotation(format!("{}; {KNOWN_ANNOTATIONS}", reasons.join("; "))),
+        findings,
+    ))
+}
+
+/// Whether a parsed head names actions and every one is a refinement action, which a call reaches
+/// only after a coarse grant admitted it (`crate::schema::is_refinement_action`).
+fn decides_only_refinements(scope: &dogwood_language::PolicyScope) -> bool {
+    match scope.action() {
+        dogwood_language::ActionConstraint::Any => false,
+        dogwood_language::ActionConstraint::Eq(action) => {
+            crate::schema::is_refinement_action(action)
+        }
+        dogwood_language::ActionConstraint::In(actions) => {
+            !actions.is_empty() && actions.iter().all(crate::schema::is_refinement_action)
+        }
+    }
+}
+
+/// Refuse a rule whose `@approve` or `@approve_ttl` has a value or a place Box refuses, before
+/// any tool schema arrives, with the reader the other annotation checks share.
+fn refuse_approval_annotations(
+    parsed: &dogwood_language::ParsedPolicySet,
+    positions: &[usize],
+) -> Result<(), Refused> {
+    let mut reasons = Vec::new();
+    let mut findings = Vec::new();
+    for policy in parsed.policies() {
+        let source = policy.expanded_source();
+        let annotations = annotations(&source);
+        let value = |key: &str| {
+            annotations
+                .iter()
+                .find(|(name, _)| name == key)
+                .map(|(_, value)| value.as_deref().unwrap_or_default())
+        };
+        let (approve, ttl) = (value("approve"), value("approve_ttl"));
+        if approve.is_none() && ttl.is_none() {
+            continue;
+        }
+        let index = authored_index(positions, policy.index());
+        let id = annotated_id(&source);
+        let name = format!(
+            "{} (rule {})",
+            parsed_rule_name(&source, id.as_deref()),
+            index.saturating_add(1)
+        );
+        let mut faults = Vec::new();
+        match approve {
+            None => faults.push("carries `@approve_ttl` without `@approve`".to_string()),
+            Some(question) if question.trim().is_empty() => {
+                faults.push("carries `@approve` with an empty question".to_string());
+            }
+            Some(question) if question.len() > MAXIMUM_QUESTION_BYTES => faults.push(format!(
+                "carries an `@approve` question over {MAXIMUM_QUESTION_BYTES} bytes"
+            )),
+            Some(_) if is_permit(&source) => {
+                faults.push("carries `@approve` on a `permit`; only a `forbid` waits".to_string());
+            }
+            Some(_) if !decides_only_refinements(&policy.scope()) => faults.push(
+                "carries `@approve` on a rule whose head names an action that is not a \
+                 refinement; name per-tool or per-operation actions only, such as \
+                 `server::Action::\"tool\"`"
+                    .to_string(),
+            ),
+            Some(_) => {}
+        }
+        if let Some(Err(fault)) = ttl.map(approve_ttl) {
+            faults.push(format!("carries {fault}"));
+        }
+        for fault in faults {
+            let reason = format!("{name} {fault}");
+            findings.push(
+                Finding::new(reason.clone()).with_rules(vec![RuleRef::new(index, id.clone())]),
+            );
+            reasons.push(reason);
+        }
+    }
+    if findings.is_empty() {
+        return Ok(());
+    }
+    Err(Refused::new(
+        PolicyError::AnnotationValue(reasons.join("; ")),
         findings,
     ))
 }
@@ -3808,6 +3991,7 @@ when temporal {
                 annotation_id: id.map(str::to_owned),
                 description: description.map(str::to_owned),
                 source: None,
+                approve: None,
             })
             .collect();
             assert_eq!(attribution, expected);
@@ -3916,6 +4100,7 @@ when temporal {
                 annotation_id: Some(if allow { "permit-http" } else { "forbid-http" }.to_string()),
                 description: None,
                 source: None,
+                approve: None,
             }];
             let expected = if allow {
                 Decision::Allow {
@@ -3923,6 +4108,7 @@ when temporal {
                     attribution,
                     resource: String::new(),
                     would_deny: None,
+                    approval: None,
                 }
             } else {
                 Decision::Deny {

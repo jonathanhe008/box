@@ -25,12 +25,12 @@ fn validate(text: &str) -> Result<(), PolicyError> {
 }
 
 /// What the refusal of an unknown annotation says Box reads.
-const KNOWN: &str = "Box reads only `@id`, `@description`, and `@enforcement`; keep any other \
-                     note as a `//` comment";
+const KNOWN: &str = "Box reads only `@id`, `@description`, `@enforcement`, `@approve`, and \
+                     `@approve_ttl`; keep any other note as a `//` comment";
 
 /// What the refusal of a repeated annotation tells its author.
-const ONE_OF_EACH: &str =
-    "a rule carries each of `@id`, `@description`, and `@enforcement` at most once, so keep one";
+const ONE_OF_EACH: &str = "a rule carries each of `@id`, `@description`, `@enforcement`, `@approve`, \
+                           and `@approve_ttl` at most once, so keep one";
 
 const RESERVED_ACTION: &str = r#"
     permit(principal == Box::Agent::"self", action == Box::Action::"shell:exec", resource);

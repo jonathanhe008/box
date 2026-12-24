@@ -679,6 +679,7 @@ impl RunContract {
                             egress::holds_secret_type(&egress, &remote_mcp),
                             holds_multi_credential_keys(&egress, &remote_mcp),
                             !self.file.extension.is_empty(),
+                            grants_approval(&self.file.extension),
                         ),
                     ),
                 ),
@@ -939,6 +940,9 @@ const EXTENSION_RECORD_VERSION: u32 = 47;
 /// The record version of a record whose agent reads an `[[agent.ingress]]` as HTTP, so an older
 /// build refuses the box rather than relaying it as bytes with no invocation ids.
 const HTTP_INGRESS_RECORD_VERSION: u32 = 48;
+/// The record version of a record whose extension `grant` names `approval`, so an older build
+/// refuses the box rather than refusing every call an `@approve` rule holds.
+const APPROVAL_RECORD_VERSION: u32 = 52;
 
 /// The record version of a record whose agent withholds request headers on an `[[agent.ingress]]`,
 /// so an older build refuses the box rather than hand the agent a header the operator withheld.
@@ -1052,6 +1056,17 @@ impl ExperimentalFeatures {
     }
 }
 
+/// Whether an extension's `grant` names `approval`.
+fn grants_approval(extensions: &BTreeMap<String, extension::ExtensionEntry>) -> bool {
+    extensions.values().any(|entry| {
+        entry
+            .grant
+            .iter()
+            .flatten()
+            .any(|capability| capability == "approval")
+    })
+}
+
 /// The highest record version required by the features a record holds.
 #[allow(clippy::too_many_arguments)]
 fn record_version<'a>(
@@ -1071,6 +1086,7 @@ fn record_version<'a>(
     secret_type: bool,
     multi_credential: bool,
     extensions: bool,
+    approvals: bool,
 ) -> u32 {
     let http_ingress = agent_ingress(agent)
         .iter()
@@ -1079,7 +1095,9 @@ fn record_version<'a>(
         .iter()
         .any(|entry| !entry.withhold.is_empty());
     let ingress = agent.is_some_and(|agent| !agent.ingress.is_empty());
-    if withholds {
+    if approvals {
+        APPROVAL_RECORD_VERSION
+    } else if withholds {
         WITHHOLD_RECORD_VERSION
     } else if http_ingress {
         HTTP_INGRESS_RECORD_VERSION
@@ -1463,6 +1481,7 @@ impl Record {
             WITHHOLD_RECORD_VERSION,
             JSON_ENVELOPE_RECORD_VERSION,
             SMITHY_MODELS_RECORD_VERSION,
+            APPROVAL_RECORD_VERSION,
         ]
         .contains(&stamped.version)
         {
@@ -1519,6 +1538,7 @@ impl Record {
                     egress::holds_secret_type(&record.egress, &record.remote_mcp),
                     holds_multi_credential_keys(&record.egress, &record.remote_mcp),
                     !record.extension.is_empty(),
+                    grants_approval(&record.extension),
                 ),
             ),
         );
@@ -2305,6 +2325,7 @@ mod tests {
                             false,
                             false,
                             false,
+                            false,
                         ),
                         expected_version
                     );
@@ -2362,6 +2383,7 @@ mod tests {
                 &stored.telemetry,
                 false,
                 Enforcement::Enforce,
+                false,
                 false,
                 false,
                 false,
@@ -2905,6 +2927,7 @@ native-filesystem-policy = false
                                     &BTreeMap::new(),
                                     false,
                                     Enforcement::Enforce,
+                                    false,
                                     false,
                                     false,
                                     false,
@@ -4055,6 +4078,7 @@ env = {}
                 false,
                 false,
                 false,
+                false,
             )
         };
         assert_eq!(version(true), TOOL_CALLS_RECORD_VERSION);
@@ -4166,6 +4190,27 @@ env = {}
             );
         }
         assert_eq!(pinned_record("").version, RECORD_VERSION);
+    }
+
+    /// **A record whose extension is granted `approval` takes its own version above every other**,
+    /// so a build that holds no call for an approver refuses it.
+    #[test]
+    fn an_approval_grant_requires_its_record_version() {
+        let launch = "[enterprise-extension.audit]\nprotocol = \"box.extension.v1\"\n\
+                      command = [\"/opt/audit/bin/audit\"]\ngrant = [\"feed\", \"approval\"]\n";
+        let stored = pinned_record(launch);
+        assert_eq!(stored.version, APPROVAL_RECORD_VERSION);
+        let mut forged = stored.clone();
+        forged.version = HTTP_INGRESS_RECORD_VERSION;
+        assert!(matches!(
+            Record::parse(&forged.to_toml().unwrap(), Path::new("record.toml")),
+            Err(ConfigError::RecordVersion {
+                expected: APPROVAL_RECORD_VERSION,
+                ..
+            })
+        ));
+        let feed_only = format!("[enterprise-extension.audit]\n{}", extension::tests::LAUNCH);
+        assert_eq!(pinned_record(&feed_only).version, EXTENSION_RECORD_VERSION);
     }
 
     /// **An agent that reads an ingress as HTTP takes its own version above every other**, so a
@@ -4380,7 +4425,7 @@ env = {}
     /// A foreign version refuses, and the refusal names BOTH versions.
     #[test]
     fn a_record_from_another_format_is_refused() {
-        for found in [RECORD_VERSION - 1, SMITHY_MODELS_RECORD_VERSION + 1] {
+        for found in [RECORD_VERSION - 1, APPROVAL_RECORD_VERSION + 1] {
             let text = format!("version = {found}\n");
 
             let error = parsed_record(&text).expect_err("a foreign version must be refused");
