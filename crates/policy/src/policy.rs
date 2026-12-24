@@ -31,6 +31,63 @@ pub struct Policy {
     pub text: String,
 }
 
+/// One named source of `forbid` rules that a host program supplies beside the operator's policy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForbidSource {
+    pub(crate) name: String,
+    pub(crate) version: String,
+    pub(crate) digest: String,
+    pub(crate) text: String,
+}
+
+impl ForbidSource {
+    /// The source `name` at `version`, holding `text`, whose digest is the SHA-256 of `text`.
+    #[must_use]
+    pub fn new(
+        name: impl Into<String>,
+        version: impl Into<String>,
+        text: impl Into<String>,
+    ) -> Self {
+        use sha2::{Digest as _, Sha256};
+
+        let text = text.into();
+        let hex: String = Sha256::digest(text.as_bytes())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        Self {
+            name: name.into(),
+            version: version.into(),
+            digest: format!("sha256:{hex}"),
+            text,
+        }
+    }
+
+    /// The source's name, as records state it.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// The version its distributor gave it.
+    #[must_use]
+    pub fn version(&self) -> &str {
+        &self.version
+    }
+
+    /// The SHA-256 of its text, as `sha256:` and lowercase hex.
+    #[must_use]
+    pub fn digest(&self) -> &str {
+        &self.digest
+    }
+
+    /// The policy text, which holds only `forbid` rules.
+    #[must_use]
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+}
+
 /// Diagnostic identity of the loaded policy.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EffectivePolicy {
@@ -476,7 +533,17 @@ impl PolicyEngine {
     /// request: the contained agent must never reach a reload, and the only thing that keeps
     /// it out is where the trigger lives.
     pub fn reload(&self, sources: &[Policy]) -> Result<(), PolicyStagingError> {
-        self.authority.reload(sources)
+        self.authority.reload(sources, &[]).map(|_| ())
+    }
+
+    /// [`Self::reload`] with `forbids` composed deny-overrides after `sources`, answering each
+    /// source left out because the operator's policy claims one of its `@id`s.
+    pub fn reload_with_forbids(
+        &self,
+        sources: &[Policy],
+        forbids: &[std::sync::Arc<ForbidSource>],
+    ) -> Result<Vec<String>, PolicyStagingError> {
+        self.authority.reload(sources, forbids)
     }
 
     /// Decide whether `principal` may perform `request`, returning its identifier after confirmed submission.

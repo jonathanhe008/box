@@ -9,7 +9,7 @@ use crate::error::Error;
 use crate::host::{canonical, is_executable_file, resolved, utf8, within};
 use crate::locate::{self, line_of, unknown_key};
 use crate::mcp;
-use crate::plugin::{self, PLUGINS, SECRET_SOURCE};
+use crate::plugin::{self, ENTERPRISE_EXTENSION, Kind, PLUGINS, SECRET_SOURCE};
 use crate::reference::{Credentials, Sources};
 use crate::storage_edit::{Edit, KeyPath, Setting, shown};
 use crate::storage_files::{Refusals, StorageFile};
@@ -1347,6 +1347,20 @@ fn check_kind(layer: &mut Layer) -> Result<(), Refusal> {
             &[SECRET_SOURCE],
         ));
     }
+    if layer.table.contains_key(ENTERPRISE_EXTENSION) {
+        let file = match layer.shared {
+            true => format!("{} is a pack, and a pack", layer.name),
+            false => "a profile".to_string(),
+        };
+        return Err(Refusal::at(
+            format!(
+                "{file} declares no enterprise extension; a plugin of kind {:?} declares it, and \
+                 a profile lists the plugin in `{PLUGINS}`",
+                Kind::EnterpriseExtension.value()
+            ),
+            &[ENTERPRISE_EXTENSION],
+        ));
+    }
     if layer.shared {
         let kind = if is_tool_pack(&layer.table) {
             "tool pack"
@@ -2299,6 +2313,8 @@ pub struct Merged {
     pub(crate) mcp_grant_sources: BTreeMap<(String, String), Vec<PathBuf>>,
     /// The plugin, or `the profile`, that declares each `[secret-source.<scheme>]`, by scheme.
     pub sources: BTreeMap<String, String>,
+    /// The plugin that declares the enterprise extension, by the extension's name.
+    pub extensions: BTreeMap<String, String>,
 }
 
 /// Operator command tools that replace shipped program tools.
@@ -2359,11 +2375,18 @@ pub fn merge(layers: &[Layer]) -> Result<Merged, Error> {
         line: None,
         reason,
     })?;
-    let declared = plugin::declared(layers).map_err(|reason| Error::Profile {
-        path: root.clone(),
-        line: None,
-        reason,
-    })?;
+    let declared =
+        plugin::declared(layers, Kind::SecretSource).map_err(|reason| Error::Profile {
+            path: root.clone(),
+            line: None,
+            reason,
+        })?;
+    let extensions =
+        plugin::declared(layers, Kind::EnterpriseExtension).map_err(|reason| Error::Profile {
+            path: root.clone(),
+            line: None,
+            reason,
+        })?;
     let plugin_inputs = plugin::inputs(layers);
     for layer in layers {
         let mut table = layer.table.clone();
@@ -2595,6 +2618,7 @@ pub fn merge(layers: &[Layer]) -> Result<Merged, Error> {
         mcp_packs,
         mcp_grant_sources,
         sources: declared,
+        extensions,
     })
 }
 
@@ -7248,7 +7272,10 @@ fn is_command(at: &[String]) -> bool {
         [args, _] if args == AGENT_ARGS => true,
         [process, command, _] if process == "agent" => command == "command",
         [section, _, command, _]
-            if section == "tool" || section == "mcp" || section == SECRET_SOURCE =>
+            if section == "tool"
+                || section == "mcp"
+                || section == SECRET_SOURCE
+                || section == ENTERPRISE_EXTENSION =>
         {
             command == "command"
         }

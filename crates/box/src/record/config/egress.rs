@@ -16,7 +16,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use super::env::{checked_provisioned_name, checked_provisioned_name_without_value};
-use super::secret_source::{DeclaredSources, declarable, routed_scheme, vault_credential_refusal};
+use super::secret_source::{DeclaredSources, declarable, routed_scheme};
 use super::{
     AWS_SCHEME, BASIC_AUTH_PLACEMENT, BEARER_PREFIX, CREDSD_SCHEME, DEFAULT_HEADER,
     HEADER_PLACEMENT, INJECT_ALWAYS, INJECT_PHANTOM, QUERY_PARAM_PLACEMENT, URL_PATH_PLACEMENT,
@@ -298,8 +298,8 @@ fn validate_against_sources(
             }
         }
         Some((SecretScheme::Env, name)) => {
-            if let Some(scheme) = sources.credential_owner(name) {
-                return refuse(vault_credential_refusal(name, scheme));
+            if let Some(refusal) = sources.credential_refusal(name) {
+                return refuse(refusal);
             }
         }
         _ => {}
@@ -5629,6 +5629,7 @@ mod tests {
         let ingress = vec![crate::record::config::ingress::Ingress {
             listen: "0.0.0.0:8080".to_string(),
             workload_port: 8081,
+            protocol: crate::record::config::ingress::Protocol::Tcp,
         }];
         let check = |destination: &str, rest: &str| {
             let fixture: Fixture = toml::from_str(&format!(

@@ -215,8 +215,20 @@ log record's `event_name` field is `strands.box.policy.decision`, and the scope 
 |---|---|
 | The decision | `strands.box.policy.action`, `.resource`, `.verdict`, `.cause`, `.reason` on a denial, and `.principal` |
 | The governing rule | `strands.box.policy.rule`, `.description`, `.category`, and `.determining.ids`, which lists every policy that determined the decision |
-| Correlation | `strands.box.request.id` on an egress decision, `jsonrpc.request.id` on an MCP request, and `strands.box.trace.parent_span_id` on the log record |
+| The rule's source | `strands.box.policy.origin`, `.origin_version`, and `.origin_digest`, when the governing rule came from an [extension's policy source](enterprise-extension.md#policy-sources) |
+| Correlation | `strands.box.request.id` on an egress decision, `jsonrpc.request.id` on an MCP request, `strands.box.invocation.id` while exactly one inbound request is open, and `strands.box.trace.parent_span_id` on the log record |
 | What it was about | `server.address` and `server.port` on a network decision, `http.request.method` on a request, `file.path` on an `fs:*` decision, and `process.command`, `process.command_args`, and `process.working_directory` on a shell decision |
+
+`strands.box.invocation.id` holds the id, such as `inv-018f6d2e4a1b9c3d5e7f0a2b4c6d`, that Box gave
+the one request an [HTTP-mode `[[agent.ingress]]`](config.md#http-mode) had open when the decision
+was made. A decision made while no request or several requests were open carries none, and so does
+one made while a connection that Box stopped reading as HTTP is open, because Box can no longer
+tell which of that connection's requests is open (see [HTTP mode](config.md#http-mode)); an
+`ingress_unread` record marks when such a connection opened and `ingress_unread_closed` when it
+closed. The key states what was open, not what caused the decision: a background task's decision
+made while one request is open carries that request's id, and an agent can shift its work to a
+later request's window. Only the ingress relay names an invocation. The agent's own records arrive
+with every `strands.box.` key removed, so the agent cannot claim one.
 
 `strands.box.policy.verdict` holds `deny` or `permit`. `strands.box.policy.cause` holds one of six
 values: `permitted`, `forbidden`, `no_match`, `policy_pending`, `internal_fault`, and `enforcement`.
@@ -335,13 +347,15 @@ A control-plane record states one change to the authority this box holds. The sc
 
 | Key | Value |
 |---|---|
-| `strands.box.control.operation` | `policy_installed`, `policy_refused`, `schema_installed`, `discovery_complete`, `box_started`, `workload_started`, `box_stopped`, or `secret_fetched` |
+| `strands.box.control.operation` | `policy_installed`, `policy_refused`, `schema_installed`, `discovery_complete`, `box_started`, `workload_started`, `box_stopped`, `secret_fetched`, `extension_started`, `extension_stopped`, `ingress_unread`, or `ingress_unread_closed` |
 | `strands.box.control.outcome` | `ok`, or `refused` |
 | `strands.box.control.subject` | what the operation was about |
 | `strands.box.control.reason` | why a refusal happened |
 | `strands.box.control.detail` | further text the operation carries |
 | `strands.box.control.enforcement` | on `policy_installed`, how the policy's verdicts apply: `enforce` or `log_only` |
-| `strands.box.control.digest` | on `policy_installed`, the SHA-256 of each policy source's text, as `sha256:` and lowercase hex, comma-separated in the order the subject names the sources. Absent when no authored policy is installed |
+| `strands.box.control.digest` | on `policy_installed`, the SHA-256 of each policy source's text, as `sha256:` and lowercase hex, comma-separated in the order the subject names the sources. Absent when no policy source is composed. On `extension_started`, the SHA-256 of the extension's program file |
+| `strands.box.control.origin` | on a `policy_installed` or `policy_refused` record an extension's `policy/set` or `policy/remove` caused, the source that changed, as `<extension>/<name>` |
+| `strands.box.control.origin_version` | with `strands.box.control.origin`, the version `policy/set` gave it. Absent on a removal |
 
 A `workload_started` record states that the box finished its setup and the workload is running inside
 its containment. The box writes `box_started` before it records `policy_installed` and builds the sandbox, and
@@ -371,6 +385,22 @@ reference op://[REDACTED]``. The outcome is `refused` when the program returned 
 reason then says only that, because the program's own words go to stderr alone. Box reads the
 secret of a telemetry target before it opens its records, so a read that fails there is on stderr
 and in no record.
+
+An `extension_started` record states that an [extension](enterprise-extension.md) finished its start
+handshake. The subject is the extension's name, the digest is the SHA-256 of its program file, and
+the detail names its grants, such as `granted: feed`. An `extension_stopped` record states the end
+of one extension. It is `ok` when the box stopped the extension, with a detail such as
+`the box stopped`, and `refused` when the extension did not start or stopped while the box ran,
+with the reason. A detail or reason that ends with `<n> feed frames were lost` counts the copies
+that the extension's queues dropped.
+
+An `ingress_unread` record states that a connection of an
+[HTTP-mode `[[agent.ingress]]`](config.md#http-mode) is relayed as bytes alone from now on, so no
+decision in the box carries `strands.box.invocation.id` until it closes. The subject is the agent's
+port, such as `port 8080`, and the detail is the reason, such as
+`the connection was upgraded`. An `ingress_unread_closed` record, with the same subject, states
+that one such connection closed. Stamping is off while more `ingress_unread` than
+`ingress_unread_closed` records are open.
 
 ## Reading a records file
 

@@ -76,6 +76,10 @@ pub(crate) struct DogwoodEngine {
     engine: Mutex<DurableTemporalEngine>,
     request_scope: Arc<()>,
     rule_ids: HashMap<PolicyToken, RuleId>,
+    /// The forbid source of each composed statement, which every later commit indexes again.
+    source_tags: SourceTags,
+    /// The forbid source of each installed rule that came from one.
+    rule_sources: HashMap<PolicyToken, Arc<crate::ForbidSource>>,
     request_schema: RequestSchema,
     /// Outcome events the history refused, recorded before the next decision.
     pending_outcomes: Mutex<Vec<EventBuilder>>,
@@ -313,6 +317,37 @@ fn rule_ids(engine: &DurableTemporalEngine) -> HashMap<PolicyToken, RuleId> {
         .collect()
 }
 
+/// The forbid source of each composed statement, in composed order: `None` for the operator's.
+pub(crate) type SourceTags = HashMap<String, Vec<Option<Arc<crate::ForbidSource>>>>;
+
+/// The forbid source of each rule `engine` holds that came from one, as `tags` name them.
+fn rule_sources(
+    engine: &DurableTemporalEngine,
+    tags: &SourceTags,
+) -> HashMap<PolicyToken, Arc<crate::ForbidSource>> {
+    let mut remaining = tags.clone();
+    engine
+        .list()
+        .into_iter()
+        .filter_map(|entry| {
+            let source = remaining
+                .get_mut(&entry.statement)
+                .and_then(|queue| (!queue.is_empty()).then(|| queue.remove(0)))
+                .flatten()?;
+            Some((entry.token, source))
+        })
+        .collect()
+}
+
+/// Whether a rule rendered as `source`, whose annotations the renderer writes on their own lines,
+/// is a `permit`.
+pub(crate) fn is_permit(source: &str) -> bool {
+    source
+        .lines()
+        .find(|line| !line.trim_start().starts_with('@'))
+        .is_some_and(|line| line.trim_start().starts_with("permit"))
+}
+
 /// The embedded Dogwood event schema source.
 pub fn event_schema_source() -> &'static str {
     EVENTS_DWSCHEMA
@@ -368,6 +403,8 @@ impl DogwoodEngine {
         Ok((
             Self {
                 rule_ids: rule_ids(&engine),
+                source_tags: SourceTags::new(),
+                rule_sources: HashMap::new(),
                 engine: Mutex::new(engine),
                 request_scope: Arc::new(()),
                 request_schema: effective_schema.into(),
@@ -424,6 +461,8 @@ impl DogwoodEngine {
 
         Ok(Self {
             rule_ids: rule_ids(&engine),
+            source_tags: SourceTags::new(),
+            rule_sources: HashMap::new(),
             engine: Mutex::new(engine),
             request_scope: Arc::new(()),
             request_schema,
@@ -524,6 +563,11 @@ impl DogwoodEngine {
         self.commit_staged_under(canonical_policies, &installed, effective_schema)
     }
 
+    /// Name the forbid source of each statement the next commits install, and return the last.
+    pub(crate) fn replace_source_tags(&mut self, tags: SourceTags) -> SourceTags {
+        std::mem::replace(&mut self.source_tags, tags)
+    }
+
     /// Install a staged bundle under `installed_schema` and serve requests from `request_schema`.
     pub(crate) fn commit_staged_under(
         &mut self,
@@ -537,6 +581,7 @@ impl DogwoodEngine {
             .map_err(|_| DurableError::Log("dogwood durable engine lock poisoned".to_string()))?;
         reconcile_staged_policy_set(&mut engine, canonical_policies, installed_schema)?;
         self.rule_ids = rule_ids(&engine);
+        self.rule_sources = rule_sources(&engine, &self.source_tags);
         drop(engine);
         self.request_schema = request_schema.into();
         Ok(())
@@ -586,6 +631,8 @@ impl DogwoodEngine {
 
         Ok(Self {
             rule_ids: rule_ids(&engine),
+            source_tags: SourceTags::new(),
+            rule_sources: HashMap::new(),
             engine: Mutex::new(engine),
             request_scope: Arc::new(()),
             request_schema: effective_schema.into(),
@@ -628,6 +675,8 @@ impl DogwoodEngine {
 
         Ok(Self {
             rule_ids: rule_ids(&engine),
+            source_tags: SourceTags::new(),
+            rule_sources: HashMap::new(),
             engine: Mutex::new(engine),
             request_scope: Arc::new(()),
             request_schema: effective_schema.into(),
@@ -970,6 +1019,7 @@ impl DogwoodEngine {
                     rule,
                     annotation_id: reference.annotation_id().map(str::to_owned),
                     description: reference.description().map(str::to_owned),
+                    source: self.rule_sources.get(&reference.token).cloned(),
                 })
             })
             .collect::<Result<Vec<_>, String>>();
@@ -3466,6 +3516,7 @@ when temporal {
                 rule: RuleId::from_engine(format!("policy_{index}")),
                 annotation_id: id.map(str::to_owned),
                 description: description.map(str::to_owned),
+                source: None,
             })
             .collect();
             assert_eq!(attribution, expected);
@@ -3573,6 +3624,7 @@ when temporal {
                 rule: rule.clone(),
                 annotation_id: Some(if allow { "permit-http" } else { "forbid-http" }.to_string()),
                 description: None,
+                source: None,
             }];
             let expected = if allow {
                 Decision::Allow {

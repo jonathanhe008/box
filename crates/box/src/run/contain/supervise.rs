@@ -155,6 +155,38 @@ impl ProcessGroup {
         Self::spawn_with_terminal(command, false).await
     }
 
+    /// Spawn `command` as the leader of a new process group, for a host program the box runs
+    /// beside the workload and ends with every process it started.
+    pub(crate) fn spawn_host_program(mut command: Command) -> std::io::Result<Self> {
+        command.kill_on_drop(true);
+        isolate(&mut command);
+        let mut child = command.spawn()?;
+        let Some(leader) = child.id() else {
+            let _ = child.start_kill();
+            return Err(std::io::Error::other("it has no process id"));
+        };
+        Ok(Self {
+            child,
+            leader,
+            terminated: false,
+        })
+    }
+
+    /// The leader's piped stdin, stdout, and stderr, each taken once.
+    pub(crate) fn take_pipes(
+        &mut self,
+    ) -> (
+        Option<tokio::process::ChildStdin>,
+        Option<tokio::process::ChildStdout>,
+        Option<tokio::process::ChildStderr>,
+    ) {
+        (
+            self.child.stdin.take(),
+            self.child.stdout.take(),
+            self.child.stderr.take(),
+        )
+    }
+
     async fn spawn_with_terminal(
         mut command: Command,
         own_terminal: bool,
@@ -530,7 +562,7 @@ impl Contained {
 
         // Bound before the spawn, so a port that is in use refuses the run before the agent starts.
         let mut ingress = Vec::with_capacity(boundary.ingress().len());
-        for &(address, workload_port) in boundary.ingress() {
+        for &(address, workload_port, protocol) in boundary.ingress() {
             #[cfg(target_os = "macos")]
             refuse_a_held_workload_port(workload_port)?;
             let listener = std::net::TcpListener::bind(address).map_err(|source| {
@@ -538,7 +570,8 @@ impl Contained {
                     reason: format!("binding the ingress {address}: {source}"),
                 }
             })?;
-            ingress.push((listener, address, workload_port));
+            let http = protocol == crate::record::config::ingress::Protocol::Http;
+            ingress.push((listener, address, workload_port, http));
         }
         // The callers the relays hold at once, split evenly across the listeners.
         let limit = if ingress.is_empty() {
@@ -546,11 +579,16 @@ impl Contained {
         } else {
             (ingress_connection_limit() / ingress.len()).max(1)
         };
-        for (_, address, workload_port) in &ingress {
+        for (_, address, workload_port, http) in &ingress {
             ::diagnostics::diag!(
                 B0701,
-                "[ingress] {address} is relayed to the agent's port \
-                 {workload_port}, at most {limit} callers at once"
+                "[ingress] {address} is relayed to the agent's port {workload_port}{}, at most \
+                 {limit} callers at once",
+                if *http {
+                    ", read as HTTP/1.1 with an invocation id per request"
+                } else {
+                    ""
+                }
             );
         }
 
@@ -638,16 +676,22 @@ impl Contained {
                 if ingress.is_empty() {
                     return Ok((relays, Vec::new()));
                 }
-                let ports: Vec<u16> = ingress.iter().map(|(_, _, port)| *port).collect();
+                let ports: Vec<u16> = ingress.iter().map(|(_, _, port, _)| *port).collect();
                 let workloads = ingress::Workload::in_namespace_ports(relay_box_side, &ports)
                     .map_err(crate::error::RelayError::from)?;
                 let started = ingress
                     .into_iter()
                     .zip(workloads)
-                    .map(|((listener, _, _), workload)| {
+                    .map(|((listener, _, _, http), workload)| {
                         ingress::Ingress::start(
-                            ingress::IngressConfig::new(ingress::Source::tcp(listener), workload)
+                            hosted.ingress_config(
+                                ingress::IngressConfig::new(
+                                    ingress::Source::tcp(listener),
+                                    workload,
+                                )
                                 .connection_limit(limit),
+                                http,
+                            ),
                         )
                     })
                     .collect::<Result<Vec<_>, _>>()
@@ -672,13 +716,16 @@ impl Contained {
         #[cfg(target_os = "macos")]
         let ingress = match ingress
             .into_iter()
-            .map(|(listener, _, port)| {
+            .map(|(listener, _, port, http)| {
                 ingress::Ingress::start(
-                    ingress::IngressConfig::new(
-                        ingress::Source::tcp(listener),
-                        ingress::Workload::loopback(port),
-                    )
-                    .connection_limit(limit),
+                    hosted.ingress_config(
+                        ingress::IngressConfig::new(
+                            ingress::Source::tcp(listener),
+                            ingress::Workload::loopback(port),
+                        )
+                        .connection_limit(limit),
+                        http,
+                    ),
                 )
             })
             .collect::<Result<Vec<_>, _>>()

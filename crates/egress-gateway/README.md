@@ -15,7 +15,7 @@ operators inspecting egress decisions.
 
 ## Public Interface
 
-The crate root is the complete public API — 38 names, 32 unconditional and 6
+The crate root is the complete public API — 42 names, 36 unconditional and 6
 behind the `tls-intercept` feature:
 
 | Area | Items |
@@ -27,6 +27,7 @@ behind the `tls-intercept` feature:
 | Effect lifecycle | `EffectAttempt`, `EffectInterceptor`, `EffectOutcome`, `EffectPermit`, `McpFrame`, `McpListReply`, `McpSource`, `ReplyObserver` |
 | Remote MCP | `McpTarget`, `McpTargetIdentity`, `canonicalize_mcp_frame`, `mcp_denial_response`, `refuse_duplicate_mcp_keys` |
 | Audit seam | `Emitter`, `StubEmitter` |
+| Exchange tap | `ExchangeTap`, `ExchangeObserver`, `TappedRequest`, `ExchangeOutcome` |
 | Errors | `PROXY_ORIGIN_HEADER`, `PROXY_ORIGIN_VALUE`, `ProxyError`, `Result` |
 | Default adapter | `BackendDial`, `HostRoots`, `MitmConfig`, `MitmHandle`, `MitmInterceptor`, `ResponseLimits` |
 
@@ -244,7 +245,7 @@ fn start() -> egress_gateway::Result<MitmHandle> {
 
 `EffectAttempt` is `#[non_exhaustive]`, so an implementation needs a wildcard arm.
 
-`MitmConfig` has thirteen fields:
+`MitmConfig` has fourteen fields:
 
 | Field | Type | Default |
 |---|---|---|
@@ -261,6 +262,7 @@ fn start() -> egress_gateway::Result<MitmHandle> {
 | `mcp_servers` | `Vec<(String, String)>` | empty |
 | `backends` | `Vec<(DestinationPattern, BackendDial)>` | empty |
 | `upgrade_http` | `Vec<String>` | empty |
+| `exchange_tap` | `Option<Arc<dyn ExchangeTap>>` | `None` |
 
 `unix_socket_path` selects the transport. `None` binds a localhost `TcpListener`
 at `bind_addr`; `Some(path)` binds only a `UnixListener`, at mode `0600`, and
@@ -301,6 +303,13 @@ destination and the address decision on the backend address, so policy judges th
 upstream leg speaks TLS against the same roots, with the host as SNI and `Host`. A backend that
 matches the host on 443 still re-routes it. The workload's leg stays plain, so `intercepted` is
 `false` and a credential-matched request is refused.
+
+`exchange_tap` receives a copy of each exchange to a host its `ExchangeTap::taps` takes: the request
+as the workload sent it, before any capability edit, without `authorization`,
+`proxy-authorization`, `cookie`, `set-cookie`, `x-amz-security-token`, or any header a credential
+capability edits, and with at most 1 MiB of body, once its effect is claimed; then, once the response's release is claimed, an
+`ExchangeObserver` gets the response head, each body chunk after redaction, and the
+`ExchangeOutcome`. Every call must return without waiting.
 
 `dns_overrides` maps a host to one address with no DNS lookup; policy decides the host before the
 map and the mapped address after it. A credential-matched plain `http://` request is refused,

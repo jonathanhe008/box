@@ -19,6 +19,8 @@ use crate::run::contain::boundary::{
     file_watching_disclosure, incoming_mounts_disclosure, mach_disclosure,
 };
 use crate::run::contain::supervise::Contained;
+use crate::run::extensions::policy_sources::PolicySources;
+use crate::run::extensions::{ExtensionHub, ExtensionPrograms};
 use crate::run::hosted::HostedBox;
 use crate::run::lock::Lock;
 use crate::run::secret_sources::{SecretSources, TelemetrySecrets};
@@ -94,9 +96,13 @@ struct LockedRun {
     policy: PolicyOpening,
     /// What the control-plane records of `policy` name.
     policy_identity: telemetry::PolicyIdentity,
+    /// The operator's own policy sources, which every extension's forbid source composes after.
+    policy_sources: Vec<Policy>,
     /// The program each tool grammar of the record decides, including a left-out tool's.
     grammar_programs: std::collections::BTreeSet<String>,
     sources: Vec<AuthoritySource>,
+    /// The checked program of each extension this run starts.
+    extensions: ExtensionPrograms,
     owned: Lock,
     /// The cgroup `[limits]` caps the workload in, created before any secret-source program runs.
     #[cfg(target_os = "linux")]
@@ -471,6 +477,9 @@ pub(crate) async fn execute(
     let (fetched, secrets) =
         off_the_worker(move || secrets.fetch_telemetry(::diagnostics::stderr())).await;
     let secrets = secrets?;
+    // The box stays owned until its extensions have stopped, after the workload's own hold drops,
+    // so a next run of the box never overlaps this run's extensions.
+    let held_for_extensions = (!locked.extensions.is_empty()).then(|| locked.owned.also_held());
     let collector = telemetry::open(&locked.root, &locked.record, &secrets)?;
     let name = locked.root.name().to_string();
     collector.control(telemetry::ControlRecord::completed(
@@ -480,12 +489,19 @@ pub(crate) async fn execute(
     for read in &fetched {
         collector.control(read.record());
     }
+    let extensions = ExtensionHub::for_run(
+        &locked.extensions,
+        locked.root.box_id(),
+        &locked.record.name,
+        &collector,
+    )?;
 
     let outcome = hosted(
         locked,
         secrets,
         Arc::clone(&collector),
         policy_decisions,
+        extensions.clone(),
         terminal,
         signals,
         #[cfg(all(target_os = "linux", feature = "native-filesystem-policy"))]
@@ -507,8 +523,25 @@ pub(crate) async fn execute(
             &refusal.to_string(),
         ),
     });
+    // After `box_stopped`, so an extension that takes control records receives it, and before the
+    // drain, so each `extension_stopped` record reaches its target.
+    if let Some(extensions) = &extensions {
+        extensions.stop().await;
+    }
+    drop(held_for_extensions);
     collector.drained().await;
     outcome
+}
+
+/// Stops the extensions' `policy` capability from serving when the run that opened the engine ends.
+struct DetachPolicy(Option<Arc<ExtensionHub>>);
+
+impl Drop for DetachPolicy {
+    fn drop(&mut self) {
+        if let Some(hub) = &self.0 {
+            hub.detach_policy();
+        }
+    }
 }
 
 /// Run one read of the declared secrets off the async worker, because a program can take its
@@ -522,11 +555,13 @@ async fn off_the_worker<Read: Send + 'static>(
 }
 
 /// Open this box's authority, translate every declared process, and supervise the agent.
+#[allow(clippy::too_many_arguments)]
 async fn hosted(
-    locked: LockedRun,
+    mut locked: LockedRun,
     secrets: TelemetrySecrets,
     collector: Arc<telemetry::Collector>,
     policy_decisions: Option<crate::PolicyDecisionSender>,
+    extensions: Option<Arc<ExtensionHub>>,
     terminal: Option<std::fs::File>,
     signals: Option<crate::run::contain::supervise::Signals>,
     #[cfg(all(target_os = "linux", feature = "native-filesystem-policy"))] entry_guard: Option<
@@ -583,6 +618,33 @@ async fn hosted(
         &commands,
         &crate::run::contain::executable::host_search_path(),
     )?);
+    // The operator's sources and every extension's forbid source, recomposed on each change.
+    let sources = PolicySources::new(
+        Arc::clone(&policy),
+        std::mem::take(&mut locked.policy_sources),
+        enforcement,
+        {
+            let collector = Arc::clone(&collector);
+            Arc::new(move |record| collector.control(record))
+        },
+    );
+    // Whatever way this run ends, the engine closes with it, before its lock frees, and not when
+    // the extensions stop after it.
+    let _detach = DetachPolicy(extensions.clone());
+    // After the policy opens and before the workload starts: each extension finishes its start-time
+    // work, a `policy/set` included, or a required one refuses the run, before anything the
+    // workload reaches exists.
+    if let Some(hub) = &extensions {
+        hub.attach_policy(sources.clone());
+        // Hashing each program file reads it whole, so it runs off the async worker.
+        let programs = std::mem::take(&mut locked.extensions);
+        let launches = off_the_worker(move || programs.launches()).await?;
+        // Configuration admits one extension per box.
+        for launch in launches {
+            hub.start(launch, crate::run::extensions::START_DEADLINE)
+                .await?;
+        }
+    }
     write_grammar_disclosures(
         &locked.record,
         &locked.grammar_programs,
@@ -622,9 +684,11 @@ async fn hosted(
         &locked.root,
         &locked.record,
         policy,
+        sources,
         commands,
         collector,
         policy_decisions,
+        extensions.as_deref(),
         secrets,
         &locked.sources,
         locked.owned,
@@ -785,19 +849,29 @@ struct SettledTools {
     record: Record,
     /// Each tool that the run leaves out, or the refusal of that choice.
     left_out: Result<Vec<crate::run::commands::LeftOut>, BoxError>,
+    /// The line for each extension that the run leaves out.
+    left_out_extensions: Vec<String>,
 }
 
-/// The tools that one run of `stored` keeps, and the secret sources that `check` gives for the
-/// record with those tools alone.
-fn settle_tools(
+/// The tools and extensions that one run of `stored` keeps, and what `check` gives for the record
+/// with those alone.
+fn settle_tools<Checked>(
     stored: &Record,
-    check: impl FnOnce(&Record) -> Result<SecretSources, BoxError>,
-) -> Result<(SettledTools, SecretSources), BoxError> {
+    check: impl FnOnce(&Record) -> Result<Checked, BoxError>,
+) -> Result<(SettledTools, Checked), BoxError> {
     let mut record = stored.clone();
     // A refusal of this choice removes no tool, so the check then judges each table as written.
     let left_out = crate::run::commands::leave_out_absent(&mut record);
-    let secrets = check(&record)?;
-    Ok((SettledTools { record, left_out }, secrets))
+    let left_out_extensions = crate::run::extensions::programs::leave_out_absent(&mut record);
+    let checked = check(&record)?;
+    Ok((
+        SettledTools {
+            record,
+            left_out,
+            left_out_extensions,
+        },
+        checked,
+    ))
 }
 
 /// Lock the box directory of `contract`, check its secret sources, commit its record, and on its
@@ -832,14 +906,26 @@ fn prepare_contract(
     // tools that this run leaves out are chosen first, once, so the check judges each table that
     // this run starts and no other. The `left out` lines and a refusal of that choice come after
     // the record is stored.
-    let (SettledTools { record, left_out }, secrets) = settle_tools(&request.record, |record| {
-        SecretSources::check(record, &request.sources, ::diagnostics::stderr())
+    // Each extension program is checked the same way, with the same tables, and runs no earlier.
+    let (
+        SettledTools {
+            record,
+            left_out,
+            left_out_extensions,
+        },
+        (secrets, extensions),
+    ) = settle_tools(&request.record, |record| {
+        let secrets = SecretSources::check(record, &request.sources, ::diagnostics::stderr())?;
+        let extensions =
+            ExtensionPrograms::check(record, &request.sources, ::diagnostics::stderr())?;
+        Ok((secrets, extensions))
     })?;
     // Before the record is stored, so no refusal sits between the record and the history of a
     // first run.
     let operator = crate::record::config::policy_operator()?;
     let sources: Vec<Policy> = request.policy.iter().cloned().collect();
     let policy_identity = telemetry::PolicyIdentity::of(&sources);
+    let policy_sources = sources.clone();
     let inputs = PolicyInputs {
         operator,
         sources,
@@ -870,6 +956,9 @@ fn prepare_contract(
     let left_out = left_out?;
     write_left_out_tools(&left_out, ::diagnostics::stderr().lock())
         .map_err(|source| ConfigError::Disclosure { source })?;
+    for line in &left_out_extensions {
+        ::diagnostics::diag!(B0217, "{line}");
+    }
     let locked = LockedRun {
         root,
         record,
@@ -877,8 +966,10 @@ fn prepare_contract(
         trailing: trailing_arguments(argv)?,
         policy,
         policy_identity,
+        policy_sources,
         grammar_programs,
         sources: request.sources,
+        extensions,
         owned,
         #[cfg(target_os = "linux")]
         workload_cgroup: None,
@@ -973,6 +1064,7 @@ mod tests {
             contained_mcp: BTreeMap::new(),
             telemetry: BTreeMap::new(),
             secret_source: Default::default(),
+            extension: Default::default(),
         }
     }
 
@@ -1434,9 +1526,13 @@ mod tests {
         };
         let check = |record: &Record| SecretSources::check(record, &[], std::io::sink());
 
-        let (SettledTools { record, left_out }, _) =
-            settle_tools(&stored(&absent, &[folder_of_the_source]), check)
-                .expect("no table of a left-out tool is judged");
+        let (
+            SettledTools {
+                record, left_out, ..
+            },
+            _,
+        ) = settle_tools(&stored(&absent, &[folder_of_the_source]), check)
+            .expect("no table of a left-out tool is judged");
         let installed = settle_tools(&stored("/bin/sh", &[folder_of_the_source]), check)
             .expect_err("the table of a tool that the run keeps is judged")
             .to_string();

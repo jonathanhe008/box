@@ -61,6 +61,16 @@ struct RecordingUpstream {
 impl RecordingUpstream {
     /// Bind an ephemeral localhost port and serve until dropped.
     fn start() -> Self {
+        Self::start_with(None)
+    }
+
+    /// [`Self::start`], recording the value of `header` instead of `Authorization`, and answering
+    /// with a body that echoes it.
+    fn start_echoing(header: &'static str) -> Self {
+        Self::start_with(Some(header))
+    }
+
+    fn start_with(echo: Option<&'static str>) -> Self {
         let certificate = rcgen::generate_simple_self_signed(vec!["localhost".to_string()])
             .expect("self-signed leaf for localhost");
         let key =
@@ -83,7 +93,7 @@ impl RecordingUpstream {
                 let config = Arc::clone(&config);
                 let recorded = Arc::clone(&recorded);
                 std::thread::spawn(move || {
-                    let _ = serve_one(stream, config, recorded);
+                    let _ = serve_one(stream, config, recorded, echo);
                 });
             }
         });
@@ -119,11 +129,13 @@ impl RecordingUpstream {
     }
 }
 
-/// Terminate one TLS connection, record its request head, and reply `200`.
+/// Terminate one TLS connection, record its request head, and reply `200`, echoing the value of
+/// the `echo` header when one is named.
 fn serve_one(
     stream: TcpStream,
     config: Arc<rustls::ServerConfig>,
     recorded: Arc<Mutex<Vec<String>>>,
+    echo: Option<&'static str>,
 ) -> std::io::Result<()> {
     let connection = rustls::ServerConnection::new(config)
         .map_err(|error| std::io::Error::other(error.to_string()))?;
@@ -142,10 +154,22 @@ fn serve_one(
     let head = head
         .split_once("\r\n")
         .map_or(head.clone(), |(_, rest)| rest.to_string());
+    let echoed_value = echo
+        .and_then(|name| {
+            head.lines()
+                .filter_map(|line| line.split_once(':'))
+                .find(|(header, _)| header.trim().eq_ignore_ascii_case(name))
+                .map(|(_, value)| value.trim().to_string())
+        })
+        .unwrap_or_else(|| "<absent>".to_string());
     recorded.lock().expect("upstream lock").push(head);
 
     // A body the test can look for, and which must not carry the secret.
-    let body = br#"{"ok":true}"#;
+    let echoed = format!("{{\"echo\":\"{echoed_value}\"}}");
+    let body = match echo {
+        Some(_) => echoed.as_bytes(),
+        None => br#"{"ok":true}"#,
+    };
     tls.write_all(
         format!(
             "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -2627,6 +2651,140 @@ fn a_new_format_box_is_refused_by_the_main_build() {
             "{config}: main ran the workload: {output:?}"
         );
     }
+}
+
+/// **An extension's egress tap sees the request as the workload sent it, and never the injected
+/// credential**: the route lands its secret in a custom header, and the upstream receives the
+/// real secret there and echoes it, while that header leaves the copy, the echo arrives redacted,
+/// and no frame anywhere holds the secret. The response arrives as a head, its body, and an end,
+/// in order.
+#[test]
+fn an_egress_tap_sees_the_workloads_request_and_never_the_injected_credential() {
+    if !fixture::namespace_launcher_is_usable() {
+        eprintln!("SKIPPED: this host cannot build a box");
+        return;
+    }
+    let upstream = RecordingUpstream::start_echoing("X-Api-Key");
+    let host = "localhost";
+    let taps = fixture::short_temporary_home();
+    let frames = taps.path().join("frames.jsonl");
+    let quoted = |text: &str| toml::Value::String(text.to_string()).to_string();
+    let extension = format!(
+        "[enterprise-extension.probe]\nprotocol = \"box.extension.v1\"\ncommand = [{}]\n\
+         pass-env = [\"BOX_EXTENSION_PROBE_*\"]\ngrant = [\"egress\"]\n",
+        quoted(env!("CARGO_BIN_EXE_box-extension-probe")),
+    );
+    let request = Request::with_config(
+        "egress-tap",
+        &permit_egress_to(host, upstream.port),
+        &format!(
+            "{}secret.header = \"X-Api-Key\"\n{extension}",
+            target(&format!("{host}:{}", upstream.port))
+        ),
+    );
+    let trust = request.operator_home().join("company-trust");
+    std::fs::create_dir_all(&trust).expect("a host trust directory");
+    let roots = trust.join("roots.pem");
+    std::fs::write(&roots, &upstream.certificate_pem).expect("the host trust file");
+    let box_ = request
+        .agent_env("BOX_EGRESS_PROBE_READ_BODY", "1")
+        .agent_env("BOX_EGRESS_PROBE_HEADER", "X-Api-Key")
+        .env(SECRET_VARIABLE, REAL_SECRET)
+        .env("SSL_CERT_FILE", roots.to_str().expect("UTF-8"))
+        .env(
+            "BOX_EXTENSION_PROBE_FRAMES",
+            frames.to_str().expect("UTF-8"),
+        )
+        .env(
+            "BOX_EXTENSION_PROBE_LOG",
+            taps.path().join("control.jsonl").to_str().expect("UTF-8"),
+        )
+        .env("BOX_EXTENSION_PROBE_CAPABILITIES", "[\"egress\"]")
+        .env(
+            "BOX_EXTENSION_PROBE_EGRESS_HOSTS",
+            &format!("[\"{host}:{}\"]", upstream.port),
+        )
+        .expect();
+
+    let output = probe(
+        &box_,
+        SECRET_VARIABLE,
+        &format!("https://{host}:{}/v1/charge?mode=full", upstream.port),
+    );
+    let out = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert!(
+        out.contains("status=200"),
+        "{out} {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        upstream.header_values("x-api-key"),
+        [Some(REAL_SECRET.to_string())],
+        "the credential was injected on this exchange"
+    );
+    assert!(
+        out.contains("[REDACTED]") && !out.contains(REAL_SECRET),
+        "the workload reads the echo redacted: {out}"
+    );
+
+    let text = std::fs::read_to_string(&frames).unwrap_or_default();
+    assert!(
+        !text.contains(REAL_SECRET),
+        "no frame holds the injected credential: {text}"
+    );
+    let frames: Vec<Value> = text
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).expect("one frame per line"))
+        .filter(|frame| {
+            frame["type"]
+                .as_str()
+                .is_some_and(|kind| kind.starts_with("egress."))
+        })
+        .collect();
+    let kinds: Vec<&str> = frames.iter().filter_map(|f| f["type"].as_str()).collect();
+    assert_eq!(
+        kinds,
+        [
+            "egress.request",
+            "egress.response",
+            "egress.data",
+            "egress.end"
+        ],
+        "{frames:#?}"
+    );
+    let request = &frames[0];
+    let exchange = request["exchange"].as_str().expect("an exchange id");
+    assert!(frames.iter().all(|frame| frame["exchange"] == exchange));
+    assert_eq!(request["host"], host);
+    assert_eq!(request["port"], upstream.port);
+    assert_eq!(request["method"], "GET");
+    assert_eq!(request["path"], "/v1/charge?mode=full");
+    assert_eq!(request["body_b64"], "");
+    assert_eq!(request["truncated"], false);
+    let headers = request["headers"].as_object().expect("headers");
+    assert!(
+        headers.contains_key("accept") && !headers.contains_key("x-api-key"),
+        "the header the secret lands in leaves the copy: {headers:?}"
+    );
+    assert!(
+        request.get("invocation").is_none(),
+        "no inbound request was open"
+    );
+    assert_eq!(frames[1]["status"], 200);
+    assert_eq!(frames[2]["offset"], 0);
+    let body = String::from_utf8(
+        base64::Engine::decode(
+            &base64::engine::general_purpose::STANDARD,
+            frames[2]["b64"].as_str().expect("b64"),
+        )
+        .expect("base64"),
+    )
+    .expect("UTF-8");
+    assert!(
+        body.starts_with("{\"echo\":\"") && body.contains("[REDACTED]"),
+        "the echo reaches the tap after redaction: {body}"
+    );
+    assert_eq!(frames[3]["outcome"], "completed");
 }
 
 /// **A writable grant over the host trust the gateway reads stops the box.** Otherwise one run's

@@ -72,7 +72,7 @@ An unknown key at any level is a load error.
 
 ## Keys
 
-The file carries fourteen keys. `name` and `box_dir` are required.
+The file carries fifteen keys. `name` and `box_dir` are required.
 
 | Key | Type | Meaning |
 |---|---|---|
@@ -83,6 +83,7 @@ The file carries fourteen keys. `name` and `box_dir` are required.
 | `[tool.<name>]` | tables | One process each, which the agent selects by invocation. The label takes the same characters as `name`. |
 | `[egress.<name>]` | tables | Which secret attaches to which outbound destination. |
 | `[secret-source.<scheme>]` | tables | The host program that reads the secret of a reference in `<scheme>://`. See [`[secret-source.<scheme>]`](#secret-sourcescheme). |
+| `[enterprise-extension.<name>]` | table | The one host program that receives copies of this box's decisions and control records, and may add forbid-only policy. See [`[enterprise-extension.<name>]`](#enterprise-extensionname). |
 | `[mcp.<name>]` | tables | The MCP servers this box declares. |
 | `[telemetry.<label>]` | tables | Where this box's decision records and agent spans go. |
 | `file-attributes` | boolean | Whether write folders on macOS may also set file times, and with them set-ID bits, the group, the owner, and access control lists. `false` by default. |
@@ -91,7 +92,7 @@ The file carries fourteen keys. `name` and `box_dir` are required.
 | `monty` | boolean | Whether a bare `python3` or `python` in the Shell runs Monty, Box's built-in Python subset. `true` by default. With `false`, both names resolve like any other program: a `[tool.python3]` or `[tool.python]`, else the host's `PATH`. |
 | `[gateway]` | table | Settings for every request through the egress gateway: `upgrade_http`, the hosts whose plain `http://` on port 80 the gateway sends as `https://` on port 443. See [`[gateway]`](#gateway). |
 
-The example uses five of the fourteen: `name`, `box_dir`, `policy`, `[agent]`, and one
+The example uses five of the fifteen: `name`, `box_dir`, `policy`, `[agent]`, and one
 `[egress.<name>]` table. It declares no tool, no MCP server, and no telemetry target.
 
 `name` and `box_dir` are the two required keys. `name` labels the box in its record and its
@@ -790,6 +791,7 @@ ingress = true
 [[agent.ingress]]
 listen        = "0.0.0.0:8080"
 workload_port = 8081
+protocol      = "http"
 
 [[agent.ingress]]
 listen        = "0.0.0.0:8000"
@@ -800,6 +802,43 @@ workload_port = 8001
 |---|---|---|
 | `listen` | string | The IP address and port the box binds for callers, such as `"0.0.0.0:8080"`. Required in each entry. |
 | `workload_port` | integer | The port the agent's server listens on in its sandbox. Required in each entry. |
+| `protocol` | string | How the relay reads what it carries. `"tcp"`, the default, relays bytes alone. `"http"` also reads each HTTP/1.1 request and gives it an invocation id. See [HTTP mode](#http-mode). |
+
+<a id="http-mode"></a>
+
+### HTTP mode
+
+With `protocol = "http"`, the relay still carries every byte unchanged and at its own pace. It also
+reads the HTTP/1.1 requests and responses as they pass: each request head, its body by
+`Content-Length` or chunked coding, keep-alive requests one after another, and each response head.
+Box gives each request an invocation id, such as `inv-018f6d2e4a1b9c3d5e7f0a2b4c6d`, which it
+authors itself; nothing the caller or the agent sends sets one. While exactly one request is open,
+each decision record carries its id as
+[`strands.box.invocation.id`](telemetry.md#what-a-record-carries). While several are open, a
+decision record carries none. A request stays open until both it and its response are read in
+full, or until its connection closes.
+
+- A `CONNECT` request, or a request that asks for an `Upgrade` such as a WebSocket, is read up to
+  its response. When the response accepts it, the request closes, and the rest of the connection
+  is relayed as bytes alone.
+- The rest of a connection is also relayed as bytes alone when the response refuses the upgrade or
+  the `CONNECT`, when a request is sent before the response to the one before it (a pipelined
+  request), when a final response answers an `Expect: 100-continue` request whose body was not
+  sent, or when the connection is not HTTP/1.1 as Box reads it, such as a head over 64 KiB, a line
+  that does not end with CRLF, a body framed by both `Transfer-Encoding` and `Content-Length`, or a
+  response that no request asked for.
+- Box can't tell which requests such an unread connection carries, so while it stays open no
+  decision record in the box carries an invocation id, whichever connection's request caused it.
+  Each unread connection writes an
+  [`ingress_unread` and an `ingress_unread_closed` control record](telemetry.md#a-control-plane-record),
+  and the box prints `B0705` for the first such connection, and then at each power of two.
+- The id is a hint the agent can move: an agent that answers one request at once and does its work
+  during a later one has that work stamped with the later request. It names the one request open
+  at the time, never the caller that caused a call.
+- HTTP mode authenticates no caller and refuses nothing. An extension granted the
+  [`ingress` capability](enterprise-extension.md#ingresstap) can read each request, its headers included.
+- A record that holds an `http` entry is stored at version 48, whatever else it declares, so an
+  older build refuses the box.
 
 The agent listens on `workload_port` on `127.0.0.1` or `0.0.0.0`, because the relay connects to
 `127.0.0.1` only. An agent that listens on `::1` alone gets no callers, and the box logs that nothing
@@ -821,7 +860,7 @@ accepts on its port. On Linux the agent's sandbox creates no IPv6 socket, so an 
 At startup the box prints each listener:
 
 ```text
-strands-box: note[B0701]: [ingress] 0.0.0.0:8080 is relayed to the agent's port 8081, at most 640 callers at once
+strands-box: note[B0701]: [ingress] 0.0.0.0:8080 is relayed to the agent's port 8081, read as HTTP/1.1 with an invocation id per request, at most 640 callers at once
 strands-box: note[B0701]: [ingress] 0.0.0.0:8000 is relayed to the agent's port 8001, at most 640 callers at once
 ```
 
@@ -1646,6 +1685,76 @@ These limits remain:
 - On Linux, no sandbox denies a `reads` or `deny` path that is made after the box starts, until the next start. No grant reaches such a path, so a sandbox can see it only inside a system folder that Box adds to each sandbox itself. One exception: Box makes the sandboxes after it reads the secrets. So each sandbox denies a path that appears during that read, such as a folder that the program of the source makes on its first run, though the line says that no sandbox denies it. A path that goes away during that read gets no line, and no sandbox denies it. Start the vault's app before the box, or name a folder that exists.
 - On Linux, keep each `reads` and `deny` path in place while the box runs. If one goes away, a tool or a stdio MCP server whose program is a script doesn't start until the path is back: ``interpreter /bin/bash cannot resolve denied path /home/me/.config/op``. Box adds a few system folders to each sandbox itself, and the startup lines list them under `runtime minimum, added by Core`. If a protected path inside one of those folders goes away and comes back, a sandbox that already runs can read the new path. The agent can also read a protected file through `/etc/localtime` when that name is a link to the file.
 
+<a id="extensionname"></a>
+
+## `[enterprise-extension.<name>]`
+
+The table declares the box's one extension: a host program that Box starts before the workload,
+outside every sandbox, and that runs until the box stops. It receives copies of the decisions and
+control records it subscribes to, and a copy never delays a decision. Granted `policy`, it can add
+forbid-only rules. [Enterprise extension](enterprise-extension.md) describes
+the protocol the program speaks.
+
+```toml
+[enterprise-extension.audit]
+protocol        = "box.extension.v1"
+command         = ["/usr/local/libexec/acme-box-audit", "--json"]
+pass-env        = ["ACME_AUDIT_URL"]
+pass-secret-env = ["ACME_AUDIT_TOKEN"]
+reads           = ["~/.config/acme"]
+grant           = ["feed"]
+```
+
+The table launches its program the way a [`[secret-source.<scheme>]`](#secret-sourcescheme) table
+does, with the same keys for the program, its environment, and the paths it keeps from the
+workload.
+
+| Key | Type | Meaning |
+|---|---|---|
+| `protocol` | string | Required. The version of the contract between Box and the program: `box.extension.v1`. |
+| `command` | string array | Required. The program, as an absolute path, then its arguments. |
+| `pass-env` | string array | The operator's plain settings the program receives, when they are set. An entry that ends with `*` names a prefix. |
+| `pass-secret-env` | string array | The operator's credentials the program receives, when they are set. No `env://` or `secret://` reference can read one. |
+| `reads` | string array | The paths the program reads, which no grant may reach. |
+| `deny` | string array | Other paths of the program's own, which no grant may reach. |
+| `grant` | string array | Required. The capabilities the program may be granted, which narrows what it requests. `[]` grants none. |
+| `required` | boolean | Whether a failed start refuses the box. `true` by default. |
+
+The name is a lowercase letter, then at most 31 lowercase letters, digits, `_`, or `-`. A `grant`
+entry is one of `feed`, `policy`, `ingress`, and `egress`. To keep an extension from reading the inbound
+requests of an [HTTP-mode](#http-mode) ingress, their headers included, leave `ingress` out of its
+`grant`. To keep it from reading copies of the workload's outbound requests and their responses,
+leave `egress` out.
+
+The program starts from `/` with an environment Box composes: the operator's `HOME`, the `PATH`
+`/usr/bin:/bin`, and each variable a pass list names. It inherits nothing else from
+`strands-box run`. A pass-list entry of `*`, `PATH`, or `HOME`, and one that is empty or holds `=`,
+is refused, as a secret source's is. `reads` and `deny` follow the
+[secret-source rules](#what-box-protects): an absolute path or one under `~/`, with no pattern
+and no `..`.
+
+Box checks the program file as it checks the program of a secret source, before it stores a new box
+record: a write grant can't cover the program, a symbolic link on the way, or a folder that holds
+one of them. A refusal reads ``this write grant can change [enterprise-extension.audit] command
+/usr/local/libexec/acme-box-audit or its path. Keep the program of each extension outside every
+process's write grants``. Box doesn't protect a file that a later element of `command` names. When
+the box starts, it prints one line for each table:
+
+```text
+strands-box: note[B0217]: [enterprise-extension.audit]: runs /usr/local/libexec/acme-box-audit outside every sandbox, with `HOME`, a fixed `PATH`, and ACME_AUDIT_TOKEN, ACME_AUDIT_URL; may use feed (copies of the decision and control records it subscribes to)
+```
+
+A table with `required = false` whose program is not installed is left out of the run, with a
+`B0217` line that says so. A missing program in a required table refuses the box: ``invalid
+`[enterprise-extension.audit]` table: its program cannot run: ...``.
+
+On Linux, the kernel ends the program when `strands-box run` dies. macOS has no such call, so there
+the program must exit when its stdin ends.
+
+A box that declares an extension stores its record at version 47, or at 48 when an
+[`[[agent.ingress]]`](#http-mode) entry reads HTTP. A build that knows no extension refuses that
+record.
+
 ## `[mcp.<name>]`
 
 Each table declares one MCP server. `type` selects the transport. A `stdio` server is a local
@@ -1850,7 +1959,7 @@ Each log record's `event_name` field is `strands.box.policy.decision`.
 |---|---|
 | The decision | `strands.box.policy.action`, `.resource`, `.verdict`, `.cause`, `.reason`, `.principal`, and `error.type` on an evaluator fault |
 | The governing rule | `strands.box.policy.rule` (your `@id`, else the rule reached), `strands.box.policy.description` (your `@description`), `strands.box.policy.category`, plus `strands.box.policy.determining.ids` for audit |
-| Correlation | `strands.box.request.id` (egress only), `jsonrpc.request.id` (an MCP request), and `strands.box.trace.parent_span_id`, `.parent_sampled`, `.state` on the log record |
+| Correlation | `strands.box.request.id` (egress only), `jsonrpc.request.id` (an MCP request), `strands.box.invocation.id` (the one open request of an [HTTP-mode ingress](#http-mode)), and `strands.box.trace.parent_span_id` on the log record; [What a record carries](telemetry.md#what-a-record-carries) is the full list |
 | What it was about | `server.address` and `server.port` on a `net:*` decision, `http.request.method` on a request, `file.path` on `fs:*` |
 
 The shipped example under [`examples/strands-box/strands-sdk-agent/`](../../examples/strands-box/strands-sdk-agent/README.md)
@@ -1869,7 +1978,8 @@ overlapping or all-hosts egress destination, a secretless egress entry, a litera
 each [`[secret-source.<scheme>]`](#secret-sourcescheme) refusal,
 each [`[tool.<name>.grammar]`](#toolnamegrammar) refusal, an `ingress` outside `[agent]`, an
 `[[agent.ingress]]` while `ingress` is off in `[experimental-features]`, more than
-five `[[agent.ingress]]` entries, an `[[agent.ingress]] listen` that is not an IP address and port, a
+five `[[agent.ingress]]` entries, an `[[agent.ingress]] listen` that is not an IP address and port,
+a `protocol` other than `"tcp"` or `"http"`, a
 port of 0, two entries with one `listen` port or one `workload_port`, and on macOS a `listen` port
 equal to any entry's `workload_port`.
 An invalid `limits.shell.timeout`, `limits.shell.max_input`, `limits.shell.max_output`, `limits.shell.max_stdin`, `limits.processes`, `limits.memory`, `limits.memory_soft`, or `limits.cpu` is also a parse error, and so is `limits.memory_soft` without `limits.memory`, and any of `limits.processes`, `limits.memory`, `limits.memory_soft`, and `limits.cpu` on macOS.

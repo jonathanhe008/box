@@ -29,7 +29,7 @@ shows how to set it up, run it, and change what the agent can reach.
 - [Packs](packs.md): what a pack is and where it lives, then how to write one for an agent, a
   tool, or settings that a team shares.
 - [Plugins](plugins.md): what a plugin is, how to read a key from your password manager with one,
-  and how to write one.
+  how to run your organization's enterprise extension with one, and how to write one.
 - [Credentials](credentials.md): where a route's key comes from, such as a variable in your shell,
   your AWS credentials, the credentials daemon, or a password manager.
 - [Starters](starters.md): what a starter is and where it lives, how to make a profile from one,

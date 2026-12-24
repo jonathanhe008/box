@@ -1,0 +1,21 @@
+# A box whose decisions acme-audit writes to an audit log, one line each.
+name = "acme"
+# Box keeps its state outside the agent's workspace.
+box_dir = "<HOME>/box-tutorial/acme-state"
+policy = "policy.dw"
+
+[agent]
+# The workload: one permitted command and one the policy forbids.
+command = ["/bin/bash", "-c", "zsh -c 'echo allowed; cat /etc/hostname'; exit 0"]
+workspace = "<HOME>/box-tutorial/acme"
+
+[agent.env]
+PATH = "/usr/bin:/bin"
+
+# The extension runs outside every sandbox, with HOME, a fixed PATH, and ACME_AUDIT_LOG from
+# the operator's environment. The script is the program, so Box refuses any write grant over it.
+[enterprise-extension.acme]
+protocol = "box.extension.v1"
+command  = ["<HOME>/box-tutorial/acme/acme-audit"]
+pass-env = ["ACME_AUDIT_LOG"]
+grant    = ["feed"]

@@ -363,8 +363,8 @@ value, and its source (`your profile`, the `from` source, `search`, or `default`
 - A `program` value is an absolute, executable file outside the workspace, the run's storage, and
   `~/.strands/box`. After `box` fills in the whole profile, the [write grant check](#safety-rules) also
   refuses one under a write grant. `box` runs no `program` value while it resolves a profile. The
-  program of a [secret source](plugins.md) is the one exception: Box Core runs it outside the box,
-  in the `box` process, when the run starts.
+  program of a [secret source or an enterprise extension](plugins.md) is the one exception: Box Core runs it
+  outside the box, from the `box` process, when the run starts.
 - `box` compares a `program` value with a root twice: as written, and as its real path (each link
   in the path and in its parents followed). Each root is compared as given and as its real path.
   So a link in the workspace to a file outside it, and a link outside the workspace to a file in
@@ -373,9 +373,10 @@ value, and its source (`your profile`, the `from` source, `search`, or `default`
   `box profile create` reports it as an agent that is not on the host, and stops on every other
   error.
 - An `env:` input cannot read a variable that an `env://` credential reference or a `secret.env`
-  in the merged profile names, or that a [secret source](plugins.md) passes to its program as a
-  credential: a plugin's `[env]` entry that its `[protect] env` names, or a `pass-secret-env` entry of a
-  profile's source ([decisions.md](decisions.md#an-env-reference-cannot-read-a-credential)).
+  in the merged profile names, or that a [secret source or an enterprise extension](plugins.md) passes to its
+  program as a credential: a plugin's `[env]` entry that its `[protect] env` names, or a
+  `pass-secret-env` entry of a profile's source
+  ([decisions.md](decisions.md#an-env-reference-cannot-read-a-credential)).
 - An input whose default names itself, directly or not, stops the run.
 
 ### Program search
@@ -1169,7 +1170,7 @@ For each row, `box run` does this:
    a write grant ([decisions.md](decisions.md#the-packs-decide-what-is-copied)). A source in
    `box`'s own packs passes, as written and real, when only `~/.strands/box` holds them. The pack decides
    what is copied: `box` does not judge what a file holds. The one exception is a path that a
-   declared [secret source](plugins.md#what-stays-on-the-host) lists in `reads` or `deny`. A source that
+   declared [secret source or enterprise extension](plugins.md#what-stays-on-the-host) lists in `reads` or `deny`. A source that
    is, holds, or lies in one stops the load, and the refusal names the source and its plugin.
 3. **Copy it, following links.**
    - A link inside the source is copied as the file or folder it points to.
@@ -1383,7 +1384,7 @@ When `when` holds, the run does this:
    with `SCRIPT`, as one string or as a command with one argument in `args`. A script is named from
    `/`, `~/`, `$HOME/`, or `${HOME}/`, with no other variable, quote, or shell character.
 4. **Check the script.** It is a regular file with one hard link, of at most 64 KiB, outside each
-   place a box can write and each `reads` or `deny` path of a declared secret source, with a `#!`
+   place a box can write and each `reads` or `deny` path of a declared secret source or enterprise extension, with a `#!`
    line, if any, that names `sh`, `bash`, or `zsh` with no
    flags. Its real path holds only letters, digits, and `/._-+@,`, so the path is one word in each
    shell and cannot change the command that `set` puts it in.
@@ -1654,7 +1655,7 @@ wins over a `permit`. Box Core rejects duplicate `@id` values across authored an
 | A value breaks out of its quotes | Each destination encodes the value. No placeholder in `policy.dw`, in a key, or in an `[options]` value, and no shell text. |
 | A value changes what a program parses, or a route's host | The input needs `pattern` or `values` ([Bounds](#bounds)). |
 | A credential reaches another provider's host | Two packs cannot declare one route, and two packs cannot read one `env://` variable. Box Core gives one stand-in value to each variable, and that value works at each host of each route that reads it. |
-| A pack reads a secret into the box | No `from = "env:<NAME>"`, on an input or an `env` entry, for a variable that an `env://` credential reads, a `secret.env` names, or a secret source passes to its program as a credential. A downloaded pack needs more limits, listed under [Not built](#not-built). |
+| A pack reads a secret into the box | No `from = "env:<NAME>"`, on an input or an `env` entry, for a variable that an `env://` credential reads, a `secret.env` names, or a secret source or an enterprise extension passes to its program as a credential. A downloaded pack needs more limits, listed under [Not built](#not-built). |
 | A pack widens the policy | A pack holds no `policies`, even an empty list. |
 | A pack opens a host | A route with only `destinations` permits only lowercase host names with an optional port, and only `net:connect` and `http:request` ([routes with only `destinations`](#routes-with-only-destinations)). |
 | A pack opens a service on the operator's loopback | `box` refuses no host name. `@box/open` forbids `net:connect` to a loopback address after DNS, whatever name resolves to it. `@box/scoped` and `@box/locked` reach a loopback host only when a profile or pack names it, and `box profile show` lists such a route as "no credential" ([decisions.md](decisions.md#a-pack-adds-no-policy)). |
@@ -1666,7 +1667,7 @@ wins over a `permit`. Box Core rejects duplicate `@id` values across authored an
 | A box plants a program for a later run | A `program` value in the workspace, the run's storage, or `~/.strands/box` stops the run, as written or through a link. After `box` fills in the profile, it resolves each `write` and `write_file` entry of the agent, each `[tool.<name>]`, and each stdio `[mcp.<name>]`, and each storage directory, through its links. A `program` value under one of them, as written or real, stops the run, and so does an `exec` folder that holds a write grant (`Error::WriteUnderExec`). |
 | A path escapes its root | The rules under [Values](#values). |
 | A storage path escapes storage | Each storage directory name is one plain path component, and a copy's `target` starts with a declared storage directory, then plain names. |
-| A copy carries a credential into the box | Each pack names only the files its agent needs, and `box` copies only what a row names and does not judge what a file holds ([decisions.md](decisions.md#the-packs-decide-what-is-copied)). The one exception is a `reads` or `deny` path of a declared secret source. A copy row or a tool's link row whose source meets one, as written or real, stops the load. A link that a copy follows to one is left out ([What stays on the host](plugins.md#what-stays-on-the-host)). |
+| A copy carries a credential into the box | Each pack names only the files its agent needs, and `box` copies only what a row names and does not judge what a file holds ([decisions.md](decisions.md#the-packs-decide-what-is-copied)). The one exception is a `reads` or `deny` path of a declared secret source or enterprise extension. A copy row or a tool's link row whose source meets one, as written or real, stops the load. A link that a copy follows to one is left out ([What stays on the host](plugins.md#what-stays-on-the-host)). |
 | A copy reads what a box planted | A source, and each link that a copy follows, cannot reach the workspace, the run's storage, `~/.strands/box`, or a write grant, as written or real. `box`'s own packs in `~/.strands/box` are the exception, because a run cannot write them. |
 | A box redirects a later copy | A copy is built in the run directory, out of every box's reach. `box` opens each folder on the way to the target without following a link, and moves the copy into the folder it holds open, so a folder that a box swaps for a link receives nothing. The move replaces nothing: a target that exists, a link included, is left alone, except that a row with `set` rewrites its values and stops the run at a link or a hard link, and a row with `fill` adds what it lacks and leaves a link or a hard link alone ([copies](#copies)). |
 | A source file changes after the check | A first copy takes a file only when the file it opens has the device, inode, size, and times it planned, and reaches storage only when every file still has them once the copy is made ([copies](#copies)). A `sync` update reads a file only when it has the device and inode it planned. |

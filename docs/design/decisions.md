@@ -801,6 +801,11 @@ reachable set is policy's to decide, which
 `a_sibling_boxs_authority_passes_the_floor_and_policy_decides` pins. Express a restriction as a
 `forbid`. Adding a narrower permit can only widen access, never remove it.
 
+A forbid source that an [enterprise extension](../user/enterprise-extension.md#policy-sources)
+supplies is authored policy too. It composes under the same deny-overrides beside the operator's
+sources, is macro-expanded on its own, and is refused if it holds a `permit`. **Cost.** Rules gain
+a second author, but only a narrowing one.
+
 <a id="no-credential-floor-sits-beneath-the-interpreters"></a>
 ### No credential floor sits beneath the interpreters, so one broad rule reaches the operator's secrets
 
@@ -827,6 +832,11 @@ check sits on a decision path, because a remote call for each decision fails ope
 and exceeds the latency budget. Box has no control plane for signed bundle distribution, signature
 verification, an organizational ceiling tier, quarantine pushes, or remote authorization. The
 operator distributes the policy file and handles fleet-wide changes or revocations outside the box.
+
+An [enterprise extension](../user/enterprise-extension.md#policy-sources) granted `policy` may
+replace named forbid-only sources at runtime. The program pushes the text; each decision still runs
+locally, in process, with no call on its path. **Cost.** The operator delegates deny-only authority
+to a program it names, so a fleet can push a deny without redeploying each box.
 
 <a id="the-engine-is-dogwood"></a>
 ### The policy language is Dogwood, a superset of Cedar
@@ -1246,6 +1256,10 @@ or strict validation. The authorizer moved from Cedar to Dogwood without changin
 signature. An adapter may narrow a verdict and must never manufacture an allow. A new engine or
 loading profile needs a change inside the crate, and a public extension point needs a named external
 consumer before it is added.
+
+`ForbidSource` and `PolicyEngine::reload_with_forbids` are public for the box crate's enterprise
+extension `policy` capability. The crate computes a source's digest, so a caller can't state a
+false one.
 
 <a id="the-observation-seam-is-write-only"></a>
 <a id="the-one-observation-seam-is-write-only"></a>
@@ -2883,6 +2897,13 @@ because the box's trusted process may never run a program that a config file nam
 to one box. To use one store, the operator points several boxes at the same destination and
 identifies their records by `strands.box.name`.
 
+The one program a config file names is the
+[enterprise extension](../user/enterprise-extension.md). It receives copies of records and is a
+destination, not a collector: the box's collector still owns storage and export. Box launches it
+with the checks it already applies to a `[secret-source]` program, and its process group ends with
+the box. **Cost.** The box's trusted process starts a program `box.toml` names, and that program
+runs for the whole run.
+
 <a id="opentelemetry-owns-the-schema-and-the-box-owns-its-queues"></a>
 ### OpenTelemetry owns the schema, and the box owns its queues and its transport
 
@@ -3070,7 +3091,10 @@ Roughly half of all decisions arrive unparented and join by `strands.box.run.id`
 A decision carries `strands.box.policy.action`, `.resource`, `.verdict`, `.cause`, `.reason` on a
 deny, `.principal`, `.rule`, `.description`, and `.category`. No OpenTelemetry convention covers
 authorization, so this namespace is authoritative here, and the set is fixed because a backend
-indexes on these keys. Standard keys identify the operation where one exists: `server.address`,
+indexes on these keys. A decision whose governing rule came from an enterprise extension's forbid
+source also carries `.origin`, `.origin_version`, and `.origin_digest`, and a decision made while
+one request of an HTTP-mode ingress was open carries `strands.box.invocation.id`. Each is absent
+otherwise. Standard keys identify the operation where one exists: `server.address`,
 `server.port`, `http.request.method`, `file.path`, `process.command`, `process.command_args`, and
 `process.working_directory`. `url.full` and `process.command_line` stay excluded, because each
 routinely carries a secret. A tool call's arguments and answer stay off the decision for the same

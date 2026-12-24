@@ -503,13 +503,14 @@ fn require_outside_source_paths(
                 context,
                 &authored,
                 &format!(
-                    "this grant reaches {}, which the secret source `{}` keeps from each \
+                    "this grant reaches {}, which the {owner} `{}` keeps from each \
                      workload (its `{}` entry {:?}). Keep each grant outside the paths that a \
-                     secret source names in `reads` and `deny`",
+                     {owner} names in `reads` and `deny`",
                     path.display(),
                     source.scheme,
                     source.list,
-                    source.entry
+                    source.entry,
+                    owner = source.owner,
                 ),
             ));
         }
@@ -1754,6 +1755,7 @@ mod tests {
     /// One `reads` or `deny` entry of the secret source `scheme`.
     fn protected(scheme: &str, list: &'static str, entry: &str) -> ProtectedPath {
         ProtectedPath {
+            owner: crate::record::config::secret_source::SECRET_SOURCE,
             scheme: scheme.to_string(),
             list,
             entry: entry.to_string(),
