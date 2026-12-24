@@ -238,6 +238,16 @@ pub trait EffectInterceptor: Send + Sync {
     ) -> Option<Box<dyn crate::OperationDirectory + 'a>> {
         None
     }
+
+    /// Claim `effect`, which may come back held for an approver; the default never holds.
+    fn claim(&self, effect: &EffectAttempt<'_>) -> io::Result<crate::Claim> {
+        self.intercept(effect).map(crate::Claim::Permit)
+    }
+
+    /// Where a call this interceptor holds waits; `None` resolves each hold as unavailable.
+    fn approval_gate(&self) -> Option<std::sync::Arc<dyn crate::ApprovalGate>> {
+        None
+    }
 }
 
 /// Correlates one admitted outbound effect with its eventual outcome.

@@ -344,6 +344,23 @@ rides only TLS, or to `host.box.internal` when each matching route names it exac
 a credential does, and never to a backend a route re-routes to. A context edit never authorizes:
 policy decides the request as it would without it, and reads no header.
 
+A request the authority holds for an approver
+([`@approve`](../user/policy.md#a-rule-that-waits-for-an-approver)) comes back from its claim as a
+held effect, decided once. The gateway waits for the interceptor's approval gate on that
+connection's own task, bounded by the ticket's time to live, and watches the workload's socket
+readiness meanwhile: a closed or reset connection ends the hold as abandoned. Only the held effect's
+`resolve` turns the verdict into a permit, once. Nothing reaches the upstream, and no byte reaches
+the workload, before it does; the tap copies the request only then. The upstream exchange deadline
+starts again after the wait. An approved request is sent on a new connection to the address its
+`net:connect` permit admitted, because the wait can outlast the upstream's idle timeout. Nothing
+was written before the hold, so the request is still sent once.
+
+A held call keeps its connection, so the gateway holds at most a quarter of `max_connections` at
+once; a call held past that is refused at once as unavailable, and its approver is never asked.
+The gateway attaches credentials and signs before the claim, so a hold is at most 240 seconds,
+inside SigV4's five-minute window, and the upstream TCP connection opened before the hold idles
+during it.
+
 One absolute upstream deadline covers request transmission and response receipt, with a default of
 300 seconds. Chunks do not reset it. A later timeout or framing error closes the unfinished response,
 so the workload can receive a processed prefix followed by an error. Box records the request outcome

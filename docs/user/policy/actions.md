@@ -241,7 +241,8 @@ when {
 
 It works as an MCP per-tool action does. It isn't default-deny: after `http:request` permits a
 request, the per-operation action only refuses, on a `forbid` that matches. An operation no rule
-names rides the `http:request` permit.
+names rides the `http:request` permit. A `forbid` that carries
+[`@approve`](../policy.md#a-rule-that-waits-for-an-approver) holds the call for an approver instead.
 
 The gateway finds a request's operation only on a destination of a route the model's
 [`routes`](../config.md#gateway) name, so a model's names and templates never apply to another

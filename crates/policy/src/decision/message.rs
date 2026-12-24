@@ -20,6 +20,11 @@ fn describe(decision: &Decision, message: &mut String) -> Option<()> {
     let (verb, resource) = match decision {
         Decision::Allow {
             resource,
+            approval: Some(_),
+            ..
+        } => ("permitted, on approval,", resource),
+        Decision::Allow {
+            resource,
             would_deny: Some(_),
             ..
         } => ("would have denied", resource),
@@ -60,31 +65,62 @@ fn describe(decision: &Decision, message: &mut String) -> Option<()> {
             message,
             " [body-unreadable]: A rule names this operation, and its body could not be read.",
         ),
-        DenyReason::Forbidden => {
-            let mut policies: Vec<_> = attribution.iter().collect();
-            policies.sort_unstable_by_key(|policy| {
-                (
-                    policy.token.as_str(),
-                    policy.rule.as_str(),
-                    policy.annotation_id.as_deref(),
-                    policy.description.as_deref(),
-                )
-            });
-            if policies.is_empty() {
-                append(message, " [policy: ")?;
-                append_annotation(message, rule.as_str())?;
-                append(message, "]")?;
-            }
-            for (index, policy) in policies.into_iter().enumerate() {
-                append(message, if index == 0 { " " } else { "; " })?;
-                describe_policy(message, policy)?;
-            }
-            if !message.ends_with(['.', '!', '?']) {
-                append(message, ".")?;
-            }
-            Some(())
+        DenyReason::ApprovalRequired => {
+            append(message, " because it requires an approval")?;
+            describe_policies(message, rule.as_str(), attribution)
         }
+        DenyReason::Approval(outcome) => {
+            append(
+                message,
+                match outcome.state {
+                    super::ApprovalState::Rejected => " because an approver denied it",
+                    super::ApprovalState::Expired => {
+                        " because no approver answered before the approval expired"
+                    }
+                    super::ApprovalState::Abandoned => {
+                        " because the workload left before an approver answered"
+                    }
+                    super::ApprovalState::Superseded => {
+                        " because the policy changed while it waited for an approver"
+                    }
+                    // `resolved` never denies an approved call; any other ending refuses.
+                    _ => " because no approver could answer",
+                },
+            )?;
+            describe_policies(message, rule.as_str(), attribution)
+        }
+        DenyReason::Forbidden => describe_policies(message, rule.as_str(), attribution),
     }
+}
+
+/// Name each policy in `attribution`, or `rule` when there is none, and end the sentence.
+fn describe_policies(
+    message: &mut String,
+    rule: &str,
+    attribution: &[PolicyAttribution],
+) -> Option<()> {
+    let mut policies: Vec<_> = attribution.iter().collect();
+    policies.sort_unstable_by_key(|policy| {
+        (
+            policy.token.as_str(),
+            policy.rule.as_str(),
+            policy.annotation_id.as_deref(),
+            policy.description.as_deref(),
+        )
+    });
+    if policies.is_empty() {
+        append(message, " [policy: ")?;
+        append_annotation(message, rule)?;
+        append(message, "]")?;
+    }
+    for (index, policy) in policies.into_iter().enumerate() {
+        append(message, if index == 0 { " " } else { "; " })?;
+        describe_policy(message, policy)?;
+    }
+    if !message.ends_with(['.', '!', '?']) {
+        append(message, ".")?;
+    }
+    Some(())
 }
 
 fn append_resource(message: &mut String, resource: &str) -> Option<()> {

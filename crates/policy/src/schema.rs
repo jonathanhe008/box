@@ -251,6 +251,13 @@ pub(crate) fn mcp_tool_action(action: &EntityUid) -> Option<(String, String)> {
         .then(|| (namespace, action.id().unescaped().to_string()))
 }
 
+/// Whether `action` is a refinement action, the only kind an `@approve` rule may name: a per-tool
+/// MCP action, decided after `mcp:call`, or a declared service's per-operation action, decided after
+/// `http:request`. Both are spelled `<namespace>::Action::"<name>"`.
+pub(crate) fn is_refinement_action(action: &EntityUid) -> bool {
+    mcp_tool_action(action).is_some()
+}
+
 pub(crate) fn cedar_identifier(raw: &str) -> String {
     let mut identifier = String::with_capacity(raw.len() + 1);
     for character in raw.chars() {

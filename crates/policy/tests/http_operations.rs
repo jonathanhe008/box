@@ -7,12 +7,12 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use egress_gateway::{
-    EffectAttempt, EffectInterceptor, EffectOutcome, HeaderMap, JsonEnvelope, ProtocolView,
-    RequestParts,
+    ApprovalVerdict, Claim, EffectAttempt, EffectInterceptor, EffectOutcome, HeaderMap, HeldEffect,
+    JsonEnvelope, ProtocolView, RequestParts,
 };
 use policy::{
-    Decision, DecisionObserver, DenyReason, EgressPolicyInterceptor, GovernedBox, Operator, Policy,
-    PolicyEngine, Principal,
+    ApprovalState, Decision, DecisionObserver, DenyReason, EgressPolicyInterceptor, GovernedBox,
+    Operator, Policy, PolicyEngine, Principal,
 };
 
 const ACME: &str = include_str!("fixtures/acme-orders.smithy.json");
@@ -124,11 +124,42 @@ impl Fixture {
     fn send_on(
         &self,
         route: &str,
-        (method, path, query): (&str, &str, &str),
+        request: (&str, &str, &str),
         headers: &[(&str, &str)],
         body: &[u8],
         envelope: Option<&JsonEnvelope>,
     ) -> Result<(), String> {
+        self.attempt_on(
+            route,
+            request,
+            headers,
+            body,
+            envelope,
+            |attempt| match self.interceptor.intercept(attempt) {
+                Ok(permit) => {
+                    permit
+                        .record_outcome(EffectOutcome::Replied {
+                            accepted_bytes: body.len(),
+                            status: 200,
+                        })
+                        .expect("the outcome records");
+                    Ok(())
+                }
+                Err(error) => Err(error.to_string()),
+            },
+        )
+    }
+
+    /// `act` on the attempt one request to a destination of `route` is, as the gateway presents it.
+    fn attempt_on<R>(
+        &self,
+        route: &str,
+        (method, path, query): (&str, &str, &str),
+        headers: &[(&str, &str)],
+        body: &[u8],
+        envelope: Option<&JsonEnvelope>,
+        act: impl FnOnce(&EffectAttempt<'_>) -> R,
+    ) -> R {
         let headers = HeaderMap::from_pairs(
             headers
                 .iter()
@@ -160,23 +191,45 @@ impl Fixture {
             mcp_source: None,
             protocol: Some(&view),
         };
-        match self.interceptor.intercept(&attempt) {
-            Ok(permit) => {
-                permit
-                    .record_outcome(EffectOutcome::Replied {
-                        accepted_bytes: body.len(),
-                        status: 200,
-                    })
-                    .expect("the outcome records");
-                Ok(())
-            }
-            Err(error) => Err(error.to_string()),
-        }
+        act(&attempt)
     }
 
     fn target(&self, operation: &str, body: &[u8]) -> Result<(), String> {
         let target = format!("Orders.{operation}");
         self.send(&[("X-Amz-Target", &target)], body, None)
+    }
+
+    /// Claim one `X-Amz-Target` call of `operation`, as a gateway that holds calls for an approver
+    /// does.
+    fn claim_target(&self, operation: &str, body: &[u8]) -> std::io::Result<Claim> {
+        let target = format!("Orders.{operation}");
+        self.attempt_on(
+            ORDERS,
+            ("POST", "/", ""),
+            &[("X-Amz-Target", &target)],
+            body,
+            None,
+            |attempt| self.interceptor.claim(attempt),
+        )
+    }
+
+    /// The call `claim_target` holds.
+    fn held_target(&self, operation: &str, body: &[u8]) -> Box<dyn HeldEffect> {
+        match self.claim_target(operation, body) {
+            Ok(Claim::Held(held)) => held,
+            Ok(Claim::Permit(_)) => panic!("the approvable {operation} is admitted unheld"),
+            Err(error) => panic!("the approvable {operation} is refused: {error}"),
+        }
+    }
+
+    /// How many verdicts of a declared operation's action were reported.
+    fn operations_seen(&self) -> usize {
+        self.seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, _, read_only)| read_only.is_some())
+            .count()
     }
 
     fn last_operation(&self) -> (String, Decision, bool) {
@@ -1160,4 +1213,207 @@ fn check_and_run_agree_on_a_model_listed_twice_and_check_shows_its_warnings() {
         "{:?}",
         checked.warnings()
     );
+}
+
+/// The coarse grant and an approvable forbid on `CancelOrder`.
+const APPROVABLE_CANCEL: &str = r#"
+@id("egress")
+permit (principal, action == Box::Action::"http:request", resource);
+
+@id("orders.ask-cancel")
+@approve("Cancel order {context.input.body.orderId} for {context.input.body.reason}?")
+@approve_ttl("30")
+forbid (principal, action == com_example_Orders::Action::"CancelOrder", resource);
+"#;
+
+fn approved() -> ApprovalVerdict {
+    ApprovalVerdict::Approved {
+        approver: "ana".to_string(),
+    }
+}
+
+/// **An `@approve` forbid on an operation holds its call for an approver**: one ticket names the
+/// operation's action and resource and fills the question from the typed body, which holds no
+/// `@sensitive` member. The operation is reported only when the hold ends, once, and an approval
+/// admits the call.
+#[test]
+fn an_approvable_forbid_on_an_operation_holds_the_call_and_an_approval_admits_it_once() {
+    let fixture = acme(APPROVABLE_CANCEL, false);
+    let body = br#"{"orderId":"ORD-1","reason":"late","paymentToken":"tok_live_9c1e"}"#;
+    let held = fixture.held_target("CancelOrder", body);
+    let ticket = held.ticket().clone();
+    assert_eq!(
+        ticket.action,
+        r#"com_example_Orders::Action::"CancelOrder""#
+    );
+    assert_eq!(ticket.resource, "com.example#Orders/CancelOrder");
+    assert_eq!(ticket.rule_id, "orders.ask-cancel");
+    assert_eq!(ticket.question, r#"Cancel order "ORD-1" for "late"?"#);
+    assert_eq!(
+        ticket.input,
+        serde_json::json!({"body": {"orderId": "ORD-1", "reason": "late"}}),
+        "the approver reads the body the rule reads, without its sensitive member"
+    );
+    assert_eq!(ticket.ttl, std::time::Duration::from_secs(30));
+    assert_eq!(
+        fixture.operations_seen(),
+        0,
+        "a held operation is reported only when its hold ends"
+    );
+
+    let permit = held
+        .resolve(approved())
+        .expect("the approved call is admitted");
+    permit
+        .record_outcome(EffectOutcome::Replied {
+            accepted_bytes: body.len(),
+            status: 200,
+        })
+        .expect("the admitted call records");
+    assert_eq!(
+        fixture.operations_seen(),
+        1,
+        "the operation is reported once"
+    );
+    let (action, decision, read_only) = fixture.last_operation();
+    assert_eq!(action, r#"com_example_Orders::Action::"CancelOrder""#);
+    assert!(decision.is_allow(), "{decision:?}");
+    let approval = decision.approval().expect("the permit states its approval");
+    assert_eq!(approval.id, ticket.id);
+    assert_eq!(approval.state, ApprovalState::Approved);
+    assert_eq!(approval.approver.as_deref(), Some("ana"));
+    assert!(!read_only);
+
+    // An operation no rule holds is admitted unheld, and a later cancel is held again.
+    assert!(matches!(
+        fixture.claim_target("GetOrder", br#"{"orderId":"ORD-1"}"#),
+        Ok(Claim::Permit(_))
+    ));
+    assert_ne!(
+        fixture.held_target("CancelOrder", body).ticket().id,
+        ticket.id,
+        "each held call has its own ticket"
+    );
+}
+
+/// **Every ending but an approval refuses the held operation** with its own approval state, and
+/// reports it once; a hold dropped unanswered ends unavailable.
+#[test]
+fn every_other_ending_refuses_the_held_operation_with_its_state() {
+    let fixture = acme(APPROVABLE_CANCEL, false);
+    let body = br#"{"orderId":"ORD-1"}"#;
+    let refused = |fixture: &Fixture, state: ApprovalState, before: usize| {
+        assert_eq!(fixture.operations_seen(), before + 1, "{state:?}");
+        let (_, decision, _) = fixture.last_operation();
+        assert!(
+            matches!(
+                &decision,
+                Decision::Deny {
+                    reason: DenyReason::Approval(outcome),
+                    ..
+                } if outcome.state == state
+            ),
+            "{state:?}: {decision:?}"
+        );
+    };
+    for (verdict, state) in [
+        (
+            ApprovalVerdict::Rejected {
+                approver: "ana".to_string(),
+            },
+            ApprovalState::Rejected,
+        ),
+        (ApprovalVerdict::Expired, ApprovalState::Expired),
+        (ApprovalVerdict::Unavailable, ApprovalState::Unavailable),
+        (ApprovalVerdict::Abandoned, ApprovalState::Abandoned),
+    ] {
+        let before = fixture.operations_seen();
+        let refusal = fixture
+            .held_target("CancelOrder", body)
+            .resolve(verdict.clone())
+            .err()
+            .unwrap_or_else(|| panic!("{verdict:?} refuses"));
+        assert_eq!(
+            refusal.kind(),
+            std::io::ErrorKind::PermissionDenied,
+            "{verdict:?}"
+        );
+        assert!(
+            refusal.to_string().contains("per-operation gate"),
+            "{refusal}"
+        );
+        refused(&fixture, state, before);
+    }
+    let before = fixture.operations_seen();
+    drop(fixture.held_target("CancelOrder", body));
+    refused(&fixture, ApprovalState::Unavailable, before);
+}
+
+/// **Only a call every denying forbid lets an approver decide is held**: a forbid with no
+/// `@approve` beside it denies at once, a gateway that holds nothing refuses it at once, a body
+/// Box can't read is refused as unreadable rather than shown to an approver, and log-only mode
+/// holds nothing and records that it would have asked.
+#[test]
+fn an_operation_is_held_only_when_every_denying_forbid_is_approvable() {
+    let fixture = acme(
+        &[
+            APPROVABLE_CANCEL,
+            r#"
+            @id("orders.never-cancel-fraud")
+            forbid (principal, action == com_example_Orders::Action::"CancelOrder", resource)
+            when { context.input has body && context.input.body has reason &&
+                   context.input.body.reason == "fraud" };
+            "#,
+        ]
+        .concat(),
+        false,
+    );
+    let fraud = br#"{"orderId":"ORD-1","reason":"fraud"}"#;
+    let refusal = match fixture.claim_target("CancelOrder", fraud) {
+        Err(error) => error.to_string(),
+        Ok(_) => panic!("a forbid with no @approve holds nothing"),
+    };
+    assert!(refusal.contains("orders.never-cancel-fraud"), "{refusal}");
+    let (_, decision, _) = fixture.last_operation();
+    assert!(
+        matches!(
+            decision,
+            Decision::Deny {
+                reason: DenyReason::Forbidden,
+                ..
+            }
+        ),
+        "{decision:?}"
+    );
+
+    let refusal = fixture
+        .target("CancelOrder", br#"{"orderId":"ORD-1"}"#)
+        .expect_err("a gateway that holds nothing refuses the approvable call");
+    assert!(refusal.contains("requires an approval"), "{refusal}");
+
+    let unreadable = fixture.attempt_on(
+        ORDERS,
+        ("POST", "/", ""),
+        &[
+            ("X-Amz-Target", "Orders.CancelOrder"),
+            ("Content-Encoding", "gzip"),
+        ],
+        b"\x1f\x8b",
+        None,
+        |attempt| match fixture.interceptor.claim(attempt) {
+            Err(error) => error.to_string(),
+            Ok(_) => panic!("a body Box can't read is never held"),
+        },
+    );
+    assert!(unreadable.contains("body-unreadable"), "{unreadable}");
+
+    let trial = acme(APPROVABLE_CANCEL, true);
+    assert!(matches!(
+        trial.claim_target("CancelOrder", br#"{"orderId":"ORD-1"}"#),
+        Ok(Claim::Permit(_))
+    ));
+    let (_, decision, _) = trial.last_operation();
+    assert!(decision.is_allow(), "{decision:?}");
+    assert_eq!(decision.would_deny(), Some(&DenyReason::Forbidden));
+    assert!(decision.would_approve(), "{decision:?}");
 }

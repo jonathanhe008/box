@@ -315,6 +315,8 @@ interpreters are part of the code the operator must trust.
    30 seconds for every one to finish its start handshake. A required extension that does not
    stops startup here. One that is not required is stopped, and startup continues without it.
    An extension receives copies of decisions, and of the HTTP exchanges it taps, and changes none.
+   One granted `policy` adds deny-only rules, and one granted `approval` answers the remote tool
+   calls an `@approve` rule holds; the answer concludes the call's one decision.
 5. It runs the programs of the declared secret sources to read every other secret, and records
    each read. It resolves bound secrets, raises its own open-file limit, and starts the gateway
    with its own certificate authority.

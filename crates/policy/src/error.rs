@@ -49,7 +49,7 @@ pub enum PolicyError {
     #[error("policy repeats an annotation on one rule: {0}")]
     RepeatedAnnotation(String),
 
-    /// A rule's `@enforcement` has a value or a place Box refuses.
+    /// A rule's `@enforcement`, `@approve` or `@approve_ttl` has a value or a place Box refuses.
     #[error("policy uses an annotation Box refuses here: {0}")]
     AnnotationValue(String),
 

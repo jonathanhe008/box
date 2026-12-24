@@ -88,6 +88,8 @@ struct LiveAuthority {
     degraded_tools: BTreeSet<(String, String)>,
     /// Whether an authored policy is installed; with none, log-only mode lets nothing through.
     installed_policy: bool,
+    /// How many reloads replaced the authored policy, which a held call compares on its answer.
+    reloads: u64,
 }
 
 enum StagedAuthority<'a> {
@@ -135,6 +137,7 @@ impl Authority {
                 pending_tools: BTreeSet::new(),
                 degraded_tools: BTreeSet::new(),
                 installed_policy: !sources.is_empty(),
+                reloads: 0,
             }),
             warnings,
             log_only: false,
@@ -249,6 +252,7 @@ impl Authority {
                 pending_tools,
                 degraded_tools: BTreeSet::new(),
                 installed_policy: !sources.is_empty(),
+                reloads: 0,
             }),
             warnings,
             log_only: false,
@@ -332,6 +336,7 @@ impl Authority {
                 // through, so a forbid source on a box with no policy never turns a default deny
                 // into an allow.
                 live.installed_policy = !sources.is_empty();
+                live.reloads += 1;
                 drop(live);
                 *proposal_guard = Some(proposed);
                 return Ok(displaced);
@@ -387,6 +392,7 @@ impl Authority {
         if live.readiness == Readiness::Discovering {
             live.pending_tools = pending_typed_tools(&proposed);
         }
+        live.reloads += 1;
         proposed.request_schemas.clear();
         drop(live);
         *proposal_guard = Some(proposed);
@@ -903,6 +909,22 @@ impl Authority {
         request: &Request<'_>,
         identity: &ActionIdentity,
     ) -> (Decision, Option<PendingToolResponse>) {
+        let (decision, pending) =
+            self.refine_locked(live, request_schema, governed, principal, request, identity);
+        // A call that goes on to the server, or waits for an approver to let it, owes a response.
+        let pending = pending.filter(|_| decision.is_allow() || decision.requires_approval());
+        (decision, pending)
+    }
+
+    fn refine_locked(
+        &self,
+        live: &LiveAuthority,
+        request_schema: &RequestSchema,
+        governed: &GovernedBox,
+        principal: &Principal,
+        request: &Request<'_>,
+        identity: &ActionIdentity,
+    ) -> (Decision, Option<PendingToolResponse>) {
         if let ActionIdentity::McpTool { namespace, tool } = identity {
             let key = (namespace.clone(), tool.clone());
             if live.degraded_tools.contains(&key) {
@@ -942,22 +964,49 @@ impl Authority {
                     attribution,
                     resource: String::new(),
                     would_deny: Some(crate::DenyReason::Forbidden),
+                    approval: None,
                 },
                 None => Decision::Allow {
                     rule: crate::RuleId::default_deny(),
                     attribution: Vec::new(),
                     resource: String::new(),
                     would_deny: None,
+                    approval: None,
                 },
             },
             other => other,
         };
         // An explicit `forbid`, an internal fault, or an allow — enforce as decided, unless
-        // log-only mode lets a recorded `forbid` through.
-        let decision = decision.unenforced_when(self.lets_denials_through(live), pending.is_some());
-        // Only a call that goes on to the server owes a response.
-        let pending = pending.filter(|_| decision.is_allow());
+        // log-only mode lets a recorded `forbid` through; an enforced `forbid` whose rules all
+        // carry `@approve` waits for an approver.
+        let decision = decision
+            .unenforced_when(self.lets_denials_through(live), pending.is_some())
+            .awaiting_approval();
+        // Only a call that goes on to the server, now or once approved, owes a response.
+        let pending = pending.filter(|_| decision.is_allow() || decision.requires_approval());
         (decision, pending)
+    }
+
+    /// How many reloads have replaced the authored policy.
+    pub(super) fn reloads(&self) -> Option<u64> {
+        self.live.lock().ok().map(|live| live.reloads)
+    }
+
+    /// The `held` refinement verdict, decided while `reloads` reloads had run, once its approval
+    /// ended as `outcome`, under the live lock: a reload since then refuses it.
+    pub(super) fn resolve_held(
+        &self,
+        held: Decision,
+        reloads: u64,
+        mut outcome: crate::ApprovalOutcome,
+    ) -> Decision {
+        let Ok(live) = self.live.lock() else {
+            return Decision::internal_fault();
+        };
+        if live.reloads != reloads && outcome.state == crate::ApprovalState::Approved {
+            outcome.state = crate::ApprovalState::Superseded;
+        }
+        held.resolved(outcome)
     }
 
     /// Records the `::response` that one allowed per-tool `tools/call` owes.
@@ -994,6 +1043,7 @@ impl Authority {
                 pending_tools: BTreeSet::new(),
                 degraded_tools: BTreeSet::new(),
                 installed_policy: !sources.is_empty(),
+                reloads: 0,
             }),
             warnings: Vec::new(),
             log_only: false,
@@ -1023,6 +1073,7 @@ impl Authority {
                 pending_tools: BTreeSet::new(),
                 degraded_tools: BTreeSet::new(),
                 installed_policy: !sources.is_empty(),
+                reloads: 0,
             }),
             warnings: Vec::new(),
             log_only: false,

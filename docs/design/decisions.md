@@ -736,9 +736,11 @@ restriction. A capability returns `Result<Vec<Mutation>, String>`, containing ed
 never an allow. `egress-gateway` keeps no dependency on `policy` at all. Do not add a second allow
 path, and do not give a mechanism its own verdict to save a round trip.
 
-The one exception is
+The two exceptions are
 [log-only mode](#log-only-mode-turns-only-a-recorded-policy-denial-into-an-allow), where the
-engine itself lets a recorded policy denial go ahead.
+engine itself lets a recorded policy denial go ahead, and
+[an approval](#there-is-no-approval-verdict), where an `allow` answer releases, once, only the call
+an `@approve` rule held.
 
 <a id="log-only-mode-turns-only-a-recorded-policy-denial-into-an-allow"></a>
 ### Log-only mode turns only a recorded policy denial into an allow
@@ -842,6 +844,9 @@ An [enterprise extension](../user/enterprise-extension.md#policy-sources) grante
 replace named forbid-only sources at runtime. The program pushes the text; each decision still runs
 locally, in process, with no call on its path. **Cost.** The operator delegates deny-only authority
 to a program it names, so a fleet can push a deny without redeploying each box.
+
+A call an [`@approve`](#there-is-no-approval-verdict) rule holds is the one wait. It waits for an
+answer, bounded by the rule's TTL, and the decision itself still runs locally.
 
 <a id="the-engine-is-dogwood"></a>
 ### The policy language is Dogwood, a superset of Cedar
@@ -1155,13 +1160,17 @@ trusted components. The gateway cannot detect when a remote provider replays an 
 or performs extra work for it.
 
 <a id="there-is-no-approval-verdict"></a>
-### There is no approval verdict, so no rule pauses for a human
+### An approval concludes a denial the engine emitted, and fails closed
 
-`Decision` carries `Allow` and `Deny` only, so no rule can pause a request for a person. Any future
-human-review mechanism must fail closed: a timeout, a backend error, an explicit refusal, and a
-missing backend all resolve to deny. A backend may resolve only an approval the engine already
-emitted. It must never turn a deny into an allow. Until then, gate a risky action with a `forbid`
-and a second run.
+`Decision` carries `Allow` and `Deny` only. An
+[`@approve`](../user/policy.md#a-rule-that-waits-for-an-approver) rule is a `forbid` whose denial
+carries the cause `ApprovalRequired`, and the egress gateway holds that remote MCP tool call or
+declared operation's call while the [enterprise extension](../user/enterprise-extension.md#approvals)
+asks a person. Only an `allow` answer releases the held call, once, and it concludes the decision
+the engine already made, so it never turns another denial into an allow. A denial, the rule's TTL
+passing, no extension granted `approval`, the extension stopping, the client leaving, and a reload
+each deny. A stdio MCP tool call is never held. **Cost.** A held call keeps its connection while it
+waits, so the gateway holds at most a quarter of its connections.
 [Log-only mode](#log-only-mode-turns-only-a-recorded-policy-denial-into-an-allow) is not an
 approval: it is set for the engine's whole life and never pauses for a person.
 
@@ -1263,7 +1272,8 @@ loading profile needs a change inside the crate, and a public extension point ne
 consumer before it is added.
 
 `ForbidSource` and `PolicyEngine::reload_with_forbids` are public for the box crate's enterprise
-extension `policy` capability. The crate computes a source's digest, so a caller can't state a
+extension `policy` capability, and `Approvable`, `ApprovalOutcome`, and `ApprovalState` for its
+`approval` capability. The crate computes a source's digest, so a caller can't state a
 false one.
 
 <a id="the-observation-seam-is-write-only"></a>
