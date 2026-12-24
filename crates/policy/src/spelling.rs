@@ -1608,6 +1608,28 @@ fn input_read(node: &Value) -> Option<String> {
     }
 }
 
+/// What a macro-expanded rule's own conditions read of `context.input`, such as
+/// `context.input.body`, outside a history clause; `None` when they read nothing there. Judged on
+/// the rule's text alone, with no action schema. A rule whose text does not parse that way is
+/// judged on whether its text names `context.input` at all.
+pub(crate) fn input_read_of(expanded: &str) -> Option<String> {
+    let text = crate::dogwood::without_temporal(expanded);
+    match Policy::parse(None, text.as_str()) {
+        Ok(policy) => input_read(&policy.to_json().ok()?["conditions"]),
+        Err(_) => text
+            .contains("context.input")
+            .then(|| "context.input".to_string()),
+    }
+}
+
+/// A macro-expanded rule's name in a refusal: its `@id`, or its position in the bundle.
+pub(crate) fn rule_label(expanded: &str, ordinal: usize) -> String {
+    match Policy::parse(None, crate::dogwood::without_temporal(expanded).as_str()) {
+        Ok(policy) if policy.annotation("id").is_some() => rule_name(&policy),
+        _ => format!("rule {}", ordinal + 1),
+    }
+}
+
 fn is_context_input(node: &Value) -> bool {
     node.get(".").is_some_and(|access| {
         access.get("attr").and_then(Value::as_str) == Some("input")

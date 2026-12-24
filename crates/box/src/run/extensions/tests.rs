@@ -614,3 +614,56 @@ async fn the_program_receives_only_its_composed_environment() {
     names.sort_unstable();
     assert_eq!(names, ["DIR", "PATH"], "{environment}");
 }
+
+/// **The extension receives a withheld value only when it is granted `context`**: refused
+/// `context`, it never sees the value; granted it, it gets `context/needed`, and the record counts
+/// one taker.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_an_extension_granted_context_receives_a_withheld_value() {
+    for grant in [vec!["feed".to_string()], vec!["context".to_string()]] {
+        let directory = tempfile::tempdir().unwrap();
+        let script = format!(
+            "{}{INITIALIZED}cat > \"$DIR/lines\"\n",
+            initialize("[\"context\"]")
+        );
+        let Harness {
+            hub,
+            controls: records,
+            ..
+        } = hub();
+        let mut launched = launch("acme", &script, directory.path(), true);
+        launched.grant = Some(grant.clone());
+        hub.start(launched, START_DEADLINE).await.expect("started");
+        hub.withheld().withheld(
+            "inv-1",
+            &[("txn-token".to_string(), "value-7c2e".to_string())],
+        );
+        hub.stop().await;
+        let lines = std::fs::read_to_string(directory.path().join("lines")).unwrap();
+        let withheld: Vec<String> = records
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|record| {
+                attribute(record, "strands.box.control.operation").as_deref()
+                    == Some("context_withheld")
+            })
+            .filter_map(|record| attribute(record, "strands.box.control.detail"))
+            .collect();
+        if grant == ["feed"] {
+            assert!(!lines.contains("value-7c2e"), "{lines}");
+            assert_eq!(withheld, ["withheld txn-token; no extension took them"]);
+            continue;
+        }
+        let needed: Value = lines
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .find(|line| line["method"] == "context/needed")
+            .unwrap_or_else(|| panic!("no context/needed: {lines}"));
+        assert_eq!(
+            needed["params"],
+            json!({"invocation": "inv-1", "inbound": {"txn-token": "value-7c2e"}})
+        );
+        assert_eq!(withheld, ["withheld txn-token; handed to 1 extension"]);
+    }
+}

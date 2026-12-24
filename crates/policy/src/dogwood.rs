@@ -80,6 +80,8 @@ pub(crate) struct DogwoodEngine {
     source_tags: SourceTags,
     /// The forbid source of each installed rule that came from one.
     rule_sources: HashMap<PolicyToken, Arc<crate::ForbidSource>>,
+    /// Each installed log-only `forbid`'s witness, with its `@id`.
+    log_only: HashMap<PolicyToken, Option<String>>,
     request_schema: RequestSchema,
     /// Outcome events the history refused, recorded before the next decision.
     pending_outcomes: Mutex<Vec<EventBuilder>>,
@@ -108,6 +110,35 @@ impl From<ActionSchema> for RequestSchema {
 impl RequestSchema {
     pub(crate) fn declares_tool_action(&self, action: &cedar_policy::EntityUid) -> bool {
         self.tool_actions.contains(action)
+    }
+
+    /// Whether `request` passes this schema's request gate as `identity`, its tool arguments
+    /// conformed first as a decision conforms them.
+    #[cfg(feature = "egress-adapter")]
+    pub(crate) fn admits(
+        &self,
+        principal: &Principal,
+        request: &Request<'_>,
+        identity: &ActionIdentity,
+    ) -> bool {
+        let conformed = match request {
+            Request::McpCall {
+                arguments: Some(arguments),
+                ..
+            } => match identity
+                .cedar_uid()
+                .and_then(|action| self.tool_inputs.conform(&action, arguments))
+            {
+                Ok(conformed) => conformed,
+                Err(_) => return false,
+            },
+            _ => None,
+        };
+        let conformed_request = conformed
+            .as_ref()
+            .and_then(|arguments| with_arguments(ActionRequest::Request(request), arguments));
+        let request = conformed_request.as_ref().unwrap_or(request);
+        crate::schema::to_cedar_request(principal, request, identity, &self.cedar).is_ok()
     }
 
     /// Retains the selected output schema and conformed input until the reply arrives.
@@ -324,19 +355,137 @@ pub(crate) type SourceTags = HashMap<String, Vec<Option<Arc<crate::ForbidSource>
 fn rule_sources(
     engine: &DurableTemporalEngine,
     tags: &SourceTags,
+    log_only: &HashMap<PolicyToken, Option<String>>,
 ) -> HashMap<PolicyToken, Arc<crate::ForbidSource>> {
     let mut remaining = tags.clone();
     engine
         .list()
         .into_iter()
         .filter_map(|entry| {
+            let statement =
+                authored_statement(&entry.statement, log_only.contains_key(&entry.token));
             let source = remaining
-                .get_mut(&entry.statement)
+                .get_mut(&statement)
                 .and_then(|queue| (!queue.is_empty()).then(|| queue.remove(0)))
                 .flatten()?;
             Some((entry.token, source))
         })
         .collect()
+}
+
+/// The annotation that sets how one `forbid` applies.
+const ENFORCEMENT: &str = "enforcement";
+
+/// The `@enforcement` values, as `[policy] enforcement` spells them.
+const ENFORCEMENT_VALUES: [&str; 2] = ["enforce", "log_only"];
+
+/// `statement` with its effect rewritten from `from` to `to`, at the grammar's `effect` node, or
+/// `None` when its effect is not `from`.
+fn with_effect(statement: &str, from: &str, to: &str) -> Option<String> {
+    use dogwood_syntax::Rule;
+    let effect = dogwood_syntax::parse(Rule::policies, statement)
+        .ok()?
+        .flatten()
+        .find(|pair| pair.as_rule() == Rule::effect)?;
+    if effect.as_str() != from {
+        return None;
+    }
+    let span = effect.as_span();
+    Some(format!(
+        "{}{to}{}",
+        &statement[..span.start()],
+        &statement[span.end()..]
+    ))
+}
+
+/// The rule an installed `statement` stands for: a witness's `forbid`, else the statement.
+fn authored_statement(statement: &str, witness: bool) -> String {
+    witness
+        .then(|| with_effect(statement, "permit", "forbid"))
+        .flatten()
+        .unwrap_or_else(|| statement.to_string())
+}
+
+/// Each statement's effect, whether it states `@enforcement("log_only")`, and its `@id`, read
+/// from the set as Dogwood lowers it under `schema`.
+fn enforcements(
+    statements: &[String],
+    schema: &str,
+) -> Result<Vec<(cedar_policy::Effect, bool, Option<String>)>, String> {
+    if statements.is_empty() {
+        return Ok(Vec::new());
+    }
+    let service = service_schema().map_err(|error| error.to_string())?;
+    let policy_schema = PolicySchema::from_cedarschema_str(schema)
+        .map_err(|error| format!("dogwood action schema: {error}"))?;
+    let lowered = dogwood_language::ParsedPolicySet::parse(&statements.join("\n"), &service)
+        .map_err(|error| format!("dogwood parse: {error}"))?
+        .lower(&policy_schema)
+        .map_err(|error| format!("dogwood lower: {error}"))?;
+    let cedar = lowered.as_cedar();
+    let mut read = vec![None; statements.len()];
+    for rule in lowered.rules() {
+        let policy = rule
+            .cedar_policy_id
+            .parse::<cedar_policy::PolicyId>()
+            .ok()
+            .and_then(|id| cedar.policy(&id))
+            .ok_or_else(|| "a lowered rule has no Cedar policy".to_string())?;
+        let slot = read
+            .get_mut(rule.rule_index)
+            .ok_or_else(|| "a lowered rule has no statement".to_string())?;
+        *slot = Some((
+            policy.effect(),
+            policy.annotation(ENFORCEMENT) == Some("log_only"),
+            policy.annotation("id").map(str::to_string),
+        ));
+    }
+    read.into_iter()
+        .map(|rule| rule.ok_or_else(|| "a statement lowered to no rule".to_string()))
+        .collect()
+}
+
+/// The statements Box installs for `statements`: each log-only `forbid` as a witness `permit`
+/// that keeps its annotation, which the engine evaluates and Box never lets grant.
+fn installed_forms(statements: &[String], schema: &str) -> Result<Vec<String>, DurableError> {
+    let read = enforcements(statements, schema).map_err(DurableError::Rejected)?;
+    statements
+        .iter()
+        .zip(read)
+        .map(|(statement, (effect, log_only, _))| {
+            if effect == cedar_policy::Effect::Forbid && log_only {
+                with_effect(statement, "forbid", "permit").ok_or_else(|| {
+                    DurableError::Rejected("a log-only forbid has no effect to rewrite".into())
+                })
+            } else {
+                Ok(statement.clone())
+            }
+        })
+        .collect()
+}
+
+/// Each witness `engine` holds, with its `@id`.
+fn witnesses_of(
+    engine: &DurableTemporalEngine,
+) -> Result<HashMap<PolicyToken, Option<String>>, String> {
+    let entries = engine.list();
+    if entries.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let schema = engine
+        .action_schema()
+        .ok_or_else(|| "dogwood history holds rules and no action schema".to_string())?;
+    let statements: Vec<String> = entries
+        .iter()
+        .map(|entry| entry.statement.clone())
+        .collect();
+    let read = enforcements(&statements, &schema)?;
+    Ok(entries
+        .into_iter()
+        .zip(read)
+        .filter(|(_, (effect, log_only, _))| *effect == cedar_policy::Effect::Permit && *log_only)
+        .map(|(entry, (_, _, id))| (entry.token, id))
+        .collect())
 }
 
 /// Whether a rule rendered as `source`, whose annotations the renderer writes on their own lines,
@@ -405,6 +554,7 @@ impl DogwoodEngine {
                 rule_ids: rule_ids(&engine),
                 source_tags: SourceTags::new(),
                 rule_sources: HashMap::new(),
+                log_only: witnesses_of(&engine).map_err(PolicyError::Evaluation)?,
                 engine: Mutex::new(engine),
                 request_scope: Arc::new(()),
                 request_schema: effective_schema.into(),
@@ -463,6 +613,7 @@ impl DogwoodEngine {
             rule_ids: rule_ids(&engine),
             source_tags: SourceTags::new(),
             rule_sources: HashMap::new(),
+            log_only: witnesses_of(&engine).map_err(PolicyStagingError::Durable)?,
             engine: Mutex::new(engine),
             request_scope: Arc::new(()),
             request_schema,
@@ -580,14 +731,24 @@ impl DogwoodEngine {
             .lock()
             .map_err(|_| DurableError::Log("dogwood durable engine lock poisoned".to_string()))?;
         reconcile_staged_policy_set(&mut engine, canonical_policies, installed_schema)?;
+        self.log_only = match witnesses_of(&engine) {
+            Ok(log_only) => log_only,
+            Err(error) => {
+                // With no rule known, every decision a rule determines is a fault, so a witness
+                // Box can no longer tell from a permit never grants.
+                self.rule_ids = HashMap::new();
+                self.rule_sources = HashMap::new();
+                return Err(DurableError::Rejected(error));
+            }
+        };
         self.rule_ids = rule_ids(&engine);
-        self.rule_sources = rule_sources(&engine, &self.source_tags);
+        self.rule_sources = rule_sources(&engine, &self.source_tags, &self.log_only);
         drop(engine);
         self.request_schema = request_schema.into();
         Ok(())
     }
 
-    /// The canonical statement of each stored rule.
+    /// The canonical statement of each stored rule, a witness as the `forbid` it stands for.
     pub(crate) fn stored_statements(&self) -> Vec<String> {
         self.engine
             .lock()
@@ -595,10 +756,32 @@ impl DogwoodEngine {
                 engine
                     .list()
                     .into_iter()
-                    .map(|entry| entry.statement)
+                    .map(|entry| {
+                        authored_statement(
+                            &entry.statement,
+                            self.log_only.contains_key(&entry.token),
+                        )
+                    })
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    /// The name of each installed log-only rule, by its `@id` or its engine id, in installed order.
+    pub(crate) fn log_only_rules(&self) -> Vec<String> {
+        let Ok(engine) = self.engine.lock() else {
+            return Vec::new();
+        };
+        engine
+            .list()
+            .into_iter()
+            .filter_map(|entry| {
+                let id = self.log_only.get(&entry.token)?;
+                id.clone()
+                    .filter(|id| !id.is_empty())
+                    .or_else(|| self.rule_ids.get(&entry.token).map(ToString::to_string))
+            })
+            .collect()
     }
 
     /// Each MCP server namespace the stored action schema declares beyond `base`, with its fragment.
@@ -633,6 +816,7 @@ impl DogwoodEngine {
             rule_ids: rule_ids(&engine),
             source_tags: SourceTags::new(),
             rule_sources: HashMap::new(),
+            log_only: witnesses_of(&engine).map_err(PolicyError::Evaluation)?,
             engine: Mutex::new(engine),
             request_scope: Arc::new(()),
             request_schema: effective_schema.into(),
@@ -677,6 +861,7 @@ impl DogwoodEngine {
             rule_ids: rule_ids(&engine),
             source_tags: SourceTags::new(),
             rule_sources: HashMap::new(),
+            log_only: witnesses_of(&engine).map_err(PolicyError::Evaluation)?,
             engine: Mutex::new(engine),
             request_scope: Arc::new(()),
             request_schema: effective_schema.into(),
@@ -1014,13 +1199,16 @@ impl DogwoodEngine {
                     .get(&reference.token)
                     .cloned()
                     .ok_or_else(|| "dogwood determining policy is not installed".to_string())?;
-                Ok(PolicyAttribution {
-                    token: reference.token.to_string(),
-                    rule,
-                    annotation_id: reference.annotation_id().map(str::to_owned),
-                    description: reference.description().map(str::to_owned),
-                    source: self.rule_sources.get(&reference.token).cloned(),
-                })
+                Ok((
+                    self.log_only.contains_key(&reference.token),
+                    PolicyAttribution {
+                        token: reference.token.to_string(),
+                        rule,
+                        annotation_id: reference.annotation_id().map(str::to_owned),
+                        description: reference.description().map(str::to_owned),
+                        source: self.rule_sources.get(&reference.token).cloned(),
+                    },
+                ))
             })
             .collect::<Result<Vec<_>, String>>();
         let attribution = match attribution {
@@ -1039,13 +1227,21 @@ impl DogwoodEngine {
                 Some(Decision::Deny {
                     reason: DenyReason::InternalFault,
                     rule: RuleId::default_deny(),
-                    attribution,
+                    attribution: attribution.into_iter().map(|(_, policy)| policy).collect(),
                     resource: String::new(),
                 }),
                 offset,
             ));
         }
 
+        // A satisfied witness is a log-only `forbid` that would have denied; only the other
+        // determining rules can grant.
+        let (witnesses, attribution): (Vec<_>, Vec<_>) =
+            attribution.into_iter().partition(|(witness, _)| *witness);
+        let witnesses: Vec<PolicyAttribution> =
+            witnesses.into_iter().map(|(_, policy)| policy).collect();
+        let attribution: Vec<PolicyAttribution> =
+            attribution.into_iter().map(|(_, policy)| policy).collect();
         let rule = attribution
             .first()
             .map(|attribution| attribution.rule.clone())
@@ -1053,6 +1249,18 @@ impl DogwoodEngine {
 
         Ok((
             Some(match response.decision() {
+                DogwoodDecision::Allow if attribution.is_empty() => Decision::Deny {
+                    reason: DenyReason::NoMatch,
+                    rule: RuleId::default_deny(),
+                    attribution: witnesses,
+                    resource: String::new(),
+                },
+                DogwoodDecision::Allow if !witnesses.is_empty() => Decision::Allow {
+                    rule: witnesses[0].rule.clone(),
+                    attribution: witnesses,
+                    resource: String::new(),
+                    would_deny: Some(DenyReason::Forbidden),
+                },
                 DogwoodDecision::Allow => Decision::Allow {
                     rule,
                     attribution,
@@ -1403,7 +1611,7 @@ fn rule_head(rendered: &str) -> Option<String> {
 }
 
 /// A rendered rule with each `temporal { … }` expression replaced by `true`.
-fn without_temporal(rendered: &str) -> String {
+pub(crate) fn without_temporal(rendered: &str) -> String {
     const KEYWORD: &str = "temporal";
     let bytes = rendered.as_bytes();
     let mut out = String::with_capacity(rendered.len());
@@ -1587,6 +1795,7 @@ pub(crate) fn check_against(
     let lowered: LoweredPolicySet = lower(&parsed, &policy_schema)
         .map_err(|error| PolicyError::Schema(format!("dogwood lower: {error}")))?;
     refuse_shared_rule_ids(&lowered, positions)?;
+    refuse_enforcement_values(&lowered, positions)?;
     refuse_reserved_action_rules(&lowered, positions)?;
     refuse_group_predicates(&parsed, &lowered, positions)?;
     let rule_of = |cedar_policy_id: &str| rule_ref(&lowered, cedar_policy_id, positions);
@@ -1711,9 +1920,13 @@ fn refuse_providers(
 }
 
 /// What the refusal of a repeated annotation tells its author to do.
-const ONE_OF_EACH: &str = "a rule carries `@id` and `@description` at most once each, so keep one";
+const ONE_OF_EACH: &str =
+    "a rule carries each of `@id`, `@description`, and `@enforcement` at most once, so keep one";
 
-/// Refuse a bundle in which a rule carries `@id` or `@description` more than once.
+/// The annotations Box reads.
+const READ_ANNOTATIONS: [&str; 3] = ["id", "description", ENFORCEMENT];
+
+/// Refuse a bundle in which a rule carries an annotation Box reads more than once.
 fn refuse_repeated_annotations(
     parsed: &dogwood_language::ParsedPolicySet,
     positions: &[usize],
@@ -1748,11 +1961,15 @@ fn refuse_repeated_annotations(
                 parsed_rule_name(&source, id.as_deref())
             )
         };
-        let repeated: Vec<String> = [("id", ids), ("description", values("description"))]
-            .into_iter()
-            .filter(|(_, values)| values.len() > 1)
-            .map(|(key, values)| format!("`@{key}` {} times ({})", values.len(), values.join(", ")))
-            .collect();
+        let repeated: Vec<String> = [
+            ("id", ids),
+            ("description", values("description")),
+            (ENFORCEMENT, values(ENFORCEMENT)),
+        ]
+        .into_iter()
+        .filter(|(_, values)| values.len() > 1)
+        .map(|(key, values)| format!("`@{key}` {} times ({})", values.len(), values.join(", ")))
+        .collect();
         if repeated.is_empty() {
             continue;
         }
@@ -1774,10 +1991,10 @@ fn refuse_repeated_annotations(
 }
 
 /// What the refusal of an unknown annotation tells its author to do with any other note.
-const KNOWN_ANNOTATIONS: &str =
-    "Box reads only `@id` and `@description`; keep any other note as a `//` comment";
+const KNOWN_ANNOTATIONS: &str = "Box reads only `@id`, `@description`, and `@enforcement`; keep \
+                                 any other note as a `//` comment";
 
-/// Refuse a bundle in which a rule carries an annotation other than `@id` or `@description`.
+/// Refuse a bundle in which a rule carries an annotation Box does not read.
 fn refuse_unknown_annotations(
     parsed: &dogwood_language::ParsedPolicySet,
     positions: &[usize],
@@ -1796,14 +2013,14 @@ fn refuse_unknown_annotations(
         let annotations = annotations(&source);
         let names = annotations.iter().map(|(name, _)| name.as_str());
         let mut unknown: Vec<String> = Vec::new();
-        for name in names.filter(|name| !matches!(*name, "id" | "description")) {
-            // `@id` names the rule and `@description` holds its text, so only `id` in another
-            // case is taken for `@id`.
-            let known = if name.eq_ignore_ascii_case("id") {
-                "id"
-            } else {
-                "description"
-            };
+        for name in names.filter(|name| !READ_ANNOTATIONS.contains(name)) {
+            // A read name in another case is taken for that name, and any other note for
+            // `@description`, which holds a rule's text.
+            let known = READ_ANNOTATIONS
+                .iter()
+                .find(|known| name.eq_ignore_ascii_case(known))
+                .copied()
+                .unwrap_or("description");
             unknown.push(format!("`@{name}` (did you mean `@{known}`?)"));
             findings.push(
                 Finding::new(format!("{rule} carries the unknown annotation `@{name}`"))
@@ -2197,6 +2414,54 @@ fn refuse_shared_rule_ids(lowered: &LoweredPolicySet, positions: &[usize]) -> Re
 }
 
 /// Refuse a bundle in which a rule's scope is only the reserved `fs:other`.
+/// Refuse a rule whose `@enforcement` is neither `enforce` nor `log_only`, or sits on a `permit`.
+fn refuse_enforcement_values(
+    lowered: &LoweredPolicySet,
+    positions: &[usize],
+) -> Result<(), Refused> {
+    let cedar = lowered.as_cedar();
+    let mut findings = Vec::new();
+    for rule in lowered.rules() {
+        let policy_id = rule
+            .cedar_policy_id
+            .parse::<cedar_policy::PolicyId>()
+            .map_err(|error| PolicyError::Schema(format!("dogwood rule id: {error}")))?;
+        let Some(policy) = cedar.policy(&policy_id) else {
+            continue;
+        };
+        let Some(value) = policy.annotation(ENFORCEMENT) else {
+            continue;
+        };
+        let fault = if policy.effect() == cedar_policy::Effect::Permit {
+            "carries `@enforcement` on a `permit`; only a `forbid` has one".to_string()
+        } else if !ENFORCEMENT_VALUES.contains(&value) {
+            format!("carries `@enforcement({value:?})`; it is \"enforce\" or \"log_only\"")
+        } else {
+            continue;
+        };
+        let index = authored_index(positions, rule.rule_index);
+        findings.push(
+            Finding::new(format!(
+                "{} (rule {}) {fault}",
+                crate::spelling::rule_name(policy),
+                index.saturating_add(1)
+            ))
+            .with_rules(vec![RuleRef::new(
+                index,
+                policy.annotation("id").map(str::to_string),
+            )]),
+        );
+    }
+    if findings.is_empty() {
+        return Ok(());
+    }
+    let reasons = findings.iter().map(Finding::message).collect::<Vec<_>>();
+    Err(Refused::new(
+        PolicyError::AnnotationValue(reasons.join("; ")),
+        findings,
+    ))
+}
+
 fn refuse_reserved_action_rules(
     lowered: &LoweredPolicySet,
     positions: &[usize],
@@ -2370,6 +2635,7 @@ fn reconcile_staged_policy_set(
     canonical_policies: &[String],
     effective_schema: &str,
 ) -> Result<(), DurableError> {
+    let canonical_policies = &installed_forms(canonical_policies, effective_schema)?;
     let source = canonical_policies.join("\n");
     if !engine.has_policy() {
         engine
@@ -2430,7 +2696,9 @@ fn reconcile_policy_set(
                 .map(|fragment| Verb::AppendActionSchema { fragment }),
         );
     }
-    changes.extend(policy_set_changes(engine, canonical_policies));
+    let installed_policies =
+        installed_forms(canonical_policies, effective_schema).map_err(durable_history_error)?;
+    changes.extend(policy_set_changes(engine, &installed_policies));
     if !changes.is_empty() {
         engine.batch(changes).map_err(durable_history_error)?;
     }
@@ -2722,6 +2990,7 @@ fn request_fields(request: &Request<'_>) -> Vec<(&'static str, Value)> {
             body_bytes,
             intercepted,
             websocket,
+            view,
         } => http_fields(
             host,
             *port,
@@ -2729,6 +2998,7 @@ fn request_fields(request: &Request<'_>) -> Vec<(&'static str, Value)> {
             path,
             (!websocket).then(|| clamp(*body_bytes)),
             *intercepted,
+            (!websocket).then_some(view),
         ),
         Request::McpCall {
             server,
@@ -2858,6 +3128,7 @@ fn outcome_fields(outcome: &Outcome<'_>) -> Vec<(&'static str, Value)> {
             delivery,
             intercepted,
             websocket,
+            view,
             ..
         } => http_fields(
             host,
@@ -2868,6 +3139,7 @@ fn outcome_fields(outcome: &Outcome<'_>) -> Vec<(&'static str, Value)> {
             // sums this, so it must be what left the box, not what was offered.
             (!websocket).then(|| clamp(delivery.accepted_bytes())),
             *intercepted,
+            (!websocket).then_some(view),
         ),
         Outcome::ShellRun {
             command,
@@ -2976,6 +3248,7 @@ fn http_fields(
     path: &str,
     body_bytes: Option<i64>,
     intercepted: bool,
+    view: Option<&crate::HttpView<'_>>,
 ) -> Vec<(&'static str, Value)> {
     let mut fields = vec![
         (attr::HOST, Value::String(host.to_string())),
@@ -2985,6 +3258,24 @@ fn http_fields(
     ];
     fields.extend(body_bytes.map(|bytes| (attr::BODY_BYTES, Value::Int(bytes))));
     fields.push((attr::INTERCEPTED, Value::Bool(intercepted)));
+    // The same names and types `schema::context_for` writes, so a temporal rule can count one
+    // service's operations.
+    if let Some(view) = view {
+        fields.push((
+            attr::PROTOCOL,
+            Value::String(view.protocol.as_str().to_string()),
+        ));
+        if let Some(service) = view.service {
+            fields.push((attr::SERVICE, Value::String(service.to_string())));
+        }
+        if let Some(operation) = view.operation {
+            fields.push((attr::OPERATION, Value::String(operation.to_string())));
+        }
+        fields.push((
+            attr::BODY_STATE,
+            Value::String(view.body_state.as_str().to_string()),
+        ));
+    }
     fields
 }
 
@@ -4306,6 +4597,7 @@ when temporal {
             status: Some(200),
             intercepted: true,
             websocket: false,
+            view: crate::HttpView::UNKNOWN,
         }
     }
 
@@ -4318,6 +4610,7 @@ when temporal {
             body_bytes: 10,
             intercepted: true,
             websocket: false,
+            view: crate::HttpView::UNKNOWN,
         }
     }
 
@@ -4393,6 +4686,7 @@ when temporal {
                         status: Some(200),
                         intercepted: true,
                         websocket: false,
+                        view: crate::HttpView::UNKNOWN,
                     }
                 )
                 .is_err(),
@@ -4495,6 +4789,7 @@ when temporal {
             status: Some(200),
             intercepted: true,
             websocket: false,
+            view: crate::HttpView::UNKNOWN,
         };
         let request_id = permitted_http_request(&engine);
         engine
@@ -5113,5 +5408,73 @@ mod shared_lowering {
             .expect("the bundle opens");
             assert_eq!(schema_parses::take(), (2, 2), "{rules} rules");
         }
+    }
+}
+
+#[cfg(test)]
+mod witnesses {
+    use super::*;
+
+    /// **A witness differs from its `forbid` only at the effect**, found by the grammar, never by
+    /// a word elsewhere in the rule, and turns back into the same `forbid`.
+    #[test]
+    fn a_witness_rewrites_only_the_effect_and_turns_back() {
+        let expanded = expand_policy_source(
+            r#"@id("forbid permit") @description("permit; forbid (principal)")
+               @enforcement("log_only")
+               forbid(principal, action == Box::Action::"http:request", resource)
+               when { context.input.host == "forbid.example.com" };"#,
+        )
+        .expect("the rule expands");
+        let forbid = &expanded[0].source;
+        let witness = with_effect(forbid, "forbid", "permit").expect("a forbid has an effect");
+        assert_eq!(
+            witness.matches("forbid").count() + 1,
+            forbid.matches("forbid").count()
+        );
+        assert_eq!(
+            witness.matches("permit").count(),
+            forbid.matches("permit").count() + 1
+        );
+        assert!(witness.contains(r#"@description("permit; forbid (principal)")"#));
+        assert!(witness.contains(r#""forbid.example.com""#));
+        assert_eq!(authored_statement(&witness, true), *forbid);
+        assert_eq!(
+            authored_statement(&witness, false),
+            witness,
+            "only a witness turns back"
+        );
+        assert_eq!(
+            with_effect(forbid, "permit", "forbid"),
+            None,
+            "the effect is not `permit`"
+        );
+    }
+
+    /// **Only a `forbid` that states `@enforcement("log_only")` installs as a witness**, read from
+    /// the lowered Cedar policy.
+    #[test]
+    fn only_a_log_only_forbid_installs_as_a_witness() {
+        let statements: Vec<String> = expand_policy_source(
+            r#"@id("a") @enforcement("log_only") forbid(principal, action, resource);
+               @id("b") @enforcement("enforce") forbid(principal, action, resource);
+               @id("c") forbid(principal, action, resource);
+               @id("d") permit(principal, action == Box::Action::"http:request", resource);"#,
+        )
+        .expect("the rules expand")
+        .into_iter()
+        .map(|policy| policy.source)
+        .collect();
+        let installed = installed_forms(&statements, SCHEMA_SRC).expect("the rules lower");
+        let effects: Vec<bool> = installed
+            .iter()
+            .map(|statement| is_permit(statement))
+            .collect();
+        assert_eq!(effects, [true, false, false, true]);
+        assert_eq!(
+            installed[1..],
+            statements[1..],
+            "every other rule installs as written"
+        );
     }
 }

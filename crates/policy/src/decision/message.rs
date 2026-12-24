@@ -56,6 +56,10 @@ fn describe(decision: &Decision, message: &mut String) -> Option<()> {
             message,
             " [policy-pending]: The complete policy bundle is not installed.",
         ),
+        DenyReason::BodyUnreadable => append(
+            message,
+            " [body-unreadable]: A rule names this operation, and its body could not be read.",
+        ),
         DenyReason::Forbidden => {
             let mut policies: Vec<_> = attribution.iter().collect();
             policies.sort_unstable_by_key(|policy| {

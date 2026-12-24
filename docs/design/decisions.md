@@ -756,6 +756,11 @@ caller would have to handle.
 **Cost.** The policy protects nothing while the mode is on. Code that reads an `Allow` must check
 `would_deny` before treating it as a permit the policy gave.
 
+[`@enforcement("log_only")`](../user/policy.md#a-rules-enforcement) narrows the mode to one
+`forbid`. A denial that rule determines is recorded, and the request goes ahead only when the rest
+of the policy allows it; every other rule still enforces. Box installs the rule as a witness that
+never grants, so the engine is unchanged.
+
 <a id="no-connection-is-opaque-to-the-boundary"></a>
 ### The gateway terminates every connection, and copies bytes only for a decided WebSocket
 
@@ -3084,6 +3089,11 @@ identifier is never evidence of caller identity. A tool call's arguments are rec
 own record, and reach only a target that names `mcp_tool_calls`; see [MCP tool-call values reach
 only a target that asks for them](#mcp-tool-call-values-reach-only-a-target-that-asks-for-them).
 Roughly half of all decisions arrive unparented and join by `strands.box.run.id` alone.
+
+A header an HTTP-mode ingress [withholds](../user/config.md#withhold) is not correlation context.
+Box carries its value to the enterprise extension and, as a context item, to the egress routes the
+extension names, and it never reaches a record, a tap, or a decision. **Cost.** A caller's token
+leaves the box on the routes the extension names, as a credential does.
 
 <a id="the-policy-attribute-names-are-this-products-own"></a>
 ### The policy attribute names are this product's own, and the set is fixed

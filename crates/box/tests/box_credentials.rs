@@ -3176,6 +3176,299 @@ fn reserved_name_reaches_permitted_port_with_secret() {
     );
 }
 
+/// A plain-HTTP service on the operator's loopback that records the body of each request.
+struct BodyService {
+    port: u16,
+    bodies: Arc<Mutex<Vec<String>>>,
+}
+
+impl BodyService {
+    fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback service");
+        let port = listener.local_addr().expect("service addr").port();
+        let bodies = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&bodies);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let mut head = Vec::new();
+                let mut byte = [0u8; 1];
+                while !head.ends_with(b"\r\n\r\n") && stream.read(&mut byte).unwrap_or(0) == 1 {
+                    head.push(byte[0]);
+                }
+                // The gateway dials a plain-HTTP upstream before it decides the request, so a
+                // refused request leaves a connection that closes with no bytes.
+                if head.is_empty() {
+                    continue;
+                }
+                let head = String::from_utf8_lossy(&head).to_ascii_lowercase();
+                let length: usize = head
+                    .lines()
+                    .find_map(|line| line.strip_prefix("content-length:"))
+                    .and_then(|value| value.trim().parse().ok())
+                    .unwrap_or(0);
+                let mut body = vec![0u8; length];
+                let _ = stream.read_exact(&mut body);
+                recorded
+                    .lock()
+                    .expect("service lock")
+                    .push(String::from_utf8_lossy(&body).into_owned());
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                );
+            }
+        });
+        Self { port, bodies }
+    }
+}
+
+/// A workload script that POSTs `body` as JSON to the loopback service through the gateway, with
+/// no `X-Amz-Target`, and prints `label=` and the status line.
+fn json_post_to_host_loopback(port: u16, label: &str, body: &str) -> String {
+    format!(
+        r#"{gateway_client}
+exec 3<>"/dev/tcp/$gateway_host/$gateway_port"
+printf 'POST http://host.box.internal:{port}/ HTTP/1.1\r\nHost: host.box.internal:{port}\r\n%sContent-Type: application/json\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n%s' "$proxy_authorization" '{body}' >&3
+IFS= read -r status <&3; printf '{label}=%s\n' "${{status%$'\r'}}"
+exec 3<&-"#,
+        gateway_client = fixture::BASH_GATEWAY_CLIENT,
+        length = body.len()
+    )
+}
+
+/// **A declared envelope lets a rule refuse one operation of a service that names its call only
+/// in its JSON body**, in a real box: the forbidden operation is refused on the same host and path
+/// that its sibling reaches, and only on the route that declares the envelope.
+#[test]
+fn a_declared_envelope_refuses_one_operation_by_name() {
+    if !fixture::namespace_launcher_is_usable() {
+        return;
+    }
+    let service = BodyService::start();
+    // A second service on the same host, whose route declares no envelope.
+    let plain = BodyService::start();
+    let policy = format!(
+        "{}\n\
+         permit(principal, action == Box::Action::\"net:connect\", resource)\n\
+         when {{ context.input.host == \"host.box.internal\" && context.input.port == {plain} }};\n\
+         permit(principal, action == Box::Action::\"http:request\", resource)\n\
+         when {{ context.input.host == \"host.box.internal\" && context.input.port == {plain} }};\n\
+         @id(\"orders.no-cancel\")\n\
+         forbid (principal, action == Box::Action::\"http:request\", resource)\n\
+         when {{ context.input has operation && context.input.operation == \"CancelOrder\" }};\n",
+        permit_egress_to("host.box.internal", service.port),
+        plain = plain.port
+    );
+    let box_ = Request::with_config(
+        "json-envelope",
+        &policy,
+        &format!(
+            "[egress.orders]\ndestinations = [\"host.box.internal:{}\"]\n\
+             [egress.orders.envelope]\noperation = \"Operation\"\nservice = \"Service\"\n\
+             input = \"Input\"\n",
+            service.port
+        ),
+    )
+    .expect();
+    let call = |operation: &str| {
+        format!(
+            r#"{{"Operation":"com.example#{operation}","Service":"com.example#Orders","Input":{{"orderId":"ORD-1"}}}}"#
+        )
+    };
+
+    let output = workload(
+        &box_,
+        &[
+            json_post_to_host_loopback(service.port, "GetOrder", &call("GetOrder")),
+            json_post_to_host_loopback(service.port, "CancelOrder", &call("CancelOrder")),
+            json_post_to_host_loopback(plain.port, "Undeclared", &call("CancelOrder")),
+        ]
+        .join("\n"),
+    );
+    assert_ran(&output);
+    assert_eq!(
+        stdout(&output),
+        "GetOrder=HTTP/1.1 200 OK\nCancelOrder=HTTP/1.1 403 Forbidden\n\
+         Undeclared=HTTP/1.1 200 OK",
+        "the forbidden operation is refused on the same host and path, and only where an \
+         envelope is declared: {output:?}"
+    );
+    assert_eq!(
+        *service.bodies.lock().expect("service lock"),
+        [call("GetOrder")],
+        "only the permitted call reaches the service"
+    );
+    assert_eq!(
+        *plain.bodies.lock().expect("service lock"),
+        [call("CancelOrder")],
+        "a body on a route with no envelope is never read as one"
+    );
+}
+
+/// **A `[gateway] smithy_models` model types each operation of an envelope route in a real box**:
+/// a rule on one operation's action and a rule on another's typed body each refuse their call, on
+/// the same host and path that a permitted call reaches.
+#[test]
+fn a_declared_smithy_model_types_the_operations_of_an_envelope_route() {
+    if !fixture::namespace_launcher_is_usable() {
+        eprintln!("skipped: the namespace launcher is not usable on this host");
+        return;
+    }
+    let service = BodyService::start();
+    let model = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../policy/tests/fixtures/acme-orders.smithy.json"
+    );
+    let policy = format!(
+        "{}\n@id(\"orders.no-cancel\")\n\
+         forbid (principal, action == com_example_Orders::Action::\"CancelOrder\", resource);\n\
+         @id(\"orders.own-only\")\n\
+         forbid (principal, action == com_example_Orders::Action::\"GetOrder\", resource)\n\
+         when {{ context.input has body && context.input.body has orderId &&\n\
+                 context.input.body.orderId like \"ORD-OTHER-*\" }};\n",
+        permit_egress_to("host.box.internal", service.port)
+    );
+    let box_ = Request::with_config(
+        "smithy-operations",
+        &policy,
+        &format!(
+            "[gateway]\nsmithy_models = [{{ path = {model:?}, routes = [\"orders\"] }}]\n\
+             [egress.orders]\ndestinations = [\"host.box.internal:{}\"]\n\
+             [egress.orders.envelope]\noperation = \"Operation\"\nservice = \"Service\"\n\
+             input = \"Input\"\n",
+            service.port
+        ),
+    )
+    .expect();
+    let call = |operation: &str, order: &str| {
+        format!(
+            r#"{{"Operation":"com.example#{operation}","Service":"com.example#Orders","Input":{{"orderId":"{order}"}}}}"#
+        )
+    };
+
+    let output = workload(
+        &box_,
+        &[
+            json_post_to_host_loopback(service.port, "GetOrder", &call("GetOrder", "ORD-1")),
+            json_post_to_host_loopback(service.port, "CancelOrder", &call("CancelOrder", "ORD-1")),
+            json_post_to_host_loopback(service.port, "GetOther", &call("GetOrder", "ORD-OTHER-2")),
+        ]
+        .join("\n"),
+    );
+    assert_ran(&output);
+    assert_eq!(
+        stdout(&output),
+        "GetOrder=HTTP/1.1 200 OK\nCancelOrder=HTTP/1.1 403 Forbidden\n\
+         GetOther=HTTP/1.1 403 Forbidden",
+        "the forbidden operation and body are refused on the same host and path: {output:?}"
+    );
+    assert_eq!(
+        *service.bodies.lock().expect("service lock"),
+        [call("GetOrder", "ORD-1")],
+        "only the permitted call reaches the service"
+    );
+}
+
+/// A JSON POST to `path` on `host.box.internal`, presenting the route's placeholder secret, with
+/// `header` beside the request's own.
+fn post_to_host_loopback(port: u16, label: &str, path: &str, header: &str, body: &str) -> String {
+    format!(
+        r#"{gateway_client}
+exec 3<>"/dev/tcp/$gateway_host/$gateway_port"
+printf 'POST http://host.box.internal:{port}{path} HTTP/1.1\r\nHost: host.box.internal:{port}\r\n%sAuthorization: Bearer %s\r\n{header}Content-Type: application/json\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n%s' "$proxy_authorization" "${SECRET_VARIABLE}" '{body}' >&3
+IFS= read -r status <&3; printf '{label}=%s\n' "${{status%$'\r'}}"
+exec 3<&-"#,
+        gateway_client = fixture::BASH_GATEWAY_CLIENT,
+        length = body.len()
+    )
+}
+
+/// **A declared model's operations are refused by name through `X-Amz-Target` and a REST URI
+/// template in a real box**, a target or path a lenient server could read as a forbidden
+/// operation is refused too, and a `@sensitive` member reaches no record.
+#[test]
+fn a_declared_smithy_model_refuses_operations_by_target_and_template() {
+    if !fixture::namespace_launcher_is_usable() {
+        eprintln!("skipped: the namespace launcher is not usable on this host");
+        return;
+    }
+    let service = BodyService::start();
+    let models = tempfile::tempdir().expect("a directory outside the box for the model");
+    let model = models.path().join("orders.smithy.json");
+    std::fs::write(
+        &model,
+        include_str!("../../policy/tests/fixtures/acme-orders.smithy.json").replace(
+            r#""aws.protocols#awsJson1_0": {}"#,
+            r#""aws.protocols#awsJson1_0": {}, "aws.protocols#restJson1": {}"#,
+        ),
+    )
+    .expect("model written");
+    let policy = format!(
+        "{}\n@id(\"orders.no-cancel\")\n\
+         forbid (principal, action == com_example_Orders::Action::\"CancelOrder\", resource);\n",
+        permit_egress_to("host.box.internal", service.port)
+    );
+    let box_ = box_with_credentials(
+        "smithy-targets",
+        &policy,
+        &format!(
+            "[gateway]\nsmithy_models = [{{ path = {model:?}, routes = [\"orders\"] }}]\n\
+             [egress.orders]\ndestinations = [\"host.box.internal:{}\"]\n\
+             secret.ref = \"env://{SECRET_VARIABLE}\"\n",
+            service.port
+        ),
+    );
+    let token = "tok_live_e2e_5d1f";
+    let cancel = format!(r#"{{"orderId":"ORD-1","paymentToken":"{token}"}}"#);
+    let get = r#"{"orderId":"ORD-1"}"#;
+    let target = |operation: &str| format!("X-Amz-Target: {operation}\\r\\n");
+    let output = workload(
+        &box_,
+        &[
+            post_to_host_loopback(service.port, "Get", "/", &target("Orders.GetOrder"), get),
+            post_to_host_loopback(
+                service.port,
+                "Cancel",
+                "/",
+                &target("Orders.CancelOrder"),
+                &cancel,
+            ),
+            post_to_host_loopback(
+                service.port,
+                "Folded",
+                "/",
+                &target("Orders.cancelOrder"),
+                &cancel,
+            ),
+            post_to_host_loopback(service.port, "Rest", "/orders/ORD-1/cancel", "", "{}"),
+            post_to_host_loopback(service.port, "Matrix", "/orders/ORD-1/cancel;x=1", "", "{}"),
+        ]
+        .join("\n"),
+    );
+    assert_ran(&output);
+    assert_eq!(
+        stdout(&output),
+        "Get=HTTP/1.1 200 OK\nCancel=HTTP/1.1 403 Forbidden\nFolded=HTTP/1.1 403 Forbidden\n\
+         Rest=HTTP/1.1 403 Forbidden\nMatrix=HTTP/1.1 403 Forbidden",
+        "{output:?}"
+    );
+    assert_eq!(
+        *service.bodies.lock().expect("service lock"),
+        [get.to_string()],
+        "only the permitted call reaches the service"
+    );
+    let records = std::fs::read_to_string(box_.root().join("private/telemetry/records.jsonl"))
+        .expect("the run's records");
+    assert!(
+        records.contains(r#""strands.box.policy.action","value":{"stringValue":"CancelOrder"}"#),
+        "the per-operation action decided: {records}"
+    );
+    assert!(
+        !records.contains(token),
+        "no record holds the @sensitive member"
+    );
+}
+
 /// A secret on `host.box.internal` with no port is refused before the box starts, because the
 /// plain request would carry the real secret to whatever process holds the port.
 #[test]

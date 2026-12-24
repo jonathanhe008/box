@@ -781,6 +781,72 @@ pub(crate) struct EgressEntry {
     /// re-route.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) backends: Vec<EgressBackend>,
+
+    /// The body members that name the call of each JSON object request to this destination.
+    /// Absent for a destination whose bodies Box reads as no envelope.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) envelope: Option<EgressEnvelope>,
+}
+
+/// One `[egress.<name>.envelope]` table: the top-level members of a JSON object body that carry
+/// the call. Box reads a body as an envelope only on the route that declares one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct EgressEnvelope {
+    /// The member whose string value names the operation.
+    pub(crate) operation: String,
+    /// The member whose string value names the service.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) service: Option<String>,
+    /// The member that holds the operation's input.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) input: Option<String>,
+}
+
+impl EgressEnvelope {
+    /// Refuse a member name that is empty, that no JSON key could spell plainly, or that another
+    /// member of this envelope already names.
+    fn validate(&self) -> Result<(), String> {
+        let members = [
+            ("operation", Some(self.operation.as_str())),
+            ("service", self.service.as_deref()),
+            ("input", self.input.as_deref()),
+        ];
+        let mut seen: Vec<(&str, &str)> = Vec::new();
+        for (key, member) in members {
+            let Some(member) = member else {
+                continue;
+            };
+            if member.is_empty() {
+                return Err(format!(
+                    "`envelope.{key}` is empty; name a top-level body member"
+                ));
+            }
+            if member.chars().any(char::is_control) {
+                return Err(format!(
+                    "`envelope.{key}` {member:?} holds a control character, which no body member \
+                     name should"
+                ));
+            }
+            if let Some((other, _)) = seen.iter().find(|(_, named)| *named == member) {
+                return Err(format!(
+                    "`envelope.{key}` and `envelope.{other}` both name member {member:?}; each \
+                     names a different member"
+                ));
+            }
+            seen.push((key, member));
+        }
+        Ok(())
+    }
+
+    /// The gateway's form of this declaration.
+    pub(crate) fn to_gateway(&self) -> egress_gateway::JsonEnvelope {
+        egress_gateway::JsonEnvelope {
+            operation: self.operation.clone(),
+            service: self.service.clone(),
+            input: self.input.clone(),
+        }
+    }
 }
 
 /// One `[[egress.<name>.backends]]` table: a destination Box dials instead of the original.
@@ -1081,6 +1147,19 @@ impl EgressSecret {
     }
 }
 
+/// The headers the credentials of every `[egress.<name>]` route and remote MCP server place, in
+/// lowercase, which no context item may name.
+pub(crate) fn credential_placed_headers(
+    egress: &BTreeMap<String, EgressEntry>,
+    remote_mcp: &BTreeMap<String, EgressEntry>,
+) -> Vec<String> {
+    egress
+        .values()
+        .chain(remote_mcp.values())
+        .flat_map(EgressEntry::placed_headers)
+        .collect()
+}
+
 /// Where one credential lands on a request, so two credentials of one route can be told apart.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Place {
@@ -1128,6 +1207,20 @@ impl EgressEntry {
                     .iter()
                     .map(|(id, secret)| (format!("credential.{id}"), secret)),
             )
+    }
+
+    /// The headers this entry's credentials place on a request, in lowercase: a header placement's
+    /// name, and `authorization` for Basic auth and for a signature. A query placement places none.
+    pub(crate) fn placed_headers(&self) -> Vec<String> {
+        self.secrets()
+            .filter_map(|secret| match Self::placement(secret) {
+                Placement::Header { name, .. } => Some(name.to_ascii_lowercase()),
+                Placement::BasicAuth | Placement::SignedInBoundary => {
+                    Some(DEFAULT_HEADER.to_ascii_lowercase())
+                }
+                Placement::QueryParam { .. } => None,
+            })
+            .collect()
     }
 
     /// Each secret this entry names: its own, and the `auth` of each backend.
@@ -1280,6 +1373,29 @@ impl EgressEntry {
         let mut out = Vec::with_capacity(self.destinations.len());
         for destination in &self.destinations {
             out.push((self.pattern(destination)?, target.clone()));
+        }
+        Ok(out)
+    }
+
+    /// Each destination pattern of this entry, as the gateway matches a request against it.
+    pub(crate) fn destination_patterns(&self) -> Result<Vec<DestinationPattern>, BoxError> {
+        self.destinations
+            .iter()
+            .map(|destination| Ok(self.pattern(destination)?))
+            .collect()
+    }
+
+    /// The envelope this entry declares, keyed by each of its destination patterns, as the gateway
+    /// matches a request to it.
+    pub(crate) fn envelope_routes(
+        &self,
+    ) -> Result<Vec<(DestinationPattern, egress_gateway::JsonEnvelope)>, BoxError> {
+        let Some(envelope) = &self.envelope else {
+            return Ok(Vec::new());
+        };
+        let mut out = Vec::with_capacity(self.destinations.len());
+        for destination in &self.destinations {
+            out.push((self.pattern(destination)?, envelope.to_gateway()));
         }
         Ok(out)
     }
@@ -1452,6 +1568,10 @@ impl EgressEntry {
         }
         for destination in &self.destinations {
             self.validate_destination(destination)?;
+        }
+
+        if let Some(Err(reason)) = self.envelope.as_ref().map(EgressEnvelope::validate) {
+            return refuse(&reason);
         }
 
         // A backend re-routes this destination to a different host. At most one at launch, and a
@@ -1638,13 +1758,17 @@ impl EgressEntry {
 
         if self.credentials().next().is_none() {
             // No secret. A bare `http` entry with no backend declares only a destination, which
-            // policy already decides. A backend is the exception: it states where the destination
-            // re-routes, so a secretless `http` entry with a backend is complete.
-            if self.protocol == Protocol::Http && self.backends.is_empty() {
+            // policy already decides. A backend and an envelope are the exceptions: one states
+            // where the destination re-routes, and the other how its bodies name their call, so a
+            // secretless `http` entry with either is complete.
+            if self.protocol == Protocol::Http
+                && self.backends.is_empty()
+                && self.envelope.is_none()
+            {
                 return refuse(
                     "an entry with no secret declares only a destination, which policy already \
-                     decides; give it a secret, add a backend, or set protocol = \"mcp\" for a \
-                     remote MCP server",
+                     decides; give it a secret, add a backend, declare an envelope, or set \
+                     protocol = \"mcp\" for a remote MCP server",
                 );
             }
             return Ok(());
@@ -3762,6 +3886,7 @@ mod tests {
             "tools".to_string(),
             EgressEntry {
                 credential: Default::default(),
+                envelope: None,
                 destinations: vec!["mcp.test".to_string()],
                 protocol: Protocol::Mcp,
                 secret: Some(EgressSecret {
@@ -3984,6 +4109,7 @@ mod tests {
         };
         let entry = |host: &str, protocol: Protocol, item: &str| EgressEntry {
             credential: Default::default(),
+            envelope: None,
             destinations: vec![host.to_string()],
             protocol,
             secret: Some(secret(item)),
@@ -4179,6 +4305,7 @@ mod tests {
                 "tools".to_string(),
                 EgressEntry {
                     credential: Default::default(),
+                    envelope: None,
                     destinations: vec!["mcp.test".to_string()],
                     protocol: Protocol::Mcp,
                     secret: Some(EgressSecret {
@@ -4867,6 +4994,59 @@ mod tests {
         );
     }
 
+    /// The headers an entry's credentials place, which no context item may name: a named header,
+    /// `authorization` for a default or a signed placement, a backend's auth, and none for a query
+    /// placement.
+    #[test]
+    fn an_entry_names_the_headers_its_credentials_place() {
+        let entries = load(
+            r#"
+            [egress.named]
+            destinations = ["api.one.test"]
+            secret.ref = "env://TOKEN"
+            secret.header = "X-Api-Key"
+
+            [egress.bearer]
+            destinations = ["api.two.test"]
+            secret.ref = "env://TOKEN"
+
+            [egress.query]
+            destinations = ["api.three.test"]
+            secret.ref = "env://TOKEN"
+            secret.placement = "query_param"
+            secret.param = "key"
+
+            [egress.signed]
+            destinations = ["bedrock-runtime.us-west-2.amazonaws.com"]
+            secret.ref = "aws://default"
+
+            [egress.routed]
+            destinations = ["api.four.test"]
+
+            [[egress.routed.backends]]
+            url = "https://gw.example.com"
+            auth.ref = "env://TOKEN"
+            auth.header = "X-Backend-Token"
+            "#,
+        )
+        .expect("the entries load");
+        let placed = |name: &str| entries[name].placed_headers();
+        assert_eq!(placed("named"), ["x-api-key"]);
+        assert_eq!(placed("bearer"), ["authorization"]);
+        assert!(placed("query").is_empty());
+        assert_eq!(placed("signed"), ["authorization"]);
+        assert_eq!(placed("routed"), ["x-backend-token"]);
+        let remote = load(
+            "[egress.mcp]\ndestinations = [\"mcp.five.test\"]\nsecret.ref = \"env://TOKEN\"\n\
+             secret.header = \"X-Mcp-Key\"\n",
+        )
+        .expect("loads");
+        let every = credential_placed_headers(&entries, &remote);
+        for header in ["x-api-key", "x-backend-token", "x-mcp-key"] {
+            assert!(every.iter().any(|held| held == header), "{every:?}");
+        }
+    }
+
     /// The preflight's credential set is every distinct `credsd://` credential, in order — and it
     /// ignores `env://` and `aws://` sources, which name no credsd credential.
     #[test]
@@ -5493,6 +5673,125 @@ mod tests {
         assert!(target.is_tls(), "https backend dials TLS");
     }
 
+    /// **A route declares the body members that name its call**, and the gateway matches each of
+    /// its destinations to that envelope. One route carries `Operation`/`Service`/`Input`, as an
+    /// in-process tool sends them, and another JSON-RPC's `method`/`params`.
+    #[test]
+    fn an_envelope_names_the_members_of_each_destination_of_its_route() {
+        let entries = load(
+            r#"
+            [egress.orders]
+            destinations = ["orders.acme.example", "orders-eu.acme.example"]
+
+            [egress.orders.envelope]
+            operation = "Operation"
+            service = "Service"
+            input = "Input"
+
+            [egress.tasks]
+            destinations = ["tasks.acme.example/rpc"]
+
+            [egress.tasks.envelope]
+            operation = "method"
+            input = "params"
+
+            [egress.plain]
+            destinations = ["api.acme.example"]
+            secret.ref = "env://ACME_TOKEN"
+            "#,
+        )
+        .expect("valid");
+        let orders = entries["orders"].envelope_routes().expect("routes build");
+        assert_eq!(orders.len(), 2, "one route per destination");
+        for (pattern, envelope) in &orders {
+            assert!(pattern.as_written().starts_with("orders"), "{pattern:?}");
+            assert_eq!(
+                *envelope,
+                egress_gateway::JsonEnvelope {
+                    operation: "Operation".to_string(),
+                    service: Some("Service".to_string()),
+                    input: Some("Input".to_string()),
+                }
+            );
+        }
+        let tasks = entries["tasks"].envelope_routes().expect("routes build");
+        assert_eq!(
+            tasks[0].1,
+            egress_gateway::JsonEnvelope {
+                operation: "method".to_string(),
+                service: None,
+                input: Some("params".to_string()),
+            }
+        );
+        assert!(
+            entries["plain"]
+                .envelope_routes()
+                .expect("routes build")
+                .is_empty()
+        );
+    }
+
+    /// An envelope names each member once, by a name a body can spell, and names its operation;
+    /// it holds no other key, and it needs a route with a destination.
+    #[test]
+    fn an_envelope_that_names_no_member_or_one_member_twice_is_refused() {
+        let envelope = |table: &str| {
+            load(&format!(
+                "[egress.orders]\ndestinations = [\"orders.acme.example\"]\n\
+                 [egress.orders.envelope]\n{table}"
+            ))
+        };
+        for (table, says) in [
+            ("operation = \"\"", "`envelope.operation` is empty"),
+            (
+                "operation = \"Operation\"\nservice = \"\"",
+                "`envelope.service` is empty",
+            ),
+            (
+                "operation = \"Operation\"\nservice = \"Operation\"",
+                "both name member \"Operation\"",
+            ),
+            (
+                "operation = \"Operation\"\ninput = \"Operation\"",
+                "both name member \"Operation\"",
+            ),
+            (
+                "operation = \"op\"\nservice = \"svc\"\ninput = \"svc\"",
+                "both name member \"svc\"",
+            ),
+            ("operation = \"Op\\tx\"", "control character"),
+        ] {
+            let error = envelope(table).expect_err(table).to_string();
+            assert!(error.contains(says), "{table}: {error}");
+        }
+        assert!(envelope("operation = \"Operation\"").is_ok());
+
+        let parse = |text: &str| toml::from_str::<Fixture>(text).map(|_| ());
+        assert!(
+            parse(
+                "[egress.orders]\ndestinations = [\"orders.acme.example\"]\n\
+                 [egress.orders.envelope]\nservice = \"Service\""
+            )
+            .is_err(),
+            "an envelope names its operation"
+        );
+        assert!(
+            parse(
+                "[egress.orders]\ndestinations = [\"orders.acme.example\"]\n\
+                 [egress.orders.envelope]\noperation = \"Operation\"\nheaders = [\"X\"]"
+            )
+            .is_err(),
+            "an unknown key is refused"
+        );
+        let error = load(
+            "[egress.orders]\ndestinations = []\n\
+             [egress.orders.envelope]\noperation = \"Operation\"",
+        )
+        .expect_err("a route with no destination")
+        .to_string();
+        assert!(error.contains("`destinations` is empty"), "{error}");
+    }
+
     /// A backend entry names exactly one destination with an exact host: a wildcard, several
     /// destinations, or a path is refused, because the box presents the backend host on the wire.
     #[test]
@@ -5630,6 +5929,7 @@ mod tests {
             listen: "0.0.0.0:8080".to_string(),
             workload_port: 8081,
             protocol: crate::record::config::ingress::Protocol::Tcp,
+            withhold: Vec::new(),
         }];
         let check = |destination: &str, rest: &str| {
             let fixture: Fixture = toml::from_str(&format!(

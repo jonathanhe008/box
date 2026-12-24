@@ -57,7 +57,8 @@ From the top:
 - **`when { … }`** is the condition. It reads the request's `context.input` fields, and `path` is
   one of the fields `fs:read` carries.
 
-`@id` and `@description` are the only annotations a rule may carry, each at most once. [Any other
+A rule may carry `@id` and `@description`, and a `forbid` may also carry
+[`@enforcement`](#a-rules-enforcement), each at most once. [Any other
 annotation](#an-annotation-the-box-does-not-know) and [a repeated
 one](#an-annotation-written-twice-on-one-rule) refuse to load.
 
@@ -84,6 +85,10 @@ these shapes:
   being discovered. The call can be retried.
 - `because the request could not be evaluated.`: the engine hit an internal fault, and it denied
   the request.
+- `[body-unreadable]: A rule names this operation, and its body could not be read.`: a rule names
+  a [per-operation action](policy/actions.md#per-operation-actions), and the request's body is
+  coded, too large, malformed, doesn't fit the operation's input, or is sent in a protocol the
+  model's service isn't typed in. Send it uncoded and whole, in the protocol `B0504` names.
 
 A denial of an experimental [tool grammar](config.md#toolnamegrammar) action reads the same way,
 on the path of the program. The decision log names the grammar action.
@@ -505,6 +510,8 @@ Some denials still block in log-only mode, so a missing or broken policy doesn't
 - a policy that isn't installed yet (`policy_pending`);
 - a rule that fails to evaluate (`internal_fault`);
 - an MCP tool whose rule can never validate;
+- a [per-operation](policy/actions.md#per-operation-actions) request whose body Box can't read
+  while a rule names its operation (`body_unreadable`), since no rule decided it;
 - the reachable-paths floor, the sandbox, and credential isolation, which aren't policy.
 
 An action log-only mode lets through really happens, so history records its real outcome. A later
@@ -524,6 +531,37 @@ thing between the workload and your home directory, credential files, and cloud 
 gateway attaches each bound credential to a request the policy would deny. Box prints this on stderr
 at startup. Run trials only where that's acceptable, such as a disposable VM or a host with no
 credentials you care about.
+
+<a id="a-rules-enforcement"></a>
+
+## A rule's enforcement
+
+`@enforcement("log_only")` trials one `forbid` while the rest of the policy enforces:
+
+```text
+@id("trial-no-uploads") @enforcement("log_only")
+forbid (principal, action == Box::Action::"http:request", resource)
+when { context.input.method == "PUT" };
+```
+
+A denial this rule determines is recorded as a log-only one: `enforced = false`, the rule in
+`strands.box.policy.would_deny.ids`, and `first_flip` on the run's first. The request goes ahead
+only when the rest of the policy allows it: a request no `permit` allows is still denied, and the
+denial names the rule.
+
+`@enforcement` takes the values of the [box-wide setting](#log-only-mode): `"log_only"`, or
+`"enforce"`, the default. A [log-only](#log-only-mode) box lets every recorded policy denial
+through, whatever a rule states. A pending policy and a rule that fails to evaluate deny in every
+mode. A rule in an [extension's policy source](enterprise-extension.md#policy-sources) carries `@enforcement`
+the same way.
+
+The `policy_installed` record names each log-only rule in `strands.box.control.log_only.ids`, and
+an enforcing box prints them on stderr at startup (`B0218`), so a run with a log-only rule never
+reads as fully enforcing.
+
+Box installs a log-only `forbid` as a rule the engine evaluates like any other and that never
+grants. **Switching a rule between `log_only` and `enforce` changes its installed text, so its
+history starts again**: a rate cap trialled for a day counts from zero once it enforces.
 
 ## History persistence and process crashes
 
@@ -1124,7 +1162,8 @@ policy gives one @id to more than one rule: @id("project_read") is on rules 1, 2
 
 ### An annotation the box does not know
 
-The box reads `@id` and `@description` and no other annotation. A denial message written under
+The box reads `@id`, `@description`, and [`@enforcement`](#a-rules-enforcement), and no other
+annotation. A denial message written under
 another name would never reach the agent, so the load refuses the rule and names the annotation to
 write:
 
@@ -1136,19 +1175,19 @@ when { context.input.path == "~/project/package.json" };
 ```
 
 ```text
-policy uses an unknown annotation: rule @id("no_new_dependencies") (rule 1) carries the unknown annotation `@reason` (did you mean `@description`?); Box reads only `@id` and `@description`; keep any other note as a `//` comment
+policy uses an unknown annotation: rule @id("no_new_dependencies") (rule 1) carries the unknown annotation `@reason` (did you mean `@description`?); Box reads only `@id`, `@description`, and `@enforcement`; keep any other note as a `//` comment
 ```
 
-The refusal suggests `@id` for `id` written in another case, such as `@ID`, and `@description` for
-every other name. A note that is not the denial message, such as `@owner("team-a")` or a bare
+The refusal suggests a name Box reads when it's written in another case, such as `@ID`, and
+`@description` for every other name. A note that is not the denial message, such as `@owner("team-a")` or a bare
 `@reviewed`, belongs in a `//` comment: renamed to `@description` on a `forbid`, it becomes the text
 the agent reads on a denial.
 
 ### An annotation written twice on one rule
 
-A rule carries one `@id` and one `@description`. A rule that writes either twice could keep only one
-of the two values, and the author would not learn which, so the load refuses the rule and lists both
-values:
+A rule carries each annotation Box reads at most once. A rule that writes one twice could keep
+only one of the two values, and the author would not learn which, so the load refuses the rule and
+lists both values:
 
 ```text
 @id("no_secrets")
@@ -1158,11 +1197,25 @@ forbid (principal, action == Box::Action::"fs:read", resource);
 ```
 
 ```text
-policy repeats an annotation on one rule: rule @id("no_secrets") (rule 1) carries `@description` 2 times ("Secrets stay unread.", "Ask the team before you read a secret."); a rule carries `@id` and `@description` at most once each, so keep one
+policy repeats an annotation on one rule: rule @id("no_secrets") (rule 1) carries `@description` 2 times ("Secrets stay unread.", "Ask the team before you read a secret."); a rule carries each of `@id`, `@description`, and `@enforcement` at most once, so keep one
 ```
 
 A rule with two `@id` values is named by its position alone, such as `rule 2`, because neither
 value is its name.
+
+### An enforcement the box refuses
+
+`@enforcement` takes `"enforce"` or `"log_only"`, on a `forbid` only, because a log-only grant has
+no meaning that fails closed:
+
+```text
+@enforcement("log_only")
+permit (principal, action == Box::Action::"http:request", resource);
+```
+
+```text
+policy uses an annotation Box refuses here: the permit rule with no @id (rule 1) carries `@enforcement` on a `permit`; only a `forbid` has one
+```
 
 ### A rule that names only the reserved action
 

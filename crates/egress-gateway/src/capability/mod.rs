@@ -174,7 +174,7 @@ impl CapabilitySet {
         &self,
         req: &mut InterceptedRequest,
     ) -> std::result::Result<(), String> {
-        self.apply_request_edits(req, RequestMode::Unpaired)
+        self.apply_request_edits(req, RequestMode::Unpaired, Vec::new())
             .map(|_| ())
     }
 
@@ -184,13 +184,39 @@ impl CapabilitySet {
         &self,
         req: &mut InterceptedRequest,
     ) -> std::result::Result<ExchangeResponse, String> {
-        self.apply_request_edits(req, RequestMode::Paired)
+        self.apply_request_edits(req, RequestMode::Paired, Vec::new())
     }
 
+    /// Apply `context`'s edits, then the credentials' over the edited request, so a signature
+    /// covers the context headers. Both pass one fold, so a context header a credential also edits
+    /// refuses the request, and each context value is scrubbed from the response as a credential is.
+    #[cfg(feature = "tls-intercept")]
+    pub(crate) fn apply_exchange_request_with_context(
+        &self,
+        req: &mut InterceptedRequest,
+        context: crate::context::Checked,
+    ) -> std::result::Result<ExchangeResponse, String> {
+        for mutation in &context.mutations {
+            mutation.clone().apply(&mut req.headers, &mut req.target);
+        }
+        let mut response = self.apply_request_edits(req, RequestMode::Paired, context.mutations)?;
+        if !context.redactors.is_empty() {
+            // The scrub reads the response as plain bytes, as a credential's does. A credential on
+            // the same request forces the same value, so this is outside the fold.
+            req.headers
+                .set("accept-encoding", credential::IDENTITY_ENCODING);
+            response.extend(context.redactors);
+        }
+        Ok(response)
+    }
+
+    /// Apply the edits of each matching credential, folded after `applied`, the edits already made
+    /// to `req`, so an edit of a header both touch collides.
     fn apply_request_edits(
         &self,
         req: &mut InterceptedRequest,
         mode: RequestMode,
+        applied: Vec<Mutation>,
     ) -> std::result::Result<ExchangeResponse, String> {
         let mut response = ExchangeResponse::Unmatched;
         let mut advisory: Vec<String> = Vec::new();
@@ -234,7 +260,14 @@ impl CapabilitySet {
                 .collect();
             outcomes.extend(signatures);
         }
-        for mutation in fold_by_pattern(outcomes)? {
+        // The context edits already made fold with the credentials', so a header both edit
+        // collides.
+        let already = applied.len();
+        let credential_edits = fold_by_pattern(outcomes)?;
+        for mutation in fold(vec![Ok(applied), Ok(credential_edits)])?
+            .into_iter()
+            .skip(already)
+        {
             mutation.apply(&mut req.headers, &mut req.target);
         }
         if !advisory.is_empty() {

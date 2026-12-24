@@ -28,6 +28,9 @@ pub use model::{
     Destination, DestinationPattern, InjectMode, LaunchVariable, Locator, PassListRefusal,
     PassLists, PhantomCheck, RouteSpec, SecretSourceCommand,
 };
+// `Secret` is public so a value the box holds outside the vault meets the same content rule
+// (docs/design/decisions.md#an-unusable-secret-value-is-unrepresentable).
+pub use model::Secret;
 pub use opened::{Opened, Phantom, Skipped};
 pub use preflight::credsd_preflight;
 pub use redaction::ResponseRedactor;
@@ -40,14 +43,12 @@ pub use vault::Vault;
 //   `egress-proxy`'s own (live, unrelated) emitter seam.
 // - `CredentialDiagnostic` / `redact_credential_ref` — redaction happens inside the diagnostic and
 //   audit constructors; callers see a `Skipped`.
-// - `AwsSessionCredentials` / `PhantomToken` / `Secret` — resolved-material shapes that exist only
-//   between a source and the vault's own load path. `Secret` is the opaque one, and its constructor
-//   is where the content rule lives
-//   (docs/design/decisions.md#an-unusable-secret-value-is-unrepresentable).
+// - `AwsSessionCredentials` / `PhantomToken` — resolved-material shapes that exist only between a
+//   source and the vault's own load path.
 // - `sign_request` — reached through `attach_for`, never called directly by the proxy.
 pub(crate) use audit::{Emitter, RequestId, audit_resolve};
 pub(crate) use diagnostic::{CredentialDiagnostic, redact_credential_ref};
 pub(crate) use model::{
-    AwsSessionCredentials, DEFAULT_PHANTOM_PREFIX, PhantomToken, Secret, check_phantom_prefix,
+    AwsSessionCredentials, DEFAULT_PHANTOM_PREFIX, PhantomToken, check_phantom_prefix,
 };
 pub(crate) use sources::sign_request;

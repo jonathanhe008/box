@@ -172,6 +172,7 @@ is what you intended.
 | `B0215` | note | A process may register or look up these macOS Mach services, with no policy decision over their messages, and a name it registers is unavailable to host programs. | Check each name. Remove an entry from the `mach` table if the process does not register or look up that service, and keep `register` entries narrow. See [Mach services](config.md#mach-services). |
 | `B0216` | note | The box's workload runs under the process, memory, and CPU caps that `[limits]` sets. | No action. The trusted process is outside the caps. See [process and memory limits](config.md#process-and-memory-limits). |
 | `B0217` | note | An extension runs a host program outside every sandbox, or is left out because its program is not installed. | Check the program and what it is granted. See [enterprise extension](enterprise-extension.md). |
+| `B0218` | note | An enforcing box holds rules that state `@enforcement("log_only")`, so each denial they determine is recorded and the action goes ahead when the rest of the policy permits it. | Switch each rule to enforce once its trial is clean. See [a rule's enforcement](policy.md#a-rules-enforcement). |
 
 <a id="b03"></a>
 
@@ -202,6 +203,7 @@ is what you intended.
 | `B0501` | warning | A request through the egress gateway to an upstream failed. | Read the reason in the text. See [egress errors and exit codes](egress.md#errors-and-exit-codes). |
 | `B0502` | warning | A Monty fetch was refused because no egress route reaches it. | The script's Python has no network in this box, and the request was not sent. See [`fetch()`](monty.md#fetch). |
 | `B0503` | warning | A Monty fetch was refused before it was sent: its URL names a private or local address, or a scheme Box does not fetch. | The request was not sent. See the `OSError: access denied` row in [`fetch()`](monty.md#fetch). |
+| `B0504` | warning | A declared Smithy model leaves a service, an operation, or an input out, so a rule cannot read what it left out. | The text names the service, the operation when there is one, and why: a service with no protocol trait Box reads, two operations with one name, an input that does not lower, a URI template Box does not match, or a service whose bodies Box types in one of its protocols only. An operation whose input is left untyped is still its own action, with no `context.input.body`. See [per-operation actions](policy/actions.md#per-operation-actions). |
 
 <a id="b06"></a>
 
@@ -222,6 +224,7 @@ is what you intended.
 | `B0703` | warning | The agent's port did not answer a relayed caller. | Make the agent listen on its `workload_port` on `127.0.0.1` or `0.0.0.0`. See [`[[agent.ingress]]`](config.md#agentingress). |
 | `B0704` | error | An ingress listener could not be bound or relayed, so the box did not start or stopped. | Free the host address, or stop the process that already listens on the agent's port. See [`[[agent.ingress]]`](config.md#agentingress). |
 | `B0705` | warning | An HTTP ingress connection could not be read as HTTP/1.1, or switched protocols, so the rest of it is relayed as bytes alone, and until it closes no decision in the box carries an invocation id. | No action when the caller pipelines requests or speaks another protocol on purpose. Otherwise read the reason in the text. See [HTTP mode](config.md#http-mode). |
+| `B0706` | warning | An HTTP ingress connection that withholds request headers could not be read as HTTP/1.1, so the box closed it. | Read the reason in the text. Send HTTP/1.1 one request at a time to an entry that withholds headers, and wait for an upgrade's answer before sending its protocol's bytes. See [withhold](config.md#withhold). |
 
 <a id="b08"></a>
 

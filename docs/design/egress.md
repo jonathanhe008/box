@@ -190,9 +190,39 @@ HTTP and intercepted HTTPS: `/report?` reaches the origin as `/report?`, while `
 own query. Credential edits can add or remove query parameters. Removing the last parameter from
 an originally nonempty query still removes the delimiter.
 
+Policy also sees which call the request makes, because AWS JSON, Smithy RPC CBOR, AWS Query, and
+JSON envelope services send every operation to one host and path. Before any capability edits the
+request, the gateway reads each place a server could find the operation: `X-Amz-Target`, a
+`Smithy-Protocol` path, an `Action` in a form body or the query, and, only on a route that declares
+an `[egress.<name>.envelope]`, the declared members of a JSON object body. It never reads an
+envelope anywhere else, and keeps only names: a service by its shape name, an operation that is an
+identifier or a shape id. Any other text names nothing, so no body value reaches policy or a record.
+
+Reading is bounded so it fits the decision's budget. The gateway checks a body's format up to
+64 KiB, in one pass that builds no value, and reads a call name from a body up to 1 MiB. A body it
+can't read names no call from its body, and policy decides it by `body_state`. Records add the
+HMAC-SHA-256 of a named call's body under a key the box keeps private, so a reader can tell alike
+bodies apart without testing a guessed one.
+
+The gateway refuses with 400, before any decision, only a request that names two calls, because a
+server could run the one policy didn't judge. A route that declares an envelope also refuses a body
+it can't read, since there the body alone names the call, and holds that body whole.
+[The refused calls](../user/policy/actions.md#refused-calls) list each case.
+
+With a declared Smithy model, the gateway also reads a REST JSON operation by its URI template,
+and passes a typed operation's input, its `@sensitive` members still present, to the policy
+adapter, which removes them before the per-operation decision. A model is declared on routes
+(`MitmConfig::routes`), and the interceptor hands the gateway a directory already scoped to the
+request's routes, so one model's templates and names never identify a request to another host.
+On a route a model covers, a request whose call the gateway can't read for certain names the
+route's services (`ProtocolView::unread_services`), so a rule on any of their operations still
+applies.
+
 After `http:request` permits the request, the gateway opens TLS to the server. It verifies the
 server's certificate against a compiled-in set of public root certificates and the roots the host
-trusts, then forwards the request. Each connection carries one request.
+trusts, then forwards the request. The workload's connection to the gateway carries one request.
+Upstream, a request may reuse an idle connection to the same pinned address and TLS name, taken
+only after that request's own `net:connect` permit. An idle connection closes after 30 seconds.
 
 The host's roots are read once, when the gateway starts, by `rustls-native-certs`. On macOS that is
 the keychain's trusted roots, including an administrator's TLS-inspection root. On Linux it is the
@@ -302,6 +332,17 @@ hyper polls it for the workload. Each
 hand-off returns without waiting on the extension, so a slow extension drops frames and never holds
 a response. The copy is base64-encoded on the gateway's task as it is handed off, a cost the
 exchange pays whether or not the extension reads.
+
+An extension granted `context` declares the headers the box owns on its routes before the workload
+starts, and sets their values ([context items](../user/enterprise-extension.md#contextset)). The gateway asks
+its `ContextCapability` once per request, after the tap's copy, with the target the workload named
+and any backend. Its strips and sets join the credentials' edits in one fold, applied before the
+credentials compute a signature, so an `aws://` signature covers the context headers, a header both
+edit refuses the request as two credentials do, and each value is a `credentials::Secret` with its
+own response scrubber. The capability reads a snapshot and never waits on an extension. A value
+rides only TLS, or to `host.box.internal` when each matching route names it exactly with a port, as
+a credential does, and never to a backend a route re-routes to. A context edit never authorizes:
+policy decides the request as it would without it, and reads no header.
 
 One absolute upstream deadline covers request transmission and response receipt, with a default of
 300 seconds. Chunks do not reset it. A later timeout or framing error closes the unfinished response,

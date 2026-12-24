@@ -11,6 +11,8 @@ impl RuleId {
     pub const DEFAULT_DENY: &'static str = "<default-deny>";
     /// Synthetic identifier used while the complete policy bundle is pending.
     pub const POLICY_PENDING: &'static str = "<policy-pending>";
+    /// Synthetic identifier used when a rule names an operation whose body Box could not read.
+    pub const BODY_UNREADABLE: &'static str = "<body-unreadable>";
 
     /// A determining rule as the engine names it.
     pub(crate) fn from_engine(value: String) -> Self {
@@ -54,6 +56,8 @@ pub enum DenyReason {
     PolicyPending,
     /// Request construction or policy evaluation failed.
     InternalFault,
+    /// A rule names the request's declared operation, and Box could not read the operation's body.
+    BodyUnreadable,
 }
 
 /// Authorization verdict for one request.
@@ -159,7 +163,9 @@ impl Decision {
     }
 
     /// In log-only mode, a `forbid` or no-`permit` denial of a `recorded` request as `Allow` with
-    /// `would_deny`; every other verdict unchanged.
+    /// `would_deny`; a log-only rule's let-through of a request that is not `recorded` as a denial;
+    /// every other verdict unchanged. A body Box could not read still denies, as a pending or
+    /// degraded call does: no rule decided it, so there is no policy denial to record.
     #[must_use]
     pub(crate) fn unenforced_when(self, log_only: bool, recorded: bool) -> Self {
         match self {
@@ -173,6 +179,17 @@ impl Decision {
                 attribution,
                 resource,
                 would_deny: Some(reason),
+            },
+            Self::Allow {
+                rule,
+                attribution,
+                resource,
+                would_deny: Some(DenyReason::Forbidden),
+            } if !recorded => Self::Deny {
+                reason: DenyReason::Forbidden,
+                rule,
+                attribution,
+                resource,
             },
             other => other,
         }
@@ -233,11 +250,39 @@ impl Decision {
             resource: String::new(),
         }
     }
+
+    #[cfg(feature = "egress-adapter")]
+    pub(crate) fn body_unreadable() -> Self {
+        Self::Deny {
+            reason: DenyReason::BodyUnreadable,
+            rule: RuleId(RuleId::BODY_UNREADABLE.to_string()),
+            attribution: Vec::new(),
+            resource: String::new(),
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// **Log-only mode lets only a recorded policy denial through**: a body Box could not read
+    /// still denies, as a pending or faulted call does.
+    #[cfg(feature = "egress-adapter")]
+    #[test]
+    fn log_only_mode_does_not_let_an_unreadable_body_through() {
+        for denied in [
+            Decision::body_unreadable(),
+            Decision::policy_pending(),
+            Decision::internal_fault(),
+        ] {
+            assert!(
+                !denied.clone().unenforced_when(true, true).is_allow(),
+                "{denied:?}"
+            );
+        }
+        assert!(forbidden().unenforced_when(true, true).is_allow());
+    }
 
     fn forbidden() -> Decision {
         Decision::Deny {
@@ -276,6 +321,33 @@ mod tests {
                 held,
                 "a pending policy or a fault still denies"
             );
+        }
+    }
+
+    /// A log-only rule's let-through stands only for a recorded request, in either box mode.
+    #[test]
+    fn a_log_only_rules_let_through_of_an_unrecorded_request_denies() {
+        let Decision::Deny {
+            rule, attribution, ..
+        } = forbidden()
+        else {
+            panic!("forbidden() denies");
+        };
+        let let_through = Decision::Allow {
+            rule,
+            attribution,
+            resource: String::new(),
+            would_deny: Some(DenyReason::Forbidden),
+        };
+        for log_only in [false, true] {
+            assert_eq!(
+                let_through.clone().unenforced_when(log_only, true),
+                let_through,
+                "a recorded let-through stands"
+            );
+            let refused = let_through.clone().unenforced_when(log_only, false);
+            assert!(!refused.is_allow(), "an unrecorded let-through denies");
+            assert_eq!(refused.would_deny(), None);
         }
     }
 }

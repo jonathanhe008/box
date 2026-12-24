@@ -5192,6 +5192,7 @@ dependencies = [
  "chrono",
  "dogwood-language",
  "dogwood-local-engine",
+ "dogwood-syntax",
  "iso8601",
  "mcp-tools-sdk",
  "monty",

@@ -111,6 +111,15 @@ the egress gateway decides and sends as `https://` on port 443. Policy still dec
 request, on port 443, so the key grants no reach a permit does not. An entry with a scheme, a port, a
 path, a wildcard, or an IP address is a load error. See
 [upgrade plain HTTP to HTTPS](../../docs/user/egress.md#upgrade-plain-http-to-https).
+`[gateway] smithy_models` lists Smithy model files, each `{ path, routes }`: an absolute path and
+the `[egress.<route>]` entries whose destinations its operations are identified on. `run` reads
+each before the workload and declares its services into the policy engine
+(`PolicyEngine::declare_smithy_model`), so each operation is its own policy action with a typed
+body; with no MCP server to discover it then refuses a rule the models don't fit
+(`PolicyEngine::check_declared`), and `check_policy` reads the models the same way
+(`PolicyEngine::check_with_smithy_models`). The gateway gets each route's destinations as
+`MitmConfig::routes`. A model is an authority source like the policy file, and the record stores
+the list at record version 51.
 
 **`[agent]` and each `[tool.<label>]` hold the same four fields.** `[agent]` is the process the
 operator starts. A `[tool.<label>]` is a process the Shell runs for a request the policy already
@@ -125,7 +134,7 @@ Both tables hold the same four fields, and a `[tool.<label>]` also holds `gramma
 | `env` | Variables the box adds to this process's composed environment |
 | `filesystem` | The direct reach of this process's own filesystem calls |
 | `grammar` | `[tool.<label>]` only, and experimental: the tool grammar for the program the tool runs. It loads only when `[experimental-features] tool-grammars = true` |
-| `ingress` | `[agent]` only, as `[[agent.ingress]]`: up to five listeners, each an address the box listens on for callers, the agent's port it relays them to, and a `protocol` of `tcp` (bytes alone, the default) or `http` (each request also gets an invocation id); needs `ingress = true` in `[experimental-features]` |
+| `ingress` | `[agent]` only, as `[[agent.ingress]]`: up to five listeners, each an address the box listens on for callers, the agent's port it relays them to, and a `protocol` of `tcp` (bytes alone, the default) or `http` (each request also gets an invocation id), and, in `http` mode, a `withhold` list of request headers the agent never reads; needs `ingress = true` in `[experimental-features]` |
 
 `tool_grammars.rs` pins the `tool-grammars` switch, the startup refusals, and the grammar action
 that decides a spawn of a bound program.
@@ -389,7 +398,7 @@ secret.ref   = "aws://prod"
 |---|---|---|
 | `destinations` | required | One or more destinations this secret is attached at. Each is an exact host, a `*.` suffix wildcard, an explicit `:port`, and a path prefix or `/*suffix`. Not a regex. |
 | `protocol` | `http` | What the destination speaks. `mcp` makes the gateway parse JSON-RPC frames and raise `mcp:call`; `http` is an ordinary request. |
-| `secret.ref` | required unless a backend is declared | `env://NAME`, `aws://profile` (static keys), a bare `aws://` (the AWS default credential chain), `credsd://credential` (a credential the credsd daemon serves by that name), or a reference in a scheme that a `[secret-source.<scheme>]` table declares. No other scheme. See below. Beside a backend it must be `env://`, and it is phantom-only: the box provisions the placeholder and strips it, and never injects the real destination credential (the backend handles the destination's auth). |
+| `secret.ref` | required unless a backend or an envelope is declared | `env://NAME`, `aws://profile` (static keys), a bare `aws://` (the AWS default credential chain), `credsd://credential` (a credential the credsd daemon serves by that name), or a reference in a scheme that a `[secret-source.<scheme>]` table declares. No other scheme. See below. Beside a backend it must be `env://`, and it is phantom-only: the box provisions the placeholder and strips it, and never injects the real destination credential (the backend handles the destination's auth). |
 | `secret.env` | `NAME` for `env://NAME` | The workload variable that holds the phantom, or a list of variables that each hold the same phantom. Required with a declared scheme. With `env://NAME` it is optional and equals or lists `NAME`; the box reads only `NAME`. Optional with a credsd token; without it the token route needs `secret.inject = "always"`. A signed route and a backend `auth` take none. Two entries with one variable and different references are refused. |
 | `secret.required` | `true` | For a credential with a phantom: `false` maps to `PhantomCheck::Optional`, which forwards a request with no phantom without this credential and still refuses a foreign one. Refused beside `inject = "always"`. |
 | `credential` | none | A named map of credentials, `[egress.<name>.credential.<id>]`, each taking the `secret.*` keys. One route names each secret once and attaches each at its own place; at most one signs, and it signs last. Refused beside `secret` and beside a backend. |
@@ -402,6 +411,9 @@ secret.ref   = "aws://prod"
 | `secret.param` | required for `query_param` | The query-parameter name the credential is attached under. |
 | `secret.inject` | `phantom` | When the gateway attaches the real secret. `phantom` attaches it only to a request that carries the route's phantom, and refuses any other; `always` attaches it to every request to the destinations, and warns. `env://`, a declared scheme, and a credsd token only. |
 | `secret.phantom_prefix` | `strands_box_` | The literal prefix the minted phantom carries, before its random suffix. `env://`, a declared scheme, and a credsd token only, so a harness that checks its key format accepts the phantom. |
+| `envelope.operation` | — | The top-level member of a JSON object body that names the operation of each request to the destinations, read as `http:request`'s `protocol = "json-envelope"` and `operation`. Box reads no envelope on a route that declares none. The record stores a declaration at record version 50. |
+| `envelope.service` | — | The member that names the service, read as `service`. |
+| `envelope.input` | — | The member that holds the operation's input, which must be an object or an array for the body to be `parsed`. |
 
 Only a `credsd://` reference takes `secret.type`, because only its reference does not say what it
 holds. The type is fixed when the configuration loads, before the box contacts the daemon, because a

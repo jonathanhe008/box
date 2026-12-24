@@ -17,7 +17,7 @@ use crate::error::ConfigError;
 pub(crate) const PROTOCOL: &str = "box.extension.v1";
 
 /// Each capability the extension protocol defines, in the order the protocol lists them.
-pub(crate) const CAPABILITIES: [&str; 4] = ["feed", "policy", "ingress", "egress"];
+pub(crate) const CAPABILITIES: [&str; 5] = ["feed", "policy", "ingress", "egress", "context"];
 
 /// What a granted capability lets the program do, as the startup line discloses it.
 pub(crate) fn disclosed(capability: &str) -> &'static str {
@@ -26,6 +26,10 @@ pub(crate) fn disclosed(capability: &str) -> &'static str {
         "policy" => "deny policy it pushes, which stays in force after it stops",
         "ingress" => "copies of each inbound request, its headers included",
         "egress" => "copies of each outbound exchange to the hosts it names",
+        "context" => {
+            "each inbound header an ingress withholds from the agent, and headers it sets on \
+             egress requests"
+        }
         _ => "an unknown capability",
     }
 }

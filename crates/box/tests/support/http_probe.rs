@@ -6,9 +6,10 @@
 //! | `/ready` | `200 ready` |
 //! | `/echo` | `200 got <length> <sum>`: the body's length and its byte sum, sized or chunked |
 //! | `/decide` | runs `zsh -c 'cat /etc/hostname'`, a Shell call the tests' policy denies, then `200 decided` |
+//! | `/headers` | `200` with each request header it received, one `name: value` line each, names in lowercase |
 //! | `/hold` | waits until `/release` is asked, then `200 held` |
 //! | `/release` | `200 released` |
-//! | `/call?port=<port>` | a plain `GET http://host.box.internal:<port>/` through `HTTP_PROXY`, then `200 <the status line it got>` |
+//! | `/call?port=<port>[&hdr=<name>:<value>]` | a plain `GET http://host.box.internal:<port>/v1/models` through `HTTP_PROXY`, with that header when given, then `200 <the status line it got>` |
 //! | `/ws` with `Upgrade` | `101`, then each byte it reads, written back |
 //! | `/exit` | `200 bye`, then the process exits 0 |
 //!
@@ -69,6 +70,30 @@ fn serve(stream: TcpStream, gate: &Gate) -> std::io::Result<()> {
         let path = request.path.split('?').next().unwrap_or_default();
         match path {
             "/ready" => sized(&mut writer, "ready")?,
+            "/headers" => {
+                let lines: String = request
+                    .headers
+                    .iter()
+                    .map(|(name, value)| format!("{name}: {value}\n"))
+                    .collect();
+                sized(&mut writer, &lines)?;
+            }
+            "/call" => {
+                let query = request.path.split_once('?').map_or("", |(_, query)| query);
+                let parameter = |key: &str| {
+                    query.split('&').find_map(|pair| {
+                        pair.strip_prefix(key)
+                            .and_then(|rest| rest.strip_prefix('='))
+                            .map(str::to_string)
+                    })
+                };
+                let status = match parameter("port") {
+                    Some(port) => call(&port, parameter("hdr").as_deref())
+                        .unwrap_or_else(|error| format!("call failed: {error}")),
+                    None => "call failed: no port".to_string(),
+                };
+                sized(&mut writer, &status)?;
+            }
             "/echo" => {
                 let sum: u64 = request.body.iter().map(|&byte| u64::from(byte)).sum();
                 sized(&mut writer, &format!("got {} {sum}", request.body.len()))?;
@@ -80,15 +105,6 @@ fn serve(stream: TcpStream, gate: &Gate) -> std::io::Result<()> {
                     .stderr(std::process::Stdio::null())
                     .status();
                 sized(&mut writer, "decided")?;
-            }
-            "/call" => {
-                let port = request
-                    .path
-                    .split_once("?port=")
-                    .map_or("", |(_, port)| port)
-                    .to_string();
-                let status = call(&port).unwrap_or_else(|error| format!("call failed: {error}"));
-                sized(&mut writer, &status)?;
             }
             "/hold" => {
                 let (released, waiters) = &**gate;
@@ -132,17 +148,21 @@ fn serve(stream: TcpStream, gate: &Gate) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Send a plain `GET http://host.box.internal:<port>/` through the box's `HTTP_PROXY`, and answer
-/// the status line that came back.
-fn call(port: &str) -> std::io::Result<String> {
+/// Send a plain `GET http://host.box.internal:<port>/v1/models` through the box's `HTTP_PROXY`,
+/// with the `name:value` `header` when given, and answer the status line that came back.
+fn call(port: &str, header: Option<&str>) -> std::io::Result<String> {
     let proxy = std::env::var("HTTP_PROXY").map_err(|_| std::io::Error::other("no HTTP_PROXY"))?;
     let (gateway, proxy_authorization) = gateway_client::gateway_of(&proxy);
+    let extra = header
+        .and_then(|header| header.split_once(':'))
+        .map(|(name, value)| format!("{name}: {value}\r\n"))
+        .unwrap_or_default();
     let mut stream = TcpStream::connect(gateway.as_str())?;
     stream.set_read_timeout(Some(std::time::Duration::from_secs(60)))?;
     write!(
         stream,
         "GET http://host.box.internal:{port}/v1/models HTTP/1.1\r\nHost: host.box.internal:{port}\r\n\
-         {proxy_authorization}Accept: */*\r\nConnection: close\r\n\r\n"
+         {proxy_authorization}Accept: */*\r\n{extra}Connection: close\r\n\r\n"
     )?;
     stream.flush()?;
     let mut status = String::new();

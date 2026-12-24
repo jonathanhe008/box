@@ -2,7 +2,6 @@
 
 use std::borrow::Cow;
 use std::io;
-use std::net::TcpStream;
 
 use http_body_util::BodyExt;
 use zeroize::Zeroizing;
@@ -17,11 +16,13 @@ use crate::audit::Decision as AuditDecision;
 use crate::audit::EgressDecision;
 use crate::boundary::{HeaderMap, InterceptedRequest, Target};
 use crate::client::http::{RequestBody, ResponseCompletion, ResponseProgress, Upstream};
+use crate::client::pool::UpstreamSocket;
 use crate::effect::{ClaimedEffectPermit, EffectAttempt, McpFrame, McpListReply, McpSource};
 use crate::error::{ProxyError, Result};
 use crate::mcp::{
     McpTarget, McpTargetIdentity, canonicalize_mcp_frame, mcp_denial_response, normalize_path,
 };
+use crate::protocol::{ProtocolView, RequestParts};
 use crate::proxy::websocket::{self, Handshake};
 use crate::tap::Copied;
 
@@ -33,22 +34,19 @@ use crate::tap::Copied;
 /// cannot pivot.
 pub(crate) async fn forward_tls(
     (mut parsed, handshake): (http1::ParsedRequest, Handshake<websocket::Upgrade>),
-    upstream: TcpStream,
+    upstream: UpstreamSocket,
     backend: Option<&BackendDial>,
     connect: &ConnectRequest,
     state: &SharedState,
     correlation: RequestId,
     completion: &ResponseCompletion,
 ) -> Result<WorkloadResponse> {
-    // The upstream leg presents the backend host when a backend re-routes, else the original
-    // destination. A TLS backend terminates a fresh handshake to the backend's own certificate; a
-    // plaintext backend forwards without one. With no backend the client's CONNECT leg is mirrored.
-    // The TLS name is checked before any request effect.
-    let (upstream_host, upstream_tls) = match backend {
-        Some(dial) => (dial.host.as_str(), dial.tls),
-        None => (connect.host.as_str(), true),
-    };
-    let upstream = make_upstream(upstream, upstream_host, upstream_tls, state, completion)?;
+    // The upstream leg, fixed by `upstream_leg` before the dial, presents the backend host when a
+    // backend re-routes, else the original destination. A TLS backend terminates a fresh handshake
+    // to the backend's own certificate; a plaintext backend forwards without one. With no backend
+    // the client's CONNECT leg is mirrored. The TLS name is checked before any request effect.
+    let upstream_tls = upstream.key.tls_name.is_some();
+    let upstream = make_upstream(upstream, state, completion)?;
     let correlation = correlation.with_headers(&parsed.headers);
     // Pre-leg binding: the inner request must name the CONNECT authority, before any mutation.
     if let Err(error) =
@@ -83,22 +81,19 @@ pub(crate) async fn forward_tls(
     .await
 }
 
-/// Build the upstream leg: a TLS handshake to `host`'s certificate, or a plaintext forward.
+/// Build the upstream leg: TLS to the certificate of the socket's TLS name, or a plaintext forward.
 fn make_upstream<'a>(
-    socket: TcpStream,
-    host: &str,
-    tls: bool,
+    socket: UpstreamSocket,
     state: &SharedState,
     completion: &'a ResponseCompletion,
 ) -> Result<Upstream<'a>> {
-    let server_name = if tls {
-        Some(
-            rustls::pki_types::ServerName::try_from(host.to_string()).map_err(|_| {
+    let server_name = match &socket.key.tls_name {
+        Some(host) => Some(
+            rustls::pki_types::ServerName::try_from(host.clone()).map_err(|_| {
                 ProxyError::UpstreamConnect(format!("invalid upstream host {host}"))
             })?,
-        )
-    } else {
-        None
+        ),
+        None => None,
     };
     Ok(Upstream::new(socket, server_name, state, completion))
 }
@@ -112,6 +107,16 @@ fn backend_host_header(dial: &BackendDial) -> String {
     } else {
         format!("{}:{}", dial.host, dial.port)
     }
+}
+
+/// Whether `route` names the reserved loopback host exactly, with an explicit port.
+fn names_host_loopback_with_a_port(route: &credentials::DestinationPattern) -> bool {
+    let written = route.as_written();
+    let authority = written.split('/').next().unwrap_or_default();
+    authority
+        .strip_prefix(super::HOST_LOOPBACK_NAME)
+        .and_then(|rest| rest.strip_prefix(':'))
+        .is_some_and(|port| !port.is_empty())
 }
 
 /// Run the request and response legs, and return the response for the workload. `revalidate`
@@ -212,13 +217,16 @@ async fn run_l7_legs(
         ));
     }
 
+    let envelope = state.envelope_for(&req.target.as_destination());
     // A body over the read limit streams only when nothing before the upstream needs it whole: a
-    // credential (a SigV4 route hashes the payload), a backend re-route (which may sign it), and an
-    // MCP server (whose frame is classified) all read `req.body`, so each keeps the limit. A
-    // WebSocket handshake with a body never reaches here: the handshake check above refuses it.
+    // credential (a SigV4 route hashes the payload), a backend re-route (which may sign it), an
+    // MCP server (whose frame is classified), and a declared envelope (whose body names the
+    // operation) all read `req.body`, so each keeps the limit. A WebSocket handshake with a body
+    // never reaches here: the handshake check above refuses it.
     if let Some(streamed) = &streamed
         && let Some(reason) = unstreamable(
             mcp,
+            envelope.is_some(),
             backend.is_some(),
             state.controls.matches_any(&req.target.as_destination()),
         )
@@ -230,6 +238,45 @@ async fn run_l7_legs(
                 streamed.len, state.config.response_limits.max_body_bytes
             )
             .as_bytes(),
+        ));
+    }
+    // The protocol view reads the request as the workload sent it, before any capability attaches
+    // a credential, so it never holds an injected header or body value. A WebSocket handshake
+    // names no operation.
+    let protocol_view = (!websocket).then(|| {
+        let routes = state.routes_for(&req.target.as_destination());
+        let directory = state.effect_interceptor.operations(&routes);
+        let view = ProtocolView::classify_declared(
+            RequestParts {
+                method: &method,
+                path: &workload_path,
+                query: &req.target.query,
+                headers: &req.headers,
+                body: &req.body,
+                unread_body: streamed.is_some(),
+            },
+            envelope,
+            directory.as_deref(),
+        );
+        // The digest is keyed, so a record names which bodies are alike without letting a reader
+        // test a guessed body against it. Only a named call's body, up to the bound the view reads
+        // a name from, is digested.
+        match &state.config.body_digest_key {
+            Some(key)
+                if view.operation().is_some()
+                    && !req.body.is_empty()
+                    && req.body.len() <= crate::protocol::MAX_NAMED_BODY_BYTES =>
+            {
+                view.with_body_digest(key.digest(&req.body))
+            }
+            _ => view,
+        }
+    });
+    // A request that names its operation two ways could be judged as one and served as the other.
+    if let Some(reason) = protocol_view.as_ref().and_then(ProtocolView::ambiguity) {
+        return Ok(refuse(
+            &format!("protocol framing refused: {reason}"),
+            WorkloadResponse::refusal(400, b"ambiguous protocol framing"),
         ));
     }
     // Before any capability edits the request, so the copy holds what the workload sent and never
@@ -250,7 +297,59 @@ async fn run_l7_legs(
         };
         (copied, path)
     });
-    let mut response_checks = match state.controls.apply_exchange_request(&mut req) {
+    // The box's context headers, read after the tap's copy, so no copy holds a value, and applied
+    // with the credentials' edits, before the credentials compute a signature over them.
+    let rerouted = backend.map(|dial| {
+        let mut target = Target::new(dial.host.as_str(), dial.port);
+        target.path = format!("{}{}", dial.path_prefix, req.target.path);
+        target
+    });
+    let context = match state.config.context.as_deref() {
+        None => None,
+        Some(context) => {
+            match crate::context::context_edits(context, &req.target, rerouted.as_ref()) {
+                Ok(checked) => Some(checked),
+                Err(reason) => {
+                    return Ok(refuse(
+                        &reason,
+                        WorkloadResponse::refusal(403, b"blocked by egress context"),
+                    ));
+                }
+            }
+        }
+    };
+    if let Some(checked) = context.as_ref().filter(|checked| checked.sets_any()) {
+        // A re-route sends the request to a party the context route does not name. The capability
+        // is told of the backend and refuses first; this holds whatever a capability answers.
+        if backend.is_some() {
+            return Ok(refuse(
+                "context refused: the destination is re-routed to a backend, and a context value \
+                 goes only to the destination its route names",
+                WorkloadResponse::refusal(403, b"context not permitted on a re-routed request"),
+            ));
+        }
+        // A value rides only TLS. The one exception is the credentials': the reserved loopback
+        // name, mapped to loopback, when each matching route names it exactly, with a port
+        // (docs/design/decisions.md#a-secret-rides-only-tls).
+        let stays_on_host_loopback = state.is_mapped_host_loopback(&connect.host, backend)
+            && !checked.routes.is_empty()
+            && checked.routes.iter().all(names_host_loopback_with_a_port);
+        if !upstream_tls && !stays_on_host_loopback {
+            return Ok(refuse(
+                "context refused: a context header would leave on a plaintext request; a context \
+                 value must ride TLS",
+                WorkloadResponse::refusal(403, b"context not permitted on a plaintext request"),
+            ));
+        }
+    }
+    let context_note = context.as_ref().and_then(|checked| checked.note.clone());
+    let applied = match context {
+        Some(checked) => state
+            .controls
+            .apply_exchange_request_with_context(&mut req, checked),
+        None => state.controls.apply_exchange_request(&mut req),
+    };
+    let mut response_checks = match applied {
         Ok(response_checks) => response_checks,
         Err(reason) => {
             return Ok(refuse(
@@ -263,9 +362,14 @@ async fn run_l7_legs(
     let tapped = tapped.map(|(copied, path)| (copied.without_edited(&req.headers), path));
 
     // A capability may annotate this allow — an advisory credential injection records that a secret
-    // was attached against an absent or unrecognised placeholder. Journalled on the allow decision
-    // below, so the injection is reconstructable (destination, reason, and requester correlation).
-    let allow_reason = req.advisory_note.take().unwrap_or_default();
+    // was attached against an absent or unrecognised placeholder, and a context header names the
+    // item it came from. Journalled on the allow decision below, so the injection is
+    // reconstructable (destination, reason, and requester correlation).
+    let allow_reason = [req.advisory_note.take(), context_note]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join("; ");
 
     // Serialize the fully mutated request before claiming its effect permit.
     // The target the upstream receives. A backend may prepend a path prefix, so the agent's
@@ -423,6 +527,7 @@ async fn run_l7_legs(
         body_bytes: body_bytes(forwarded_body.len()),
         intercepted,
         websocket,
+        protocol: protocol_view.as_ref(),
         mcp: mcp_target.as_ref().map(|(server, target)| {
             let server = *server;
             match &target.identity {
@@ -616,7 +721,7 @@ async fn run_l7_legs(
 /// [`MitmConfig::upgrade_http`](super::MitmConfig::upgrade_http), whose upstream leg speaks TLS.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn forward_plain(
-    upstream: TcpStream,
+    upstream: UpstreamSocket,
     backend: Option<&BackendDial>,
     connect: &ConnectRequest,
     parsed: http1::ParsedRequest,
@@ -626,8 +731,9 @@ pub(crate) async fn forward_plain(
     correlation: RequestId,
     completion: &ResponseCompletion,
 ) -> Result<WorkloadResponse> {
-    let (upstream_host, upstream_tls) = plain_upstream_leg(backend, &connect.host, upgraded);
-    let upstream = make_upstream(upstream, upstream_host, upstream_tls, state, completion)?;
+    // `upstream_leg(backend, host, upgraded)` fixed the leg before the dial.
+    let upstream_tls = upstream.key.tls_name.is_some();
+    let upstream = make_upstream(upstream, state, completion)?;
     let originally_empty_query = has_empty_query(&origin_target);
     let streamed = parsed.streamed;
     let parsed = http1::ParsedRequest {
@@ -662,17 +768,18 @@ pub(crate) async fn forward_plain(
     .await
 }
 
-/// The host a plain-HTTP request's upstream leg presents, and whether that leg speaks TLS. A backend
-/// decides both. Without one, an upgraded request speaks TLS to its own host, checked against the
-/// gateway's upstream roots, and any other request forwards over plaintext.
-fn plain_upstream_leg<'a>(
+/// The host an upstream leg presents, and whether that leg speaks TLS. A backend decides both.
+/// Without one, the leg goes to the request's own host, over TLS when `tls_without_backend` (a
+/// CONNECT tunnel, or an upgraded plain request), checked against the gateway's upstream roots, and
+/// otherwise over plaintext.
+pub(crate) fn upstream_leg<'a>(
     backend: Option<&'a BackendDial>,
     host: &'a str,
-    upgraded: bool,
+    tls_without_backend: bool,
 ) -> (&'a str, bool) {
     match backend {
         Some(dial) => (dial.host.as_str(), dial.tls),
-        None => (host, upgraded),
+        None => (host, tls_without_backend),
     }
 }
 
@@ -696,9 +803,16 @@ fn plain_host_header(connect: &ConnectRequest, upgraded: bool) -> String {
 }
 
 /// Why a body over the read limit cannot stream to this destination, or `None` when it can.
-fn unstreamable(mcp: bool, backend: bool, credential: bool) -> Option<&'static str> {
+fn unstreamable(
+    mcp: bool,
+    envelope: bool,
+    backend: bool,
+    credential: bool,
+) -> Option<&'static str> {
     if mcp {
         Some("for an MCP server, whose frames the gateway reads whole")
+    } else if envelope {
+        Some("for a route that declares a JSON envelope, whose body names the operation")
     } else if backend {
         Some("for a re-routed destination, which may sign the body")
     } else if credential {
@@ -1109,6 +1223,31 @@ fn validate_request_binding(
 mod tests {
     use super::*;
 
+    /// **A context value rides plaintext only on a route that names the host loopback exactly,
+    /// with a port**: no wildcard, no portless route, and no other host.
+    #[test]
+    fn only_an_exact_host_loopback_route_with_a_port_takes_plaintext() {
+        let route = |text: &str| credentials::DestinationPattern::parse(text).unwrap();
+        assert!(names_host_loopback_with_a_port(&route(
+            "host.box.internal:8080"
+        )));
+        assert!(names_host_loopback_with_a_port(&route(
+            "host.box.internal:8080/v1/"
+        )));
+        for refused in [
+            "host.box.internal",
+            "host.box.internal/v1/",
+            "*.box.internal:8080",
+            "other.box.internal:8080",
+            "host.box.internal.example:8080",
+        ] {
+            assert!(
+                !names_host_loopback_with_a_port(&route(refused)),
+                "{refused}"
+            );
+        }
+    }
+
     #[test]
     fn catalog_endpoint_identity_separates_scheme_authority_path_and_query() {
         let connection = connect("tools.example", 443);
@@ -1204,11 +1343,11 @@ mod tests {
     #[test]
     fn an_upgraded_plain_request_speaks_tls_to_its_own_host() {
         assert_eq!(
-            plain_upstream_leg(None, "static.rust-lang.org", true),
+            upstream_leg(None, "static.rust-lang.org", true),
             ("static.rust-lang.org", true)
         );
         assert_eq!(
-            plain_upstream_leg(None, "example.com", false),
+            upstream_leg(None, "example.com", false),
             ("example.com", false),
             "a request that is not upgraded forwards over plaintext, as before"
         );
@@ -1219,7 +1358,7 @@ mod tests {
             path_prefix: String::new(),
         };
         assert_eq!(
-            plain_upstream_leg(Some(&dial), "static.rust-lang.org", true),
+            upstream_leg(Some(&dial), "static.rust-lang.org", true),
             ("gw.example.com", false),
             "a backend of the upgraded destination decides the leg, as for a CONNECT to it"
         );

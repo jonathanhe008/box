@@ -406,9 +406,9 @@ fn method_anticipates_body(method: &str) -> bool {
 /// A head-buffer capacity that the write cannot exceed, so `out` allocates **once**.
 fn estimate_head_capacity(headers: &HeaderMap, caller_overhead: usize) -> usize {
     let headers_bytes: usize = headers.iter().map(|(n, v)| n.len() + v.len() + 4).sum();
-    // `Connection: close\r\n` is 19; `Content-Length: \r\n\r\n` is 20 framing bytes plus at most 20
-    // digits for a `u64`-sized length. 8 bytes of slack absorbs a future single-header addition.
-    headers_bytes + caller_overhead + 19 + 20 + 20 + 8
+    // `Content-Length: \r\n\r\n` is 20 framing bytes plus at most 20 digits for a `u64`-sized
+    // length. 8 bytes of slack absorb a future header addition.
+    headers_bytes + caller_overhead + 20 + 20 + 8
 }
 
 /// The request line's contribution to [`estimate_head_capacity`]:
@@ -444,11 +444,11 @@ pub(super) fn write_request(
         }
         push_header_line(&mut out, name, value);
     }
-    out.push_str(if websocket {
-        "Upgrade: websocket\r\nConnection: Upgrade\r\n"
-    } else {
-        "Connection: close\r\n"
-    });
+    // HTTP/1.1 keeps the connection open by default, so a later request can reuse it; only a
+    // WebSocket handshake names its connection's purpose.
+    if websocket {
+        out.push_str("Upgrade: websocket\r\nConnection: Upgrade\r\n");
+    }
     write_content_length_and_terminator(&mut out, method, body_len);
     Ok(out)
 }
@@ -716,7 +716,6 @@ mod tests {
             for (name, value) in headers.iter() {
                 push_header_line(&mut out, name, value);
             }
-            out.push_str("Connection: close\r\n");
             write_content_length_and_terminator(&mut out, method, usize::MAX);
 
             assert!(
@@ -776,7 +775,10 @@ mod tests {
         ] {
             assert!(!wire.contains(removed), "{removed} survived: {wire}");
         }
-        assert_eq!(wire.matches("connection: close\r\n").count(), 1);
+        assert!(
+            !wire.contains("connection:"),
+            "the upstream connection stays persistent: {wire}"
+        );
         assert!(!wire.contains("keep-alive, x-remove"));
         assert!(wire.contains("x-end-to-end: keep\r\n"));
         assert!(wire.contains("content-length: 4\r\n"));
