@@ -82,7 +82,9 @@ impl Drop for TraceUpstream {
 
 fn serve(mut stream: TcpStream) -> io::Result<Option<ReceivedRequest>> {
     stream.set_nonblocking(false)?;
-    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+    // Long enough that a connection the gateway opens before it holds a call for an approver can
+    // still carry that call, so a test sees a request sent late.
+    stream.set_read_timeout(Some(Duration::from_secs(20)))?;
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
     let mut head = Vec::new();
     let mut byte = [0; 1];

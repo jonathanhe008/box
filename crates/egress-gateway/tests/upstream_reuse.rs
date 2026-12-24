@@ -10,7 +10,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use egress_gateway::{
-    CapabilitySet, EffectAttempt, EffectInterceptor, EffectOutcome, EffectPermit, MitmConfig,
+    ApprovalGate, ApprovalTicket, ApprovalVerdict, ApprovalWait, CapabilitySet, Claim,
+    EffectAttempt, EffectInterceptor, EffectOutcome, EffectPermit, HeldEffect, MitmConfig,
     MitmHandle, MitmInterceptor,
 };
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
@@ -27,16 +28,19 @@ enum Ending {
     SaysClose,
     /// Answer as if keeping the connection, then close it anyway.
     ClosesSilently,
+    /// Keep the connection, but close it once no request arrives for this long.
+    ClosesWhenIdle(Duration),
 }
 
 /// A TLS upstream that counts the connections it accepts, the requests it reads, and the
-/// connections its peer closed.
+/// connections its peer closed, and keeps the path of each request it reads.
 struct CountingUpstream {
     port: u16,
     ca_pem: String,
     connections: Arc<AtomicUsize>,
     requests: Arc<AtomicUsize>,
     closed_by_peer: Arc<AtomicUsize>,
+    paths: Arc<Mutex<Vec<String>>>,
 }
 
 impl CountingUpstream {
@@ -61,17 +65,26 @@ impl CountingUpstream {
             Arc::new(AtomicUsize::new(0)),
             Arc::new(AtomicUsize::new(0)),
         );
+        let paths = Arc::new(Mutex::new(Vec::new()));
         let counters = (
             connections.clone(),
             requests.clone(),
             closed_by_peer.clone(),
+            paths.clone(),
         );
         std::thread::spawn(move || {
             for tcp in listener.incoming() {
                 let Ok(tcp) = tcp else { continue };
                 counters.0.fetch_add(1, Ordering::SeqCst);
-                let (config, requests, closed) =
-                    (config.clone(), counters.1.clone(), counters.2.clone());
+                let (config, requests, closed, paths) = (
+                    config.clone(),
+                    counters.1.clone(),
+                    counters.2.clone(),
+                    counters.3.clone(),
+                );
+                if let Ending::ClosesWhenIdle(idle) = ending {
+                    tcp.set_read_timeout(Some(idle)).unwrap();
+                }
                 std::thread::spawn(move || {
                     let mut tls = StreamOwned::new(ServerConnection::new(config).unwrap(), tcp);
                     loop {
@@ -81,6 +94,7 @@ impl CountingUpstream {
                         };
                         requests.fetch_add(1, Ordering::SeqCst);
                         let path = head.split_whitespace().nth(1).unwrap_or("").to_string();
+                        paths.lock().unwrap().push(path.clone());
                         let close = matches!(ending, Ending::SaysClose);
                         let response = format!(
                             "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n{}\r\n{path}",
@@ -90,7 +104,7 @@ impl CountingUpstream {
                         if tls.write_all(response.as_bytes()).is_err() || tls.flush().is_err() {
                             return;
                         }
-                        if !matches!(ending, Ending::KeepAlive) {
+                        if !matches!(ending, Ending::KeepAlive | Ending::ClosesWhenIdle(_)) {
                             return;
                         }
                     }
@@ -103,6 +117,7 @@ impl CountingUpstream {
             connections,
             requests,
             closed_by_peer,
+            paths,
         }
     }
 
@@ -131,13 +146,50 @@ fn read_head<S: Read>(stream: &mut S) -> Option<String> {
 }
 
 /// A policy that permits everything except what a test switches off, and records each decision
-/// and each connect outcome.
+/// and each connect outcome. A request to the held path waits for an approver who allows it after
+/// the given delay.
 #[derive(Default)]
 struct Recording {
     decisions: Mutex<Vec<&'static str>>,
     connect_outcomes: Arc<Mutex<Vec<EffectOutcome>>>,
     refuse_connect: AtomicBool,
     refused_path: Mutex<Option<&'static str>>,
+    held: Mutex<Option<(&'static str, Duration)>>,
+    holds: AtomicUsize,
+}
+
+/// One held request, allowed by any approval.
+struct HeldRequest(ApprovalTicket);
+
+impl HeldEffect for HeldRequest {
+    fn ticket(&self) -> &ApprovalTicket {
+        &self.0
+    }
+
+    fn resolve(self: Box<Self>, verdict: ApprovalVerdict) -> io::Result<Box<dyn EffectPermit>> {
+        match verdict {
+            ApprovalVerdict::Approved { .. } => Ok(Box::new(Permit(None))),
+            _ => Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "not approved",
+            )),
+        }
+    }
+}
+
+/// An approver who allows each held request after a delay.
+struct ApprovesAfter(Duration);
+
+impl ApprovalGate for ApprovesAfter {
+    fn wait(&self, _ticket: ApprovalTicket) -> ApprovalWait {
+        let delay = self.0;
+        Box::pin(async move {
+            tokio::time::sleep(delay).await;
+            ApprovalVerdict::Approved {
+                approver: "ana".to_string(),
+            }
+        })
+    }
 }
 
 impl Recording {
@@ -188,6 +240,31 @@ impl EffectInterceptor for Recording {
             }
             _ => Ok(Box::new(Permit(None))),
         }
+    }
+
+    fn claim(&self, attempt: &EffectAttempt<'_>) -> io::Result<Claim> {
+        if let EffectAttempt::HttpRequest { path, .. } = attempt
+            && let Some((held, _)) = *self.held.lock().unwrap()
+            && *path == held
+        {
+            self.decisions.lock().unwrap().push("request");
+            self.holds.fetch_add(1, Ordering::SeqCst);
+            return Ok(Claim::Held(Box::new(HeldRequest(ApprovalTicket {
+                id: "apr-reuse".to_string(),
+                action: r#"api::Action::"call""#.to_string(),
+                resource: held.to_string(),
+                rule_id: "ask-call".to_string(),
+                question: "Call?".to_string(),
+                input: serde_json::json!({}),
+                ttl: Duration::from_secs(30),
+            }))));
+        }
+        self.intercept(attempt).map(Claim::Permit)
+    }
+
+    fn approval_gate(&self) -> Option<Arc<dyn ApprovalGate>> {
+        let (_, delay) = (*self.held.lock().unwrap())?;
+        Some(Arc::new(ApprovesAfter(delay)))
     }
 }
 
@@ -312,6 +389,53 @@ fn a_kept_connection_the_upstream_closed_is_replaced_not_used() {
     }
     assert_eq!(upstream.requests(), 3);
     assert_eq!(upstream.connections(), 3);
+}
+
+/// A request held for an approver longer than the upstream keeps an idle connection goes through
+/// once allowed: the kept connection it took before the hold is dropped, and the request is sent
+/// once, on a new connection to the same permitted address, with its decisions unchanged.
+#[test]
+fn a_hold_longer_than_the_upstreams_idle_close_still_sends_the_request_once() {
+    let host = "api.reuse-held.test";
+    let upstream =
+        CountingUpstream::start(host, Ending::ClosesWhenIdle(Duration::from_millis(300)));
+    let policy = Arc::new(Recording::default());
+    *policy.held.lock().unwrap() = Some(("/held", Duration::from_millis(1200)));
+    let handle = start_gateway(host, &upstream, policy.clone());
+    assert!(request(&handle, host, &upstream, "/one").starts_with("HTTP/1.1 200"));
+
+    // `/held` takes the connection `/one` left, well inside its idle time; the upstream closes it
+    // during the hold.
+    let response = request(&handle, host, &upstream, "/held");
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    assert!(response.ends_with("/held"), "{response}");
+
+    assert_eq!(policy.holds.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        *upstream.paths.lock().unwrap(),
+        ["/one", "/held"],
+        "the held request reached the upstream exactly once"
+    );
+    assert_eq!(
+        upstream.connections(),
+        2,
+        "the kept connection, then one new connection for the released request"
+    );
+    for kind in ["resolve", "connect", "request", "release"] {
+        assert_eq!(
+            policy.count(kind),
+            2,
+            "every request is decided once: {kind}"
+        );
+    }
+    let outcomes = policy.connect_outcomes.lock().unwrap().clone();
+    assert_eq!(outcomes.len(), 2, "{outcomes:?}");
+    assert!(
+        outcomes
+            .iter()
+            .all(|outcome| matches!(outcome, EffectOutcome::Connected(_))),
+        "{outcomes:?}"
+    );
 }
 
 #[test]

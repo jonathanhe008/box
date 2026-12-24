@@ -7,6 +7,7 @@
 #[cfg(feature = "tls-intercept")]
 const DIAGNOSTIC_SOURCE: diagnostics::Source = diagnostics::Source::StrandsBox;
 
+mod approval;
 mod audit;
 mod boundary;
 mod capability;
@@ -25,6 +26,9 @@ mod tap;
 #[cfg(feature = "tls-intercept")]
 mod transport;
 
+pub use approval::{
+    ApprovalGate, ApprovalTicket, ApprovalVerdict, ApprovalWait, Claim, HeldEffect,
+};
 pub use audit::{Decision as AuditDecision, EgressDecision, RequestId};
 pub use boundary::{
     HeaderMap, InterceptedRequest, InterceptedResponse, Mutation, MutationTarget, Target,
