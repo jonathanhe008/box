@@ -636,6 +636,12 @@ async fn hosted(
     // workload reaches exists.
     if let Some(hub) = &extensions {
         hub.attach_policy(sources.clone());
+        // No context item names a header a configured credential places, so a credential and a
+        // context item never edit one header.
+        hub.reserve_context_headers(crate::record::config::egress::credential_placed_headers(
+            &locked.record.egress,
+            &locked.record.remote_mcp,
+        ));
         // Hashing each program file reads it whole, so it runs off the async worker.
         let programs = std::mem::take(&mut locked.extensions);
         let launches = off_the_worker(move || programs.launches()).await?;

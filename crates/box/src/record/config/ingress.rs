@@ -17,7 +17,14 @@ pub(crate) struct Ingress {
     /// HTTP/1.1 request, which opens an invocation.
     #[serde(default, skip_serializing_if = "Protocol::is_tcp")]
     pub(crate) protocol: Protocol,
+    /// The request headers the box removes from each request head before the agent reads it, and
+    /// hands to the extensions granted `context`; HTTP mode only.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) withhold: Vec<String>,
 }
+
+/// The most headers one `withhold` list names.
+const MAX_WITHHELD: usize = 16;
 
 /// How one `[[agent.ingress]]` relay reads its connections.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -128,20 +135,126 @@ impl Ingress {
                 self.workload_port
             )));
         }
+        self.validate_withhold().map_err(refuse)
+    }
+
+    /// The headers this entry withholds, in lowercase.
+    pub(crate) fn withheld(&self) -> Vec<String> {
+        self.withhold
+            .iter()
+            .map(|name| name.to_ascii_lowercase())
+            .collect()
+    }
+
+    /// Refuse a `withhold` list no relay could honor.
+    fn validate_withhold(&self) -> Result<(), String> {
+        if self.withhold.is_empty() {
+            return Ok(());
+        }
+        if self.protocol != Protocol::Http {
+            return Err(
+                "`withhold` needs `protocol = \"http\"`: only an HTTP relay reads the request \
+                 heads it removes headers from"
+                    .into(),
+            );
+        }
+        if self.withhold.len() > MAX_WITHHELD {
+            return Err(format!(
+                "`withhold` names {} headers; at most {MAX_WITHHELD}",
+                self.withhold.len()
+            ));
+        }
+        let mut seen: Vec<String> = Vec::with_capacity(self.withhold.len());
+        for name in &self.withhold {
+            if !::ingress::is_header_name(name) {
+                return Err(format!(
+                    "`withhold` names {name:?}, which is not an HTTP header name of 1 to 128 bytes"
+                ));
+            }
+            let lowercase = name.to_ascii_lowercase();
+            if !::ingress::may_withhold(&lowercase) {
+                return Err(format!(
+                    "`withhold` names `{lowercase}`, which frames or routes the request, so the \
+                     agent must read it"
+                ));
+            }
+            if seen.contains(&lowercase) {
+                return Err(format!("`withhold` names `{lowercase}` twice"));
+            }
+            seen.push(lowercase);
+        }
         Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Ingress, MAX_LISTENERS, validate_all};
+    use super::{Ingress, MAX_LISTENERS, MAX_WITHHELD, validate_all};
 
     fn ingress(listen: &str, workload_port: u16) -> Ingress {
         Ingress {
             listen: listen.into(),
             workload_port,
             protocol: super::Protocol::Tcp,
+            withhold: Vec::new(),
         }
+    }
+
+    fn withholding(protocol: super::Protocol, names: &[&str]) -> Ingress {
+        Ingress {
+            protocol,
+            withhold: names.iter().map(|name| (*name).to_string()).collect(),
+            ..ingress("0.0.0.0:8080", 8081)
+        }
+    }
+
+    /// **A withhold list needs HTTP mode**, names header tokens once each in any case, never a
+    /// header that frames or routes the request, and at most 16; it is stored as written and read
+    /// in lowercase, and an entry without one stores no key.
+    #[test]
+    fn a_withhold_list_is_http_only_and_refuses_framing_headers() {
+        use super::Protocol::{Http, Tcp};
+        let accepted = withholding(Http, &["Txn-Token", "x-other"]);
+        accepted.validate("[agent]").expect("accepted");
+        assert_eq!(accepted.withheld(), ["txn-token", "x-other"]);
+        let refused = |entry: Ingress, expected: &str| {
+            let reason = refusal(&entry);
+            assert!(reason.contains(expected), "{reason}");
+            assert!(reason.contains("[[agent.ingress]]"), "{reason}");
+        };
+        refused(
+            withholding(Tcp, &["txn-token"]),
+            "needs `protocol = \"http\"`",
+        );
+        for framing in ["Host", "content-length", "Transfer-Encoding", "CONNECTION"] {
+            refused(
+                withholding(Http, &[framing]),
+                "frames or routes the request",
+            );
+        }
+        for bad in ["", "x bad", "x:y", "x\r\ny"] {
+            refused(withholding(Http, &[bad]), "not an HTTP header name");
+        }
+        refused(withholding(Http, &["x-a", "X-A"]), "names `x-a` twice");
+        let many: Vec<String> = (0..=MAX_WITHHELD)
+            .map(|index| format!("x-{index}"))
+            .collect();
+        let many: Vec<&str> = many.iter().map(String::as_str).collect();
+        refused(withholding(Http, &many), "at most 16");
+        withholding(Http, &many[..MAX_WITHHELD])
+            .validate("[agent]")
+            .expect("16 are accepted");
+        assert!(
+            !toml::to_string(&ingress("0.0.0.0:8080", 8081))
+                .expect("stored")
+                .contains("withhold")
+        );
+        let parsed: Ingress = toml::from_str(
+            "listen = \"0.0.0.0:8080\"\nworkload_port = 8081\nprotocol = \"http\"\n\
+             withhold = [\"Txn-Token\"]\n",
+        )
+        .expect("parses");
+        assert_eq!(parsed.withhold, ["Txn-Token"]);
     }
 
     #[test]
