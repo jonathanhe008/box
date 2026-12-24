@@ -123,6 +123,7 @@ fn handshake<'a>(host: &'a str, path: &'a str, websocket: bool) -> EffectAttempt
         mcp: None,
         mcp_source: None,
         websocket,
+        protocol: None,
     }
 }
 

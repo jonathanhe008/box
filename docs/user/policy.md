@@ -84,6 +84,10 @@ these shapes:
   being discovered. The call can be retried.
 - `because the request could not be evaluated.`: the engine hit an internal fault, and it denied
   the request.
+- `[body-unreadable]: A rule names this operation, and its body could not be read.`: a rule names
+  a [per-operation action](policy/actions.md#per-operation-actions), and the request's body is
+  coded, too large, malformed, doesn't fit the operation's input, or is sent in a protocol the
+  model's service isn't typed in. Send it uncoded and whole, in the protocol `B0504` names.
 
 A denial of an experimental [tool grammar](config.md#toolnamegrammar) action reads the same way,
 on the path of the program. The decision log names the grammar action.
@@ -505,6 +509,8 @@ Some denials still block in log-only mode, so a missing or broken policy doesn't
 - a policy that isn't installed yet (`policy_pending`);
 - a rule that fails to evaluate (`internal_fault`);
 - an MCP tool whose rule can never validate;
+- a [per-operation](policy/actions.md#per-operation-actions) request whose body Box can't read
+  while a rule names its operation (`body_unreadable`), since no rule decided it;
 - the reachable-paths floor, the sandbox, and credential isolation, which aren't policy.
 
 An action log-only mode lets through really happens, so history records its real outcome. A later

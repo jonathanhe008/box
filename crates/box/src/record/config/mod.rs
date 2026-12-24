@@ -252,6 +252,7 @@ fn remote_mcp_entries(servers: Vec<mcp::HttpMcp>) -> BTreeMap<String, EgressEntr
             (
                 remote.name,
                 EgressEntry {
+                    envelope: None,
                     destinations: remote.destinations,
                     protocol: Protocol::Mcp,
                     secret: remote.secret,
@@ -544,6 +545,23 @@ impl RunContract {
                 .into());
             }
         }
+        for model in &self.file.gateway.smithy_models {
+            let canonical =
+                model
+                    .path
+                    .canonicalize()
+                    .map_err(|source| ConfigError::AuthorityRead {
+                        kind: "Smithy model",
+                        path: model.path.clone(),
+                        source,
+                    })?;
+            if crate::record::layout::lies_within(&canonical, &root) {
+                return Err(ConfigError::Contract {
+                    reason: smithy_model_inside_box_dir(&canonical, &root),
+                }
+                .into());
+            }
+        }
         Ok(())
     }
 
@@ -557,9 +575,12 @@ impl RunContract {
             Some(server.arguments().to_vec())
         })?;
         let contained_mcp = crate::record::config::mcp::contained_specs(&self.file.mcp);
+        // A declared Smithy model stages its operations' actions at start, as an MCP catalog does.
         let (policy, policy_source) = read_authored_policy(
             policy_path.as_deref(),
-            mcp_servers.is_empty() && http_mcp.is_empty(),
+            mcp_servers.is_empty()
+                && http_mcp.is_empty()
+                && self.file.gateway.smithy_models.is_empty(),
             &policy_operator()?,
             &self.grammars,
         )?;
@@ -609,32 +630,54 @@ impl RunContract {
         if let Some(source) = policy_source {
             sources.push(source);
         }
+        // A model types which operations policy can tell apart, so it is authority as the policy
+        // is: the interpreters protect it from change, and it may not live in `box_dir`.
+        for model in &self.file.gateway.smithy_models {
+            let (source, _) = AuthoritySource::read(&model.path, "Smithy model")?;
+            if crate::record::layout::lies_within(source.path(), root.root()) {
+                return Err(ConfigError::Contract {
+                    reason: smithy_model_inside_box_dir(source.path(), root.root()),
+                }
+                .into());
+            }
+            sources.push(source);
+        }
         let telemetry = telemetry::checked(&self.file.telemetry, root.root(), &declared)?;
         Ok(ConfigureRequest {
             record: Record {
-                version: record_version(
-                    root.box_id(),
-                    self.file.file_attributes,
-                    self.file.monty,
-                    &self.file.experimental_features,
-                    &self.file.limits,
-                    self.file
-                        .agent
-                        .iter()
-                        .chain(self.file.tool.values())
-                        .chain(contained_mcp.values().map(|m| &m.spec)),
-                    &mcp_servers,
-                    self.file.agent.as_ref(),
-                    has_backend(&egress, &remote_mcp),
+                version: with_smithy_models(
                     &self.file.gateway,
-                    &telemetry,
-                    holds_secret_source_keys(&self.file.secret_source, &egress, &remote_mcp),
-                    self.file
-                        .policy
-                        .as_ref()
-                        .map_or(Enforcement::Enforce, |key| key.enforcement),
-                    egress::holds_secret_type(&egress, &remote_mcp),
-                    holds_multi_credential_keys(&egress, &remote_mcp),
+                    with_envelopes(
+                        &egress,
+                        record_version(
+                            root.box_id(),
+                            self.file.file_attributes,
+                            self.file.monty,
+                            &self.file.experimental_features,
+                            &self.file.limits,
+                            self.file
+                                .agent
+                                .iter()
+                                .chain(self.file.tool.values())
+                                .chain(contained_mcp.values().map(|m| &m.spec)),
+                            &mcp_servers,
+                            self.file.agent.as_ref(),
+                            has_backend(&egress, &remote_mcp),
+                            &self.file.gateway,
+                            &telemetry,
+                            holds_secret_source_keys(
+                                &self.file.secret_source,
+                                &egress,
+                                &remote_mcp,
+                            ),
+                            self.file
+                                .policy
+                                .as_ref()
+                                .map_or(Enforcement::Enforce, |key| key.enforcement),
+                            egress::holds_secret_type(&egress, &remote_mcp),
+                            holds_multi_credential_keys(&egress, &remote_mcp),
+                        ),
+                    ),
                 ),
                 experimental_features: self.file.experimental_features.in_record(
                     holds_secret_source_keys(&self.file.secret_source, &egress, &remote_mcp),
@@ -878,6 +921,34 @@ const RESOURCE_LIMITS_RECORD_VERSION: u32 = 45;
 /// `secret.env` list, or `required`, so an older build refuses the box rather than attaching one
 /// credential under one variable.
 const MULTI_CREDENTIAL_RECORD_VERSION: u32 = 46;
+
+/// The record version of a record whose `[egress.<name>]` declares an `envelope`, so an older
+/// build refuses the box rather than running it with no rule able to name an envelope's operation.
+const JSON_ENVELOPE_RECORD_VERSION: u32 = 47;
+
+/// The record version of a record whose other features need `version`, and whose `egress` may
+/// declare an envelope: the higher of the two, so no feature is stamped below its own version.
+fn with_envelopes(egress: &BTreeMap<String, EgressEntry>, version: u32) -> u32 {
+    if egress.values().any(|entry| entry.envelope.is_some()) {
+        version.max(JSON_ENVELOPE_RECORD_VERSION)
+    } else {
+        version
+    }
+}
+
+/// The record version of a record whose `[gateway]` names `smithy_models`, so an older build
+/// refuses the box rather than running it with every per-operation rule unenforced.
+const SMITHY_MODELS_RECORD_VERSION: u32 = 48;
+
+/// The record version of a record whose other features need `version`, and whose `gateway` may
+/// name Smithy models.
+fn with_smithy_models(gateway: &Gateway, version: u32) -> u32 {
+    if gateway.smithy_models.is_empty() {
+        version
+    } else {
+        version.max(SMITHY_MODELS_RECORD_VERSION)
+    }
+}
 
 /// Experimental mechanisms require explicit operator selection.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1352,6 +1423,8 @@ impl Record {
             MACH_RECORD_VERSION,
             RESOURCE_LIMITS_RECORD_VERSION,
             MULTI_CREDENTIAL_RECORD_VERSION,
+            JSON_ENVELOPE_RECORD_VERSION,
+            SMITHY_MODELS_RECORD_VERSION,
         ]
         .contains(&stamped.version)
         {
@@ -1379,26 +1452,36 @@ impl Record {
                 found: record.box_id,
             });
         }
-        let expected = record_version(
-            &record.box_id,
-            record.file_attributes,
-            record.monty,
-            &record.experimental_features,
-            &record.limits,
-            record
-                .agent
-                .iter()
-                .chain(record.tool.values())
-                .chain(record.contained_mcp.values().map(|m| &m.spec)),
-            &record.mcp,
-            record.agent.as_ref(),
-            has_backend(&record.egress, &record.remote_mcp),
+        let expected = with_smithy_models(
             &record.gateway,
-            &record.telemetry,
-            holds_secret_source_keys(&record.secret_source, &record.egress, &record.remote_mcp),
-            record.enforcement,
-            egress::holds_secret_type(&record.egress, &record.remote_mcp),
-            holds_multi_credential_keys(&record.egress, &record.remote_mcp),
+            with_envelopes(
+                &record.egress,
+                record_version(
+                    &record.box_id,
+                    record.file_attributes,
+                    record.monty,
+                    &record.experimental_features,
+                    &record.limits,
+                    record
+                        .agent
+                        .iter()
+                        .chain(record.tool.values())
+                        .chain(record.contained_mcp.values().map(|m| &m.spec)),
+                    &record.mcp,
+                    record.agent.as_ref(),
+                    has_backend(&record.egress, &record.remote_mcp),
+                    &record.gateway,
+                    &record.telemetry,
+                    holds_secret_source_keys(
+                        &record.secret_source,
+                        &record.egress,
+                        &record.remote_mcp,
+                    ),
+                    record.enforcement,
+                    egress::holds_secret_type(&record.egress, &record.remote_mcp),
+                    holds_multi_credential_keys(&record.egress, &record.remote_mcp),
+                ),
+            ),
         );
         if record.version != expected {
             return Err(ConfigError::RecordVersion {
@@ -1408,6 +1491,7 @@ impl Record {
         }
         BoxName::parse(&record.name)?;
         record.gateway.validate()?;
+        record.gateway.validate_routes(&record.egress)?;
         record.limits.validate_platform()?;
         record.validate_processes()?;
         record.declared_sources()?;
@@ -1524,6 +1608,32 @@ impl Record {
         Ok(dials)
     }
 
+    /// The JSON envelope each `[egress.<name>]` route declares, keyed by its destination patterns.
+    /// A remote MCP server declares none.
+    pub(crate) fn envelope_routes(
+        &self,
+    ) -> Result<Vec<(DestinationPattern, egress_gateway::JsonEnvelope)>, BoxError> {
+        let mut routes = Vec::new();
+        for entry in self.egress.values() {
+            routes.extend(entry.envelope_routes()?);
+        }
+        Ok(routes)
+    }
+
+    /// Each destination pattern of a route a `[gateway] smithy_models` model names, with the
+    /// route's name, so the gateway identifies a model's operations on those destinations alone.
+    pub(crate) fn model_routes(&self) -> Result<Vec<(DestinationPattern, String)>, BoxError> {
+        let mut routes = Vec::new();
+        for route in self.gateway.model_routes() {
+            if let Some(entry) = self.egress.get(route) {
+                for pattern in entry.destination_patterns()? {
+                    routes.push((pattern, route.to_string()));
+                }
+            }
+        }
+        Ok(routes)
+    }
+
     /// The remote MCP servers this box declares, as `(host, name)` pairs — one per destination of
     /// each `[mcp.<name>] type = "http"` entry. The gateway matches a connecting host against these
     /// to decide whether to parse the frame and raise `mcp:call`; the name is the table key.
@@ -1598,11 +1708,23 @@ fn identity_digits(digits: &str) -> bool {
             .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
 }
 
-/// The policy that the configuration at `path` selects, read as `run` reads it, whether `run`
-/// validates it completely, and the tool grammars it validates against.
-pub(crate) fn read_checked_policy(
-    path: &Path,
-) -> Result<(Option<Policy>, bool, ToolGrammars), BoxError> {
+/// What `check` reads of a configuration, as `run` reads it.
+pub(crate) struct CheckedPolicy {
+    /// The policy the configuration selects.
+    pub(crate) policy: Option<Policy>,
+    /// Whether no MCP server is left to discover, so `run` validates it completely once its
+    /// models are declared.
+    pub(crate) complete: bool,
+    /// The tool grammars it validates against.
+    pub(crate) grammars: ToolGrammars,
+    /// The text of each `[gateway] smithy_models` model, which `run` declares before the workload.
+    pub(crate) smithy_models: Vec<String>,
+    /// The name of each `[mcp.<name>]` server, whose namespace no declared service may take.
+    pub(crate) mcp_names: Vec<String>,
+}
+
+/// The policy that the configuration at `path` selects, read as `run` reads it.
+pub(crate) fn read_checked_policy(path: &Path) -> Result<CheckedPolicy, BoxError> {
     let (source, text) = AuthoritySource::read(path, "configuration")?;
     let file = ConfigFile::parse(&text, source.path())?;
     let grammars = grammar::tool_grammars(&file.tool)?;
@@ -1617,11 +1739,28 @@ pub(crate) fn read_checked_policy(
         }
         None => None,
     };
-    Ok((
+    let smithy_models = file
+        .gateway
+        .smithy_models
+        .iter()
+        .map(|model| AuthoritySource::read(&model.path, "Smithy model").map(|(_, text)| text))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(CheckedPolicy {
         policy,
-        mcp_servers.is_empty() && http_mcp.is_empty(),
+        complete: mcp_servers.is_empty() && http_mcp.is_empty(),
         grammars,
-    ))
+        smithy_models,
+        mcp_names: file.mcp.keys().cloned().collect(),
+    })
+}
+
+/// Why a Smithy model at `model` is refused inside `box_dir` `root`.
+fn smithy_model_inside_box_dir(model: &Path, root: &Path) -> String {
+    format!(
+        "`[gateway] smithy_models` model {} is inside `box_dir` {}",
+        model.display(),
+        root.display()
+    )
 }
 
 /// The operator a policy loads for, anchored at the operator's own home.
@@ -1976,6 +2115,7 @@ impl ConfigFile {
         self.experimental_features.validate()?;
         BoxName::parse(&self.name)?;
         self.gateway.validate()?;
+        self.gateway.validate_routes(&self.egress)?;
         self.limits.validate_platform()?;
         if let Some(agent) = &self.agent {
             agent.validate("[agent]")?;
@@ -3618,6 +3758,7 @@ native-filesystem-policy = false
                 "a".to_string(),
                 EgressEntry {
                     credential: Default::default(),
+                    envelope: None,
                     backends: Vec::new(),
                     destinations: vec!["api.stripe.com".to_string()],
                     protocol: Protocol::Http,
@@ -3867,10 +4008,154 @@ env = {}
         assert_eq!(version(false), RECORD_VERSION);
     }
 
+    /// **A route that declares an envelope takes its own version above every other**, so a build
+    /// that reads no envelope refuses the record, and a box with none keeps its version.
+    #[test]
+    fn an_envelope_requires_its_record_version() {
+        let file = |envelope: &str| -> ConfigFile {
+            toml::from_str(&format!(
+                "name = \"codex\"\nbox_dir = \"/var/lib/box\"\n[agent]\ncommand = [\"codex\"]\n\
+                 [egress.orders]\ndestinations = [\"orders.acme.example\"]\n{envelope}"
+            ))
+            .expect("the configuration parses")
+        };
+        let plain = file("");
+        for below in [RECORD_VERSION, MULTI_CREDENTIAL_RECORD_VERSION] {
+            assert_eq!(with_envelopes(&plain.egress, below), below);
+        }
+        let declared = file("[egress.orders.envelope]\noperation = \"Operation\"\n");
+        for below in [RECORD_VERSION, MULTI_CREDENTIAL_RECORD_VERSION] {
+            assert_eq!(
+                with_envelopes(&declared.egress, below),
+                JSON_ENVELOPE_RECORD_VERSION
+            );
+        }
+        // A feature that needs a later version keeps it, so an older build still refuses the box.
+        let above = JSON_ENVELOPE_RECORD_VERSION + 1;
+        assert_eq!(with_envelopes(&declared.egress, above), above);
+        assert_eq!(with_envelopes(&plain.egress, above), above);
+    }
+
+    /// **A configured envelope is stored at its version, round trips, and a record that claims a
+    /// lower version is refused.**
+    #[test]
+    fn an_envelope_is_stored_at_its_own_record_version() {
+        let mut stored = pinned_record(
+            "[egress.orders]\ndestinations = [\"orders.acme.example\"]\n\
+             [egress.orders.envelope]\noperation = \"Operation\"\ninput = \"Input\"\n",
+        );
+        assert_eq!(stored.version, JSON_ENVELOPE_RECORD_VERSION);
+        let text = stored.to_toml().unwrap();
+        assert!(text.contains("operation = \"Operation\""), "{text}");
+        assert_eq!(
+            Record::parse(&text, Path::new("record.toml")).unwrap(),
+            stored
+        );
+        stored.version = MULTI_CREDENTIAL_RECORD_VERSION;
+        assert!(matches!(
+            Record::parse(&stored.to_toml().unwrap(), Path::new("record.toml")),
+            Err(ConfigError::RecordVersion {
+                expected: JSON_ENVELOPE_RECORD_VERSION,
+                ..
+            })
+        ));
+    }
+
+    /// **A model names known routes, and a route it covers names its envelope's input**: a route
+    /// that is no `[egress.<route>]` entry, no route at all, or an envelope with no `input` member
+    /// on a covered route refuses the configuration.
+    #[test]
+    fn a_smithy_model_names_known_routes_whose_envelope_names_its_input() {
+        let model = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../policy/tests/fixtures/acme-orders.smithy.json"
+        );
+        let config = |routes: &str, input: &str| {
+            format!(
+                "[gateway]\nsmithy_models = [{{ path = {model:?}, routes = {routes} }}]\n\
+                 [egress.orders]\ndestinations = [\"orders.acme.example\"]\n\
+                 [egress.orders.envelope]\noperation = \"Operation\"\n{input}"
+            )
+        };
+        for (routes, input, refusal) in [
+            (
+                "[\"carts\"]",
+                "input = \"Input\"\n",
+                "names route \"carts\"",
+            ),
+            ("[]", "input = \"Input\"\n", "names no route"),
+            ("[\"orders\"]", "", "declares no `input` member"),
+        ] {
+            let error = load(&config(routes, input)).expect_err(refusal).to_string();
+            assert!(error.contains(refusal), "{error}");
+        }
+        load(&config("[\"orders\"]", "input = \"Input\"\n"))
+            .expect("a known route whose envelope names its input");
+    }
+
+    /// **A box that names a Smithy model is stored at its own version above every other**, round
+    /// trips, and a record that claims a lower version is refused.
+    #[test]
+    fn a_smithy_model_is_stored_at_its_own_record_version() {
+        let model = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../policy/tests/fixtures/acme-orders.smithy.json"
+        );
+        let mut stored = pinned_record(&format!(
+            "[gateway]\nsmithy_models = [{{ path = {model:?}, routes = [\"orders\"] }}]\n\
+             [egress.orders]\ndestinations = [\"orders.acme.example\"]\n\
+             [egress.orders.envelope]\noperation = \"Operation\"\ninput = \"Input\"\n"
+        ));
+        assert_eq!(stored.version, SMITHY_MODELS_RECORD_VERSION);
+        assert_eq!(
+            stored.model_routes().unwrap(),
+            [(
+                DestinationPattern::parse("orders.acme.example").unwrap(),
+                "orders".to_string()
+            )]
+        );
+        let text = stored.to_toml().unwrap();
+        assert!(text.contains("smithy_models"), "{text}");
+        assert!(text.contains("routes"), "{text}");
+        assert_eq!(
+            Record::parse(&text, Path::new("record.toml")).unwrap(),
+            stored
+        );
+        stored.version = JSON_ENVELOPE_RECORD_VERSION;
+        assert!(matches!(
+            Record::parse(&stored.to_toml().unwrap(), Path::new("record.toml")),
+            Err(ConfigError::RecordVersion {
+                expected: SMITHY_MODELS_RECORD_VERSION,
+                ..
+            })
+        ));
+        assert_eq!(
+            with_smithy_models(&Gateway::default(), MULTI_CREDENTIAL_RECORD_VERSION),
+            MULTI_CREDENTIAL_RECORD_VERSION
+        );
+        // A model never lowers the version another feature already needs.
+        let declared = Gateway {
+            smithy_models: vec![super::gateway::SmithyModel {
+                path: PathBuf::from("/etc/box/orders.smithy.json"),
+                routes: vec!["orders".to_string()],
+            }],
+            ..Gateway::default()
+        };
+        assert_eq!(
+            with_smithy_models(&declared, MULTI_CREDENTIAL_RECORD_VERSION),
+            SMITHY_MODELS_RECORD_VERSION
+        );
+        assert_eq!(
+            with_smithy_models(&declared, SMITHY_MODELS_RECORD_VERSION + 1),
+            SMITHY_MODELS_RECORD_VERSION + 1,
+            "a later feature's version is kept"
+        );
+    }
+
     /// A foreign version refuses, and the refusal names BOTH versions.
     #[test]
     fn a_record_from_another_format_is_refused() {
-        for found in [RECORD_VERSION - 1, MULTI_CREDENTIAL_RECORD_VERSION + 1] {
+        for found in [RECORD_VERSION - 1, SMITHY_MODELS_RECORD_VERSION + 1] {
             let text = format!("version = {found}\n");
 
             let error = parsed_record(&text).expect_err("a foreign version must be refused");
@@ -4149,6 +4434,7 @@ env = {}
                     "wildcard".to_string(),
                     EgressEntry {
                         credential: Default::default(),
+                        envelope: None,
                         backends: Vec::new(),
                         destinations: vec!["*.stripe.com".to_string()],
                         protocol: Protocol::Http,
@@ -4171,6 +4457,7 @@ env = {}
                     "exact".to_string(),
                     EgressEntry {
                         credential: Default::default(),
+                        envelope: None,
                         backends: Vec::new(),
                         destinations: vec!["api.stripe.com".to_string()],
                         protocol: Protocol::Http,
@@ -4208,6 +4495,7 @@ env = {}
                 "a".to_string(),
                 EgressEntry {
                     credential: Default::default(),
+                    envelope: None,
                     backends: Vec::new(),
                     destinations: vec!["*:443".to_string()],
                     protocol: Protocol::Http,
@@ -4268,6 +4556,7 @@ env = {}
             "model".to_string(),
             EgressEntry {
                 credential: Default::default(),
+                envelope: None,
                 backends: Vec::new(),
                 destinations: vec!["api.stripe.com".to_string()],
                 protocol: Protocol::Http,
@@ -6171,6 +6460,7 @@ command = ["mcp-server-fetch"]
                 "github".to_string(),
                 EgressEntry {
                     credential: Default::default(),
+                    envelope: None,
                     backends: Vec::new(),
                     destinations: vec!["api.github.com".to_string()],
                     protocol: Protocol::Http,
@@ -6243,6 +6533,7 @@ command = ["mcp-server-fetch"]
                 "github".to_string(),
                 EgressEntry {
                     credential: Default::default(),
+                    envelope: None,
                     backends: Vec::new(),
                     destinations: vec!["api.github.com".to_string()],
                     protocol: Protocol::Http,

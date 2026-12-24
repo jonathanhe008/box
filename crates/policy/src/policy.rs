@@ -64,6 +64,8 @@ pub struct PolicyEngine {
     bindings: GrammarBindings,
     effective: EffectivePolicy,
     observer: Option<Arc<dyn crate::observe::DecisionObserver>>,
+    /// The service operations this run declared, one catalog per engine and so per box.
+    operations: Arc<crate::operations::OperationCatalog>,
 }
 
 /// A number that no other engine in this process holds.
@@ -218,6 +220,7 @@ impl PolicyEngine {
             effective,
             observer: None,
             history_flusher_active: std::sync::atomic::AtomicBool::new(false),
+            operations: Arc::default(),
         }
     }
 
@@ -476,6 +479,21 @@ impl PolicyEngine {
     /// request: the contained agent must never reach a reload, and the only thing that keeps
     /// it out is where the trigger lives.
     pub fn reload(&self, sources: &[Policy]) -> Result<(), PolicyStagingError> {
+        // A reloaded rule that reads the input of an untyped declared operation is refused as it
+        // is when the box opens.
+        let untyped = self.operations.untyped_actions();
+        if !untyped.is_empty()
+            && let Ok(rules) = crate::dogwood::expand_policy_source(&authored(sources))
+        {
+            refuse_untyped_input_reads(
+                rules
+                    .iter()
+                    .enumerate()
+                    .map(|(ordinal, rule)| (ordinal, rule.source.as_str(), &rule.head_tools)),
+                &untyped,
+            )
+            .map_err(|reason| PolicyStagingError::Policy(PolicyError::Schema(reason)))?;
+        }
         self.authority.reload(sources)
     }
 
@@ -578,6 +596,289 @@ impl PolicyEngine {
             self.authority
                 .record_response(identity, input, request_id, status)
         })
+    }
+
+    /// Declare every service a Smithy 2.0 JSON AST `model` defines, staging each operation's
+    /// action, and return what it left untyped.
+    ///
+    /// Each operation is `<namespace>::Action::"<Operation>"`, with the namespace from the service's
+    /// shape id (`com.example#Orders` gives `com_example_Orders`), and `context.input.body` typed from
+    /// its input. A model that does not read, or whose schema the installed policy refuses, is
+    /// refused; services it declared before the refusal stay declared. A service another model
+    /// declares differently is refused, and so is one whose namespace another declared service, or
+    /// one of `mcp_servers` (the box's MCP server names), takes. The same model declared again adds
+    /// its routes. An operation whose input does not lower is still its own action, with no
+    /// `context.input.body`, and is named in a warning; a rule that reads the input of one is
+    /// refused.
+    ///
+    /// Its operations are identified only on a request to a destination of one of `routes`, the
+    /// route names the egress gateway gives each destination (`MitmConfig::routes`).
+    pub fn declare_smithy_model(
+        &self,
+        model: &str,
+        routes: &[String],
+        mcp_servers: &[String],
+    ) -> Result<Vec<String>, PolicyStagingError> {
+        let refused = |reason: String| {
+            PolicyStagingError::Policy(PolicyError::Schema(format!(
+                "the Smithy model is refused: {reason}"
+            )))
+        };
+        let model = crate::smithy::read_smithy_model(model).map_err(refused)?;
+        let mut warnings = model.warnings;
+        for set in &model.services {
+            let _declaring = self.operations.declaring();
+            let staged = self
+                .operations
+                .prepare(set, mcp_servers, &mut warnings)
+                .map_err(refused)?;
+            if let Some(fragment) = &staged.fragment {
+                match self.stage_mcp_schema(&set.service, fragment.clone())? {
+                    SchemaStage::Accepted { .. } => {}
+                    SchemaStage::Rejected { reason } => {
+                        return Err(refused(format!(
+                            "Smithy service {:?}: {reason}",
+                            set.service
+                        )));
+                    }
+                }
+            }
+            warnings.extend(self.operations.install(set, &staged, routes));
+        }
+        let rules = self.authority.authored_rules();
+        refuse_untyped_input_reads(
+            rules
+                .iter()
+                .map(|(ordinal, source, head)| (*ordinal, source.as_str(), head)),
+            &self.operations.untyped_actions(),
+        )
+        .map_err(|reason| PolicyStagingError::Policy(PolicyError::Schema(reason)))?;
+        Ok(warnings)
+    }
+
+    /// Refuse a policy that does not validate against every schema staged so far. A box whose
+    /// schemas are all declared when it starts, with no MCP server to discover, calls this after
+    /// declaring its models, so a rule its models' types don't fit refuses the box rather than
+    /// waiting for a schema that never comes. The refusal names each rule that doesn't fit, and
+    /// why.
+    pub fn check_declared(&self) -> Result<(), PolicyStagingError> {
+        match self.authority.complete_refusal() {
+            Some(reason) => Err(PolicyStagingError::Policy(PolicyError::Schema(format!(
+                "{reason}; that rule doesn't fit the operations its box declares, and no MCP \
+                 server is left to stage a schema it could fit"
+            )))),
+            None => Ok(()),
+        }
+    }
+
+    /// Return every finding in `sources`, as [`check_with_grammars`](Self::check_with_grammars)
+    /// does, with each of `models` (Smithy 2.0 JSON AST texts) declared as
+    /// [`declare_smithy_model`](Self::declare_smithy_model) declares it when a box opens, so a
+    /// model the box would refuse is an error for the same reason, and each model warning is a
+    /// warning. When `complete`, no MCP server is left to discover, so a rule the models' types
+    /// don't fit is an error too, as [`check_declared`](Self::check_declared) makes it for the box;
+    /// otherwise such a rule may wait for a discovered schema and is reported unchecked.
+    pub fn check_with_smithy_models(
+        operator: &Operator,
+        sources: &[Policy],
+        complete: bool,
+        grammars: &ToolGrammars,
+        models: &[String],
+        mcp_servers: &[String],
+    ) -> PolicyCheck {
+        let catalog = crate::operations::OperationCatalog::default();
+        let mut fragments = Vec::new();
+        let mut model_warnings = Vec::new();
+        let refused = |reason: String| {
+            PolicyCheck::new(
+                vec![Finding::new(format!(
+                    "the Smithy model is refused: {reason}"
+                ))],
+                Vec::new(),
+                Vec::new(),
+            )
+        };
+        for model in models {
+            let model = match crate::smithy::read_smithy_model(model) {
+                Ok(model) => model,
+                Err(reason) => return refused(reason),
+            };
+            model_warnings.extend(model.warnings);
+            for set in &model.services {
+                match catalog.prepare(set, mcp_servers, &mut model_warnings) {
+                    Ok(staged) => {
+                        fragments.extend(staged.fragment.clone());
+                        catalog.install(set, &staged, &[]);
+                    }
+                    Err(reason) => return refused(reason),
+                }
+            }
+        }
+        if let Ok(rules) = crate::dogwood::expand_policy_source(&authored(sources))
+            && let Err(reason) = refuse_untyped_input_reads(
+                rules
+                    .iter()
+                    .enumerate()
+                    .map(|(ordinal, rule)| (ordinal, rule.source.as_str(), &rule.head_tools)),
+                &catalog.untyped_actions(),
+            )
+        {
+            return PolicyCheck::new(vec![Finding::new(reason)], Vec::new(), Vec::new());
+        }
+        let model_warnings = model_warnings.into_iter().map(Finding::new);
+        let warning = |warning: PolicyWarning| Finding::new(warning.to_string());
+        if complete {
+            let text = authored(sources);
+            return match check_and_expand(
+                &text,
+                &grammars.schemas(),
+                &fragments,
+                operator,
+                true,
+                &[],
+            ) {
+                Ok((_, _, warnings)) => PolicyCheck::new(
+                    Vec::new(),
+                    model_warnings
+                        .chain(warnings.into_iter().map(warning))
+                        .collect(),
+                    Vec::new(),
+                ),
+                Err(refused) => PolicyCheck::new(refused.findings, Vec::new(), Vec::new()),
+            };
+        }
+        let mut schemas = grammars.schemas();
+        schemas.extend(fragments);
+        match authority::check_staged(operator, sources, schemas) {
+            Ok((warnings, unchecked)) => PolicyCheck::new(
+                Vec::new(),
+                model_warnings
+                    .chain(warnings.into_iter().map(warning))
+                    .collect(),
+                unchecked,
+            ),
+            Err(findings) => PolicyCheck::new(findings, Vec::new(), Vec::new()),
+        }
+    }
+
+    /// The service operations this run declared, which the egress gateway consults to identify a
+    /// request.
+    #[cfg(feature = "egress-adapter")]
+    pub(crate) fn operations(&self) -> Arc<crate::operations::OperationCatalog> {
+        Arc::clone(&self.operations)
+    }
+
+    /// The refinement of an envelope route's body whose call Box could not read, on a route that
+    /// declares `service`: it could be any of the service's operations, so it denies with
+    /// [`DenyReason::BodyUnreadable`](crate::DenyReason::BodyUnreadable) when a rule's head names
+    /// any of them, and is `None` otherwise.
+    #[cfg(feature = "egress-adapter")]
+    pub(crate) fn refine_unread(&self, service: &str) -> Option<Decision> {
+        let namespace = crate::schema::mcp_action_namespace(service);
+        if !self.authority.names_any_action_of(&namespace) {
+            return None;
+        }
+        let identity = crate::schema::ActionIdentity::Fixed {
+            id: crate::schema::action::HTTP_REQUEST,
+        };
+        Some(self.conclude(&identity, service.to_string(), Decision::body_unreadable()))
+    }
+
+    /// The per-operation refinement of one identified HTTP request, or `None` when its service does
+    /// not declare the operation.
+    ///
+    /// Like a per-tool MCP action, it blocks only on an explicit `forbid`: an operation no rule
+    /// matches rides the coarse `http:request` permit. When a rule's head names the action and the
+    /// gateway could not read a typed operation's body, or the body does not fit the operation's
+    /// input, it denies with
+    /// [`DenyReason::BodyUnreadable`](crate::DenyReason::BodyUnreadable). `@sensitive` members are
+    /// removed before the decision, so they reach no rule, history, or record.
+    #[cfg(feature = "egress-adapter")]
+    pub(crate) fn refine_operation(
+        &self,
+        governed: &GovernedBox,
+        principal: &Principal,
+        call: crate::operations::OperationCall<'_>,
+    ) -> Option<Decision> {
+        fn called<'a>(
+            call: crate::operations::OperationCall<'a>,
+            arguments: &'a serde_json::Value,
+        ) -> Request<'a> {
+            Request::McpCall {
+                server: call.service,
+                method: "tools/call",
+                tool: Some(call.operation),
+                prompt: None,
+                uri: None,
+                arguments: Some(arguments),
+            }
+        }
+        let identity = crate::schema::ActionIdentity::mcp_tool(call.service, call.operation);
+        let declared = match self.operations.lookup(call.service, call.operation) {
+            egress_gateway::Lookup::Found(declared) => declared,
+            egress_gateway::Lookup::Missing => return None,
+            // A catalog that can't be read identifies nothing for certain, so the call is refused.
+            egress_gateway::Lookup::Ambiguous | egress_gateway::Lookup::Unsure => {
+                return Some(self.conclude(
+                    &identity,
+                    format!("{}/{}", call.service, call.operation),
+                    Decision::internal_fault(),
+                ));
+            }
+        };
+        let empty = serde_json::json!({});
+        // A member that differs from a declared one only in case is one a lenient server could
+        // read as the declared member, so Box can't read the body as that input for certain.
+        let folded = call
+            .input
+            .is_some_and(|input| declared.has_folded_member(input));
+        let typed = (declared.typed && !folded)
+            .then_some(call.input)
+            .flatten()
+            .map(|input| {
+                serde_json::json!({
+                    "body": crate::operations::input_without(input, &declared.sensitive)
+                })
+            });
+        // A body that does not fit its operation's input is one Box can't read as that operation,
+        // so it is judged as an unreadable body rather than refused as a fault.
+        let (arguments, readable) = match &typed {
+            Some(arguments)
+                if !self
+                    .authority
+                    .conforms(principal, &called(call, arguments), &identity) =>
+            {
+                (&empty, false)
+            }
+            Some(arguments) => (arguments, call.readable),
+            None => (&empty, call.readable && !folded),
+        };
+        let request = called(call, arguments);
+        // An operation records its `::request`; its outcome is the `http:request::response`.
+        let (decision, _response) = self
+            .authority
+            .refine_tool_call(governed, principal, &request, &identity);
+        // No rule decided an unreadable body, so log-only mode doesn't let it through: whatever
+        // a rule would have said of it is unknown.
+        let decision = if declared.typed
+            && !readable
+            && decision.is_allow()
+            && self.authority.names_action(&identity)
+        {
+            Decision::body_unreadable()
+        } else {
+            decision
+        };
+        let decision = decision.naming(request.resource());
+        if let Some(observer) = &self.observer {
+            observer.observed_operation(
+                identity.observer_action().as_ref(),
+                decision.resource(),
+                &decision,
+                declared.readonly,
+            );
+        }
+        Some(decision)
     }
 
     /// Name the resource on the verdict, then report it once.
@@ -724,6 +1025,45 @@ impl PolicyEngine {
 }
 
 /// The text the engine loads, shared by [`PolicyEngine::open`] and [`PolicyEngine::validate`].
+/// Refuse each rule whose head names an operation staged without a body and whose conditions read
+/// `context.input`: such an action has no typed input, so the rule could load, pass `check`, and
+/// never apply. A rule that decides the operation on its head alone stays valid. `rules` are
+/// `(position, macro-expanded text, per-tool actions its head names)`; `untyped` maps each
+/// untyped `(namespace, operation)` to its service and why it is untyped.
+fn refuse_untyped_input_reads<'a>(
+    rules: impl Iterator<
+        Item = (
+            usize,
+            &'a str,
+            &'a std::collections::BTreeSet<(String, String)>,
+        ),
+    >,
+    untyped: &std::collections::BTreeMap<(String, String), (String, String)>,
+) -> Result<(), String> {
+    if untyped.is_empty() {
+        return Ok(());
+    }
+    let refused: Vec<String> = rules
+        .filter_map(|(ordinal, source, head)| {
+            let (namespace, operation) = head.iter().find(|named| untyped.contains_key(*named))?;
+            let read = crate::spelling::input_read_of(source)?;
+            let (service, reason) = &untyped[&(namespace.clone(), operation.clone())];
+            Some(format!(
+                "{} reads {read}, but `{namespace}::Action::\"{operation}\"` has no typed input: \
+                 Smithy service {service:?} left the operation untyped ({reason}), so the rule \
+                 would never apply; decide that operation on the rule's head alone, or leave it \
+                 out of the head",
+                crate::spelling::rule_label(source, ordinal)
+            ))
+        })
+        .collect();
+    if refused.is_empty() {
+        Ok(())
+    } else {
+        Err(refused.join("; "))
+    }
+}
+
 fn authored(sources: &[Policy]) -> String {
     sources
         .iter()
@@ -1206,6 +1546,7 @@ permit(principal == Box::Agent::"self", action == Box::Action::"http:request", r
                 body_bytes: 10,
                 intercepted: true,
                 websocket: false,
+                view: crate::HttpView::UNKNOWN,
             },
         ]
     }

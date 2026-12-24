@@ -89,7 +89,7 @@ The file carries fourteen keys. `name` and `box_dir` are required.
 | `[experimental-features]` | table | Optional experimental features: native filesystem policy checks, tool grammars, and ingress. Each is disabled by default. |
 | `[limits]` | table | Execution limits for Strands Shell, and on Linux the process, memory, and CPU caps of the box's workload. |
 | `monty` | boolean | Whether a bare `python3` or `python` in the Shell runs Monty, Box's built-in Python subset. `true` by default. With `false`, both names resolve like any other program: a `[tool.python3]` or `[tool.python]`, else the host's `PATH`. |
-| `[gateway]` | table | Settings for every request through the egress gateway: `upgrade_http`, the hosts whose plain `http://` on port 80 the gateway sends as `https://` on port 443. See [`[gateway]`](#gateway). |
+| `[gateway]` | table | Settings for every request through the egress gateway: `upgrade_http`, the hosts whose plain `http://` on port 80 the gateway sends as `https://` on port 443, and `smithy_models`, the models that type per-operation actions. See [`[gateway]`](#gateway). |
 
 The example uses five of the fourteen: `name`, `box_dir`, `policy`, `[agent]`, and one
 `[egress.<name>]` table. It declares no tool, no MCP server, and no telemetry target.
@@ -404,6 +404,7 @@ that sets any of them stores its record at version 45, and an older build refuse
 | Key | Type | Default | Meaning |
 |---|---|---|---|
 | `upgrade_http` | string array | empty | Host names whose plain `http://` request to port 80 the gateway decides and sends as `https://` on port 443. A host name alone: no scheme, port, path, `*` wildcard, or IP address, and no name that ends in a number, such as `0x7f.1`. |
+| `smithy_models` | table array | empty | Smithy 2.0 JSON AST models whose services declare per-operation actions, each `{ path = "<absolute path>", routes = ["<egress route>", …] }`. |
 
 ```toml
 [gateway]
@@ -415,6 +416,45 @@ upgraded request on port 443, as it decides HTTPS to that host, and a credential
 it. A box that sets the list stores its record at version 32, and an older build refuses it.
 [Upgrade plain HTTP to HTTPS](egress.md#upgrade-plain-http-to-https) describes the behaviour and
 its limits.
+
+`smithy_models` lists Smithy 2.0 JSON AST models. Each service a model defines gives each of its
+operations its own policy action, with `context.input.body` typed from the operation's input
+([per-operation actions](policy/actions.md#per-operation-actions)). `path` is the model's
+absolute path. `routes` names the `[egress.<route>]` entries the service is reached on: Box reads
+a request as one of the model's operations only when it goes to a destination of one of those
+routes, so a model's URI templates, `Action` names, and service names never apply to another host:
+
+```toml
+[gateway]
+smithy_models = [{ path = "/etc/acme/models/orders.smithy.json", routes = ["orders"] }]
+
+[egress.orders]
+destinations = ["orders.acme.example"]
+```
+
+Box refuses the configuration at load when an entry names no route, names a route that is no
+`[egress.<route>]` entry, or covers a route whose `[egress.<route>.envelope]` declares no `input`
+member, since that route's typed body would be empty.
+
+One service belongs to one model. Two entries that name the same model file declare its services
+once, on every route the entries list between them. Two different models that declare the same
+service shape ID refuse the box, rather than one replacing the other's operations or routes:
+declare the service in one model, and list every route it is reached on. A service whose policy
+namespace another declared service or an `[mcp.<name>]` server takes refuses the box too, since a
+rule for one would govern the other.
+
+Box reads each model when the box starts, before the workload. A model is authority, as the policy
+is: it may not live in `box_dir`, and the Shell and Python refuse to change it. A model that
+doesn't read, or that is over 32 MiB, refuses the box. So does a rule its types don't fit, when the
+box has no MCP server whose schema could still arrive, and the refusal names the rule; with one,
+such a rule waits for discovery as a per-tool MCP rule does. A rule that reads the input of an
+operation Box left untyped refuses the box either way. A policy check
+(`strands_box::check_policy`) reads the models the same way, and lists the models' `B0504`
+warnings. An operation whose input Box can't lower prints `B0504` and is still its own action, with
+no typed body. The box's policy history keeps each declared operation's typed body, without its
+`@sensitive` members. A box that names a model stores its record at the version
+[stored configuration](native-filesystem-policy.md#stored-configuration-and-rollback) lists, and an
+older build refuses it.
 
 ## `monty`
 
@@ -1386,6 +1426,18 @@ requests out. The current reference for this table is
 | `secret.param` | string | The query-parameter name. Required by, and only valid for, `placement = "query_param"`. |
 | `secret.inject` | string | `phantom` (default) or `always`. `phantom` attaches the real secret only to a request that presents the box's placeholder, and rejects any other. `always` attaches the real secret to every request to the destinations, with or without a placeholder, and the decision record carries an advisory note. Valid only for an `env://` route, a route in a declared scheme, or a credsd token. |
 | `secret.phantom_prefix` | string | The literal prefix of the minted placeholder, before its random suffix. Defaults to `strands_box_`. Set it, such as `sk-ant-`, so a harness that checks its key format accepts the placeholder. At most 64 characters from `A-Z`, `a-z`, `0-9`, `-`, `_`, `.`, `~`. Valid only for an `env://` route, a route in a declared scheme, or a credsd token. |
+| `envelope.operation` | string | The top-level member of each JSON object body to the destinations whose string value names the operation, so `http:request` reads it as `operation` with `protocol = "json-envelope"`. Required in an `[egress.<name>.envelope]` table. See [Name the call of a JSON envelope](egress.md#name-the-call-of-a-json-envelope). |
+| `envelope.service` | string | The member whose string value names the service. |
+| `envelope.input` | string | The member that holds the operation's input. |
+
+<a id="the-body-digest-key"></a>
+
+Each box keeps a body digest key at `private/body-digest.key`: 32 random bytes as 64 hex
+characters, mode `0600`, drawn on the box's first run and kept for every later one. Records state
+a named call's body as its HMAC-SHA-256 under this key, so one box digests one body alike on every
+run. The key is never in a record or a tap. Deleting it draws a new key on the next run, after which
+a body's digest no longer matches the one earlier records state. A key file that is not 64 hex
+characters is refused at start, and the error names the file.
 
 The example takes every default: the key lands in the `Authorization` header with a `Bearer `
 prefix, and only a request that carries the placeholder gets it.
@@ -1400,9 +1452,9 @@ not the spelling the gateway matches a connection against: <reason> ``. A backen
 be a host that another entry re-routes, or a remote MCP server's host. See
 [destinations](egress.md#destinations).
 
-An entry needs a `secret` or a backend. One with neither is refused: `an entry with no secret
-declares only a destination, which policy already decides; give it a secret, add a backend, or set
-protocol = "mcp" for a remote MCP server`. `protocol` on this table takes `http` alone; declare a
+An entry needs a `secret`, a backend, or an `envelope`. One with none is refused: `an entry with no
+secret declares only a destination, which policy already decides; give it a secret, add a backend,
+declare an envelope, or set protocol = "mcp" for a remote MCP server`. `protocol` on this table takes `http` alone; declare a
 remote MCP server as `[mcp.<name>]` with `type = "http"`, which the next section describes.
 
 An `aws://` route signs inside the box, so it takes no `header`, `prefix`, `placement`, `param`,

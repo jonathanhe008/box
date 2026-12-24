@@ -217,9 +217,25 @@ log record's `event_name` field is `strands.box.policy.decision`, and the scope 
 | The governing rule | `strands.box.policy.rule`, `.description`, `.category`, and `.determining.ids`, which lists every policy that determined the decision |
 | Correlation | `strands.box.request.id` on an egress decision, `jsonrpc.request.id` on an MCP request, and `strands.box.trace.parent_span_id` on the log record |
 | What it was about | `server.address` and `server.port` on a network decision, `http.request.method` on a request, `file.path` on an `fs:*` decision, and `process.command`, `process.command_args`, and `process.working_directory` on a shell decision |
+| The call an HTTP request makes | `strands.box.http.protocol` and `.body_state`, and `rpc.service` and `rpc.method` for the service and operation, as [`http:request`](policy/actions.md#network) reads them; `rpc.system` is `aws-api` for `aws-json` and `aws-query`. `strands.box.http.body.keyed_digest` is the HMAC-SHA-256 of a named call's body of at most 1 MiB, as `hmac-sha256:` and lowercase hex, keyed with the box's [body digest key](config.md#the-body-digest-key) |
 
-`strands.box.policy.verdict` holds `deny` or `permit`. `strands.box.policy.cause` holds one of six
-values: `permitted`, `forbidden`, `no_match`, `policy_pending`, `internal_fault`, and `enforcement`.
+The keys are on each decision about an HTTP request that is no WebSocket handshake. `rpc.service`
+and `rpc.method` are present when the request names them. Each holds a name: an identifier, a shape
+name, or identifiers joined by `.` or `/`. A request the gateway refuses for naming two calls
+carries none of them; its `.reason` says why. The digest tells which records carry the same body,
+such as a retried call: one box gives one body the same digest on every run, and a reader without
+the key can't test a guessed body against it.
+
+A request whose operation a [declared model](config.md#gateway) types also carries
+`strands.box.http.operation_type`: `read` for an operation the model marks `@readonly`, else
+`write`. When a per-operation rule decided it, `.action` names the per-operation action, such as
+`com_example_Orders::Action::"CancelOrder"`, and `.rule` that rule; when none did, the record names
+the `http:request` rule that admitted it. A `@sensitive` member reaches no record.
+
+`strands.box.policy.verdict` holds `deny` or `permit`. `strands.box.policy.cause` holds one of seven
+values: `permitted`, `forbidden`, `no_match`, `policy_pending`, `internal_fault`, `enforcement`,
+and `body_unreadable`, for a [per-operation action](policy/actions.md#per-operation-actions) a rule
+names whose body Box couldn't read.
 
 In [log-only mode](policy.md#log-only-mode), a denial that Box let through keeps `verdict = deny` and
 the policy's own cause and rules, and also carries `strands.box.policy.enforced = false`. The run's

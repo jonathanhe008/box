@@ -1049,6 +1049,34 @@ fn authority_sources_cannot_live_inside_the_box_directory() {
         text(&policy_output)
     );
     assert!(!fixture.box_directory.join("private").exists());
+
+    // A Smithy model types which operations policy tells apart, so it is authority too.
+    std::fs::remove_file(&inside_policy).expect("clear root");
+    let inside_model = fixture.box_directory.join("orders.smithy.json");
+    std::fs::write(&inside_model, r#"{"smithy":"2.0","shapes":{}}"#).expect("inside model");
+    std::fs::write(
+        &fixture.config,
+        format!(
+            "name = \"contract\"\nbox_dir = {:?}\n[gateway]\n\
+             smithy_models = [{{ path = {:?}, routes = [\"orders\"] }}]\n\
+             [egress.orders]\ndestinations = [\"orders.acme.example\"]\n\
+             [egress.orders.envelope]\noperation = \"Operation\"\ninput = \"Input\"\n\
+             [agent]\ncommand = [{:?}]\nworkspace = {:?}\n",
+            fixture.box_directory.display().to_string(),
+            inside_model.display().to_string(),
+            no_op_program(),
+            fixture.workspace.display().to_string(),
+        ),
+    )
+    .expect("configuration");
+    let model_output = fixture.run(&fixture.config, &[]);
+    assert!(
+        text(&model_output).contains("`[gateway] smithy_models` model")
+            && text(&model_output).contains("inside `box_dir`"),
+        "{}",
+        text(&model_output)
+    );
+    assert!(!fixture.box_directory.join("private").exists());
 }
 
 #[cfg(unix)]

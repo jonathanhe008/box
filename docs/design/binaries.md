@@ -178,6 +178,10 @@ copy and its links when the digest changes. It replaces nothing while the worklo
 and broker use the same protocol code. The broker refuses a request with a different protocol
 version.
 
+The trusted process also keeps the box's body digest key in `private/body-digest.key`, which it
+draws on the first run. The egress gateway keys each record's body digest with it, and no record or
+tap holds it. See [the body digest key](../user/config.md#the-body-digest-key).
+
 ## How the three fit together
 
 | Binary | Where it runs | Started by | Lifetime |

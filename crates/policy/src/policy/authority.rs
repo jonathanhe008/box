@@ -42,6 +42,10 @@ struct SourceRequestSchema {
     schema: Result<Arc<RequestSchema>, Arc<PolicyError>>,
 }
 
+/// One authored rule: its position, its macro-expanded text, and the per-tool actions its head
+/// names.
+pub(super) type AuthoredRule = (usize, String, BTreeSet<(String, String)>);
+
 #[derive(Debug, Clone)]
 struct ProposalState {
     operator: Operator,
@@ -324,6 +328,66 @@ impl Authority {
         }
     }
 
+    /// Each authored rule, by its position, as its macro-expanded text and the per-tool actions
+    /// its head names; empty when the authority was not opened for staging.
+    pub(super) fn authored_rules(&self) -> Vec<AuthoredRule> {
+        let Ok(proposal) = self.proposal.lock() else {
+            return Vec::new();
+        };
+        proposal.as_ref().map_or_else(Vec::new, |proposal| {
+            proposal
+                .candidates
+                .iter()
+                .map(|candidate| {
+                    (
+                        candidate.ordinal,
+                        candidate.expanded_source.clone(),
+                        candidate.head_tools.clone(),
+                    )
+                })
+                .collect()
+        })
+    }
+
+    /// Each rule of the complete policy that does not validate against every schema staged so
+    /// far, named by its `@id` or position, with why; `None` when every rule validates, or when
+    /// the authority was not opened for staging.
+    pub(super) fn complete_refusal(&self) -> Option<String> {
+        let proposal = self.proposal.lock().ok()?;
+        let proposal = proposal.as_ref()?;
+        let refused = check_canonical_policy_set(
+            &proposal.complete_policy_set(),
+            &proposal.grammar_schemas,
+            &proposal.schema_sources(),
+            &proposal.operator,
+            &[],
+        )
+        .err()?;
+        let named: Vec<String> = refused
+            .findings
+            .iter()
+            .map(|finding| {
+                let rules: Vec<String> = finding
+                    .rules()
+                    .iter()
+                    .map(|rule| match rule.id() {
+                        Some(id) => format!("rule {id:?}"),
+                        None => format!("rule {}", rule.position()),
+                    })
+                    .collect();
+                match rules.as_slice() {
+                    [] => finding.message().to_string(),
+                    rules => format!("{}: {}", rules.join(", "), finding.message()),
+                }
+            })
+            .collect();
+        Some(if named.is_empty() {
+            refused.error.to_string()
+        } else {
+            named.join("; ")
+        })
+    }
+
     /// Returns the selected schema's authority while its live lock remains held.
     fn stage_mcp_schema_locked<'a>(
         &'a self,
@@ -505,6 +569,58 @@ impl Authority {
         request: ActionRequest<'_>,
     ) -> (Decision, Option<RequestId>) {
         self.decide_as_authored(governed, principal, request)
+    }
+
+    /// Whether an authored rule's head names `identity`'s per-tool or per-operation action. A
+    /// poisoned or absent proposal reads as named, so an unreadable body still denies.
+    #[cfg(feature = "egress-adapter")]
+    pub(super) fn names_action(&self, identity: &ActionIdentity) -> bool {
+        let ActionIdentity::McpTool { namespace, tool } = identity else {
+            return false;
+        };
+        let named = (namespace.clone(), tool.clone());
+        self.proposal.lock().map_or(true, |proposal| {
+            proposal.as_ref().is_none_or(|proposal| {
+                proposal
+                    .candidates
+                    .iter()
+                    .any(|candidate| candidate.head_tools.contains(&named))
+            })
+        })
+    }
+
+    /// Whether a rule's head names any action of `namespace`; a poisoned or absent proposal reads
+    /// as named, so a body whose call Box can't read still denies.
+    #[cfg(feature = "egress-adapter")]
+    pub(super) fn names_any_action_of(&self, namespace: &str) -> bool {
+        self.proposal.lock().map_or(true, |proposal| {
+            proposal.as_ref().is_none_or(|proposal| {
+                proposal.candidates.iter().any(|candidate| {
+                    candidate
+                        .head_tools
+                        .iter()
+                        .any(|(named, _)| named == namespace)
+                })
+            })
+        })
+    }
+
+    /// Whether `request` fits the staged schema of `identity`'s action; an action not staged yet
+    /// fits, since its refinement decides it as pending.
+    #[cfg(feature = "egress-adapter")]
+    pub(super) fn conforms(
+        &self,
+        principal: &Principal,
+        request: &Request<'_>,
+        identity: &ActionIdentity,
+    ) -> bool {
+        self.live.lock().is_ok_and(|live| {
+            let schema = live.engine.request_schema();
+            identity
+                .cedar_uid()
+                .is_ok_and(|action| !schema.declares_tool_action(&action))
+                || schema.admits(principal, request, identity)
+        })
     }
 
     /// Whether log-only mode applies to `live`: it is on, and an authored policy is installed, so
@@ -1605,6 +1721,7 @@ permit(principal, action == Box::Action::"mcp:call", resource) when { context.in
                     body_bytes: 1,
                     intercepted: true,
                     websocket: false,
+                    view: crate::HttpView::UNKNOWN,
                 }),
             )
             .1
@@ -1621,6 +1738,7 @@ permit(principal, action == Box::Action::"mcp:call", resource) when { context.in
             status: Some(200),
             intercepted: true,
             websocket: false,
+            view: crate::HttpView::UNKNOWN,
         }
     }
 

@@ -21,6 +21,7 @@ use crate::error::{ProxyError, Result};
 use crate::mcp::{
     McpTarget, McpTargetIdentity, canonicalize_mcp_frame, mcp_denial_response, normalize_path,
 };
+use crate::protocol::{ProtocolView, RequestParts};
 use crate::proxy::websocket::{self, Handshake};
 
 /// Check the CONNECT binding of a request read in a TLS tunnel, then run [`run_l7_legs`].
@@ -210,13 +211,16 @@ async fn run_l7_legs(
         ));
     }
 
+    let envelope = state.envelope_for(&req.target.as_destination());
     // A body over the read limit streams only when nothing before the upstream needs it whole: a
-    // credential (a SigV4 route hashes the payload), a backend re-route (which may sign it), and an
-    // MCP server (whose frame is classified) all read `req.body`, so each keeps the limit. A
-    // WebSocket handshake with a body never reaches here: the handshake check above refuses it.
+    // credential (a SigV4 route hashes the payload), a backend re-route (which may sign it), an
+    // MCP server (whose frame is classified), and a declared envelope (whose body names the
+    // operation) all read `req.body`, so each keeps the limit. A WebSocket handshake with a body
+    // never reaches here: the handshake check above refuses it.
     if let Some(streamed) = &streamed
         && let Some(reason) = unstreamable(
             mcp,
+            envelope.is_some(),
             backend.is_some(),
             state.controls.matches_any(&req.target.as_destination()),
         )
@@ -228,6 +232,45 @@ async fn run_l7_legs(
                 streamed.len, state.config.response_limits.max_body_bytes
             )
             .as_bytes(),
+        ));
+    }
+    // The protocol view reads the request as the workload sent it, before any capability attaches
+    // a credential, so it never holds an injected header or body value. A WebSocket handshake
+    // names no operation.
+    let protocol_view = (!websocket).then(|| {
+        let routes = state.routes_for(&req.target.as_destination());
+        let directory = state.effect_interceptor.operations(&routes);
+        let view = ProtocolView::classify_declared(
+            RequestParts {
+                method: &method,
+                path: &workload_path,
+                query: &req.target.query,
+                headers: &req.headers,
+                body: &req.body,
+                unread_body: streamed.is_some(),
+            },
+            envelope,
+            directory.as_deref(),
+        );
+        // The digest is keyed, so a record names which bodies are alike without letting a reader
+        // test a guessed body against it. Only a named call's body, up to the bound the view reads
+        // a name from, is digested.
+        match &state.config.body_digest_key {
+            Some(key)
+                if view.operation().is_some()
+                    && !req.body.is_empty()
+                    && req.body.len() <= crate::protocol::MAX_NAMED_BODY_BYTES =>
+            {
+                view.with_body_digest(key.digest(&req.body))
+            }
+            _ => view,
+        }
+    });
+    // A request that names its operation two ways could be judged as one and served as the other.
+    if let Some(reason) = protocol_view.as_ref().and_then(ProtocolView::ambiguity) {
+        return Ok(refuse(
+            &format!("protocol framing refused: {reason}"),
+            WorkloadResponse::refusal(400, b"ambiguous protocol framing"),
         ));
     }
     let mut response_checks = match state.controls.apply_exchange_request(&mut req) {
@@ -401,6 +444,7 @@ async fn run_l7_legs(
         body_bytes: body_bytes(forwarded_body.len()),
         intercepted,
         websocket,
+        protocol: protocol_view.as_ref(),
         mcp: mcp_target.as_ref().map(|(server, target)| {
             let server = *server;
             match &target.identity {
@@ -655,9 +699,16 @@ fn plain_host_header(connect: &ConnectRequest, upgraded: bool) -> String {
 }
 
 /// Why a body over the read limit cannot stream to this destination, or `None` when it can.
-fn unstreamable(mcp: bool, backend: bool, credential: bool) -> Option<&'static str> {
+fn unstreamable(
+    mcp: bool,
+    envelope: bool,
+    backend: bool,
+    credential: bool,
+) -> Option<&'static str> {
     if mcp {
         Some("for an MCP server, whose frames the gateway reads whole")
+    } else if envelope {
+        Some("for a route that declares a JSON envelope, whose body names the operation")
     } else if backend {
         Some("for a re-routed destination, which may sign the body")
     } else if credential {

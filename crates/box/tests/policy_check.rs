@@ -89,6 +89,69 @@ fn a_check_reads_a_declared_secret_source_with_no_experimental_switch() {
     );
 }
 
+/// **A check declares a configuration's Smithy models as `run` does**, so it refuses a rule the
+/// models' types don't fit and a model that doesn't read, and passes a rule that fits.
+#[test]
+fn a_check_declares_the_smithy_models_as_run_does() {
+    let directory = tempfile::tempdir().expect("a directory");
+    let fixture = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../policy/tests/fixtures/acme-orders.smithy.json"
+    );
+    let unreadable = directory.path().join("unreadable.smithy.json");
+    std::fs::write(&unreadable, r#"{"smithy":"3.0","shapes":{}}"#).expect("write the model");
+    let extra = |model: &str| {
+        format!(
+            "policy = \"policy.dw\"\n[gateway]\n\
+             smithy_models = [{{ path = {model:?}, routes = [\"orders\"] }}]\n\
+             [egress.orders]\ndestinations = [\"orders.acme.example\"]\n\
+             [egress.orders.envelope]\noperation = \"Operation\"\ninput = \"Input\"\n"
+        )
+    };
+    let rule = |member: &str| {
+        format!(
+            "permit (principal, action == Box::Action::\"http:request\", resource);\n\
+             forbid (principal, action == com_example_Orders::Action::\"GetOrder\", resource)\n\
+             when {{ context.input has body && {guard}context.input.body.{member} == \"ORD-1\" }};\n",
+            // A declared member is client-optional, so a rule that fits guards it with `has`; a
+            // member the model doesn't declare doesn't fit either way.
+            guard = if member == "orderId" {
+                "context.input.body has orderId && "
+            } else {
+                ""
+            }
+        )
+    };
+    let fits = strands_box::check_policy(configuration(
+        directory.path(),
+        &extra(fixture),
+        Some(&rule("orderId")),
+    ))
+    .expect("the check runs");
+    assert!(fits.errors().is_empty(), "{:?}", fits.errors());
+    let misfit = strands_box::check_policy(configuration(
+        directory.path(),
+        &extra(fixture),
+        Some(&rule("shippedTo")),
+    ))
+    .expect("the check runs");
+    assert!(!misfit.errors().is_empty(), "a rule the model doesn't fit");
+    let refused = strands_box::check_policy(configuration(
+        directory.path(),
+        &extra(&unreadable.display().to_string()),
+        Some(&rule("orderId")),
+    ))
+    .expect("the check runs");
+    assert!(
+        refused
+            .errors()
+            .iter()
+            .any(|finding| finding.message().contains("the Smithy model is refused")),
+        "{:?}",
+        refused.errors()
+    );
+}
+
 #[test]
 fn a_check_writes_nothing() {
     let directory = tempfile::tempdir().expect("a directory");

@@ -128,14 +128,25 @@ pub fn check_resource_limits(values: &[(ResourceLimit, &str)]) -> Result<(), Res
 
 /// Check the policy that a Box configuration selects, as a box checks it when it opens.
 pub fn check_policy(config: PathBuf) -> Result<PolicyCheck, CheckFailed> {
-    let (source, complete, grammars) =
-        record::config::read_checked_policy(&config).map_err(CheckFailed)?;
+    let checked = record::config::read_checked_policy(&config).map_err(CheckFailed)?;
     let operator = record::config::policy_operator().map_err(CheckFailed)?;
+    let sources = checked.policy.as_slice();
+    // A declared model is staged before the workload, so `check` declares it as `run` does.
+    if !checked.smithy_models.is_empty() {
+        return Ok(policy::PolicyEngine::check_with_smithy_models(
+            &operator,
+            sources,
+            checked.complete,
+            &checked.grammars,
+            &checked.smithy_models,
+            &checked.mcp_names,
+        ));
+    }
     Ok(policy::PolicyEngine::check_with_grammars(
         &operator,
-        source.as_slice(),
-        complete,
-        &grammars,
+        sources,
+        checked.complete,
+        &checked.grammars,
     ))
 }
 
