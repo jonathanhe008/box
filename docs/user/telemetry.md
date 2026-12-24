@@ -233,7 +233,7 @@ with every `strands.box.` key removed, so the agent cannot claim one.
 `strands.box.policy.verdict` holds `deny` or `permit`. `strands.box.policy.cause` holds one of six
 values: `permitted`, `forbidden`, `no_match`, `policy_pending`, `internal_fault`, and `enforcement`.
 
-In [log-only mode](policy.md#log-only-mode), a denial that Box let through keeps `verdict = deny` and
+In [log-only mode](policy.md#log-only-mode), and for a [log-only rule](policy.md#a-rules-enforcement), a denial that Box let through keeps `verdict = deny` and
 the policy's own cause and rules, and also carries `strands.box.policy.enforced = false`. The run's
 first such denial also carries `strands.box.policy.first_flip = true`, because later decisions can
 differ from what an enforcing run would decide. `strands.box.policy.would_deny.ids` lists every
@@ -356,6 +356,7 @@ A control-plane record states one change to the authority this box holds. The sc
 | `strands.box.control.digest` | on `policy_installed`, the SHA-256 of each policy source's text, as `sha256:` and lowercase hex, comma-separated in the order the subject names the sources. Absent when no policy source is composed. On `extension_started`, the SHA-256 of the extension's program file |
 | `strands.box.control.origin` | on a `policy_installed` or `policy_refused` record an extension's `policy/set` or `policy/remove` caused, the source that changed, as `<extension>/<name>` |
 | `strands.box.control.origin_version` | with `strands.box.control.origin`, the version `policy/set` gave it. Absent on a removal |
+| `strands.box.control.log_only.ids` | on `policy_installed`, each installed rule that states [`@enforcement("log_only")`](policy.md#a-rules-enforcement), by its `@id` or engine id, comma-separated. Absent when there is none |
 
 A `workload_started` record states that the box finished its setup and the workload is running inside
 its containment. The box writes `box_started` before it records `policy_installed` and builds the sandbox, and

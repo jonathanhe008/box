@@ -581,7 +581,14 @@ async fn hosted(
             for warning in engine.warnings() {
                 ::diagnostics::diag!({ warning.code() }, "{warning}");
             }
-            collector.control(identity.installed(enforcement.as_str()));
+            let log_only = engine.log_only_rules();
+            crate::run::telemetry::write_log_only_rules_disclosure(
+                enforcement.as_str(),
+                &log_only,
+                ::diagnostics::stderr().lock(),
+            )
+            .map_err(|source| ConfigError::Disclosure { source })?;
+            collector.control(identity.installed(enforcement.as_str(), log_only));
             engine
         }
         Err(refusal) => {
@@ -1256,6 +1263,25 @@ mod tests {
             "goes ahead",
         ] {
             assert!(text.contains(named), "{named}: {text}");
+        }
+    }
+
+    /// **An enforcing box names each log-only rule at startup**; a log-only box or a policy with
+    /// none prints no such line.
+    #[test]
+    fn startup_discloses_each_log_only_rule_of_an_enforcing_box() {
+        use crate::run::telemetry::write_log_only_rules_disclosure;
+        let rules = ["watch-api".to_string(), "policy_3".to_string()];
+        let mut enforcing = Vec::new();
+        write_log_only_rules_disclosure("enforce", &rules, &mut enforcing).expect("writes");
+        let text = String::from_utf8(enforcing).expect("UTF-8");
+        for named in ["B0218", "watch-api, policy_3", "enforced = false"] {
+            assert!(text.contains(named), "{named}: {text}");
+        }
+        for (enforcement, rules) in [("log_only", &rules[..]), ("enforce", &[][..])] {
+            let mut silent = Vec::new();
+            write_log_only_rules_disclosure(enforcement, rules, &mut silent).expect("writes");
+            assert!(silent.is_empty(), "{enforcement}");
         }
     }
 

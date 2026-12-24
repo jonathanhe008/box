@@ -24,6 +24,14 @@ fn validate(text: &str) -> Result<(), PolicyError> {
     PolicyEngine::validate(&Operator::unanchored(), &[source(text)])
 }
 
+/// What the refusal of an unknown annotation says Box reads.
+const KNOWN: &str = "Box reads only `@id`, `@description`, and `@enforcement`; keep any other \
+                     note as a `//` comment";
+
+/// What the refusal of a repeated annotation tells its author.
+const ONE_OF_EACH: &str =
+    "a rule carries each of `@id`, `@description`, and `@enforcement` at most once, so keep one";
+
 const RESERVED_ACTION: &str = r#"
     permit(principal == Box::Agent::"self", action == Box::Action::"shell:exec", resource);
     @id("other-only")
@@ -218,9 +226,10 @@ fn an_unknown_annotation_is_refused_and_the_refusal_names_it_its_rule_and_a_know
     let reason = unknown_annotation_refusal(validate(UNKNOWN_ANNOTATION));
     assert_eq!(
         reason,
-        "rule @id(\"no_new_dependencies\") (rule 2) carries the unknown annotation `@reason` \
-         (did you mean `@description`?); Box reads only `@id` and `@description`; keep any \
-         other note as a `//` comment"
+        format!(
+            "rule @id(\"no_new_dependencies\") (rule 2) carries the unknown annotation `@reason` \
+             (did you mean `@description`?); {KNOWN}"
+        )
     );
     assert_eq!(
         unknown_annotation_refusal(open(UNKNOWN_ANNOTATION).map(|_| ())),
@@ -228,9 +237,10 @@ fn an_unknown_annotation_is_refused_and_the_refusal_names_it_its_rule_and_a_know
     );
     assert_eq!(
         PolicyError::UnknownAnnotation(reason.clone()).to_string(),
-        "policy uses an unknown annotation: rule @id(\"no_new_dependencies\") (rule 2) carries \
-         the unknown annotation `@reason` (did you mean `@description`?); Box reads only `@id` \
-         and `@description`; keep any other note as a `//` comment"
+        format!(
+            "policy uses an unknown annotation: rule @id(\"no_new_dependencies\") (rule 2) \
+             carries the unknown annotation `@reason` (did you mean `@description`?); {KNOWN}"
+        )
     );
 
     let check = PolicyEngine::check(&Operator::unanchored(), &[source(UNKNOWN_ANNOTATION)], true);
@@ -243,10 +253,7 @@ fn an_unknown_annotation_is_refused_and_the_refusal_names_it_its_rule_and_a_know
     );
     assert_eq!(
         finding.help(),
-        Some(
-            "did you mean `@description`? Box reads only `@id` and `@description`; keep any \
-             other note as a `//` comment"
-        )
+        Some(format!("did you mean `@description`? {KNOWN}").as_str())
     );
     let rule = &finding.rules()[0];
     assert_eq!(
@@ -259,28 +266,32 @@ fn an_unknown_annotation_is_refused_and_the_refusal_names_it_its_rule_and_a_know
     ));
     assert_eq!(
         every_one,
-        "the permit rule with no @id (rule 1) carries the unknown annotations `@ID` (did you \
-         mean `@id`?) and `@reviewed` (did you mean `@description`?); Box reads only `@id` and \
-         `@description`; keep any other note as a `//` comment"
+        format!(
+            "the permit rule with no @id (rule 1) carries the unknown annotations `@ID` (did you \
+             mean `@id`?) and `@reviewed` (did you mean `@description`?); {KNOWN}"
+        )
     );
     assert_eq!(
         unknown_annotation_refusal(validate(
             r#"@identity("a") @idle_reason("b")
                permit(principal, action == Box::Action::"fs:read", resource);"#,
         )),
-        "the permit rule with no @id (rule 1) carries the unknown annotations `@identity` (did \
-         you mean `@description`?) and `@idle_reason` (did you mean `@description`?); Box reads \
-         only `@id` and `@description`; keep any other note as a `//` comment"
+        format!(
+            "the permit rule with no @id (rule 1) carries the unknown annotations `@identity` \
+             (did you mean `@description`?) and `@idle_reason` (did you mean `@description`?); \
+             {KNOWN}"
+        )
     );
     assert_eq!(
         unknown_annotation_refusal(validate(
             r#"@owner("team-a") permit(principal, action == Box::Action::"fs:read", resource);
                @id("b") @reviewed forbid(principal, action == Box::Action::"fs:write", resource);"#,
         )),
-        "the permit rule with no @id (rule 1) carries the unknown annotation `@owner` (did you \
-         mean `@description`?); rule @id(\"b\") (rule 2) carries the unknown annotation \
-         `@reviewed` (did you mean `@description`?); Box reads only `@id` and `@description`; \
-         keep any other note as a `//` comment"
+        format!(
+            "the permit rule with no @id (rule 1) carries the unknown annotation `@owner` (did \
+             you mean `@description`?); rule @id(\"b\") (rule 2) carries the unknown annotation \
+             `@reviewed` (did you mean `@description`?); {KNOWN}"
+        )
     );
 }
 
@@ -305,9 +316,10 @@ fn every_staged_load_path_refuses_an_unknown_annotation_on_a_rule_that_waits_for
     let waiting = r#"permit(principal, action == Box::Action::"shell:exec", resource);
         @id("alpha_read") @reason("Reads need review")
         forbid(principal, action == alpha::Action::"read", resource);"#;
-    let expected = "rule @id(\"alpha_read\") (rule 2) carries the unknown annotation `@reason` \
-                    (did you mean `@description`?); Box reads only `@id` and `@description`; \
-                    keep any other note as a `//` comment";
+    let expected = format!(
+        "rule @id(\"alpha_read\") (rule 2) carries the unknown annotation `@reason` (did you \
+         mean `@description`?); {KNOWN}"
+    );
     assert_eq!(
         unknown_annotation_refusal(PolicyEngine::validate_staged(&[source(waiting)])),
         expected
@@ -322,10 +334,7 @@ fn every_staged_load_path_refuses_an_unknown_annotation_on_a_rule_that_waits_for
     );
     assert_eq!(
         finding.help(),
-        Some(
-            "did you mean `@description`? Box reads only `@id` and `@description`; keep any \
-             other note as a `//` comment"
-        )
+        Some(format!("did you mean `@description`? {KNOWN}").as_str())
     );
     let history = tempfile::tempdir().expect("history directory");
     match PolicyEngine::open_staged(
@@ -376,7 +385,7 @@ fn a_repeated_id_or_description_is_refused_and_the_refusal_names_the_rule_and_bo
             None,
         ),
     ];
-    let help = "a rule carries `@id` and `@description` at most once each, so keep one";
+    let help = ONE_OF_EACH;
     for (text, message, id) in cases {
         let expected = format!("{message}; {help}");
         assert_eq!(repeated_annotation_refusal(validate(text)), expected);
@@ -415,8 +424,8 @@ fn a_repeated_id_or_description_is_refused_and_the_refusal_names_the_rule_and_bo
 fn a_repeated_id_is_refused_before_another_refusal_names_the_rule_by_its_first_id() {
     // Without the repeated-annotation pass running first, the `::error` and unknown-annotation
     // refusals name this rule `first-id`, and a decision names it `second-id`.
-    let expected = "rule 2 carries `@id` 2 times (\"first-id\", \"second-id\"); a rule carries \
-                    `@id` and `@description` at most once each, so keep one";
+    let expected =
+        format!("rule 2 carries `@id` 2 times (\"first-id\", \"second-id\"); {ONE_OF_EACH}");
     let mcp_error = r#"permit(principal, action == Box::Action::"fs:read", resource);
         @id("first-id") @id("second-id")
         forbid(principal, action == Box::Action::"shell:exec", resource)
@@ -441,9 +450,10 @@ fn every_staged_load_path_refuses_a_repeated_annotation_on_a_rule_that_waits_for
     let waiting = r#"permit(principal, action == Box::Action::"shell:exec", resource);
         @id("alpha_read") @description("one") @description("two")
         forbid(principal, action == alpha::Action::"read", resource);"#;
-    let expected = "rule @id(\"alpha_read\") (rule 2) carries `@description` 2 times (\"one\", \
-                    \"two\"); a rule carries `@id` and `@description` at most once each, so keep \
-                    one";
+    let expected = format!(
+        "rule @id(\"alpha_read\") (rule 2) carries `@description` 2 times (\"one\", \"two\"); \
+         {ONE_OF_EACH}"
+    );
     assert_eq!(
         repeated_annotation_refusal(PolicyEngine::validate_staged(&[source(waiting)])),
         expected

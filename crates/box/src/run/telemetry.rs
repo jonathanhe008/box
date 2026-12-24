@@ -88,10 +88,16 @@ impl PolicyIdentity {
         self
     }
 
-    /// The `policy_installed` record for these sources, stating how their verdicts apply.
-    pub(crate) fn installed(&self, enforcement: &'static str) -> ControlRecord {
+    /// The `policy_installed` record for these sources, stating how their verdicts apply and
+    /// naming each `log_only` rule.
+    pub(crate) fn installed(
+        &self,
+        enforcement: &'static str,
+        log_only: Vec<String>,
+    ) -> ControlRecord {
         let record = ControlRecord::completed(ControlOperation::PolicyInstalled, &self.subject)
-            .enforcing(enforcement);
+            .enforcing(enforcement)
+            .logging_only(log_only);
         match &self.digest {
             Some(digest) => record.digested(digest),
             None => record,
@@ -102,6 +108,33 @@ impl PolicyIdentity {
     pub(crate) fn refused(&self, reason: &str) -> ControlRecord {
         ControlRecord::refused(ControlOperation::PolicyRefused, &self.subject, reason)
     }
+}
+
+/// Disclose each rule an enforcing box logs instead of enforcing, by its `@id` or engine id.
+pub(crate) fn write_log_only_rules_disclosure(
+    enforcement: &str,
+    rules: &[String],
+    mut output: impl io::Write,
+) -> io::Result<()> {
+    if enforcement == "log_only" || rules.is_empty() {
+        return Ok(());
+    }
+    let named: String = rules
+        .iter()
+        .map(|rule| {
+            rule.chars()
+                .flat_map(char::escape_default)
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    ::diagnostics::diag!(
+        into output,
+        B0218,
+        "these policy rules run in log-only mode: {named}. A denial one of them determines is \
+         recorded with enforced = false, and the action goes ahead when the rest of the policy \
+         permits it."
+    )
 }
 
 /// `text`'s SHA-256 as `sha256:` and lowercase hex, which `sha256sum` prints for the same bytes.
