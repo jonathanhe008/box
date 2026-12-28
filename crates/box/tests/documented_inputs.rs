@@ -126,6 +126,13 @@ fn every_documented_credential_key_exists_in_the_entry() {
          and this test would pass vacuously: {backend_fields:?}"
     );
 
+    let envelope_fields = fields_of(&config, "struct EgressEnvelope {");
+    assert!(
+        envelope_fields.iter().any(|name| name == "operation"),
+        "the field reader found no `operation` on EgressEnvelope, so the envelope keys are \
+         unchecked and this test would pass vacuously: {envelope_fields:?}"
+    );
+
     // A key row leads with the key: `| `name` | default | meaning |`.
     let mut missing = Vec::new();
     let mut checked = 0;
@@ -159,6 +166,7 @@ fn every_documented_credential_key_exists_in_the_entry() {
                 Some(_) => false,
                 None => backend_fields.iter().any(|name| name == rest),
             },
+            Some(("envelope", field)) => envelope_fields.iter().any(|name| name == field),
             Some(_) => false,
             None => declared.iter().any(|name| name == claimed),
         };

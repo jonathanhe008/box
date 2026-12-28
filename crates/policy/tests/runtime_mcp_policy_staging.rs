@@ -71,6 +71,7 @@ fn http_request() -> Request<'static> {
         body_bytes: 10,
         intercepted: true,
         websocket: false,
+        view: policy::HttpView::UNKNOWN,
     }
 }
 
@@ -2856,6 +2857,7 @@ fn partial_staging_retains_the_unchanged_authority_and_adds_the_staged_tool() {
                     status: Some(200),
                     intercepted: true,
                     websocket: false,
+                    view: policy::HttpView::UNKNOWN,
                 },
             )
             .expect("the existing authority records history");
@@ -3018,6 +3020,7 @@ fn discovering_record_observes_an_outcome() {
                 status: Some(200),
                 intercepted: true,
                 websocket: false,
+                view: policy::HttpView::UNKNOWN,
             },
         )
         .expect("record observes an outcome while discovering");
@@ -3409,6 +3412,7 @@ fn an_existing_store_uses_one_batch_and_retains_temporal_state() {
                     status: Some(200),
                     intercepted: true,
                     websocket: false,
+                    view: policy::HttpView::UNKNOWN,
                 },
             )
             .expect("the delivery records");

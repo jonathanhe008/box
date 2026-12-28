@@ -19,8 +19,10 @@ use rustls::ClientConfig;
 
 use self::ca::EphemeralCa;
 use self::handle::BoundTransport;
+use self::resolve::DnsCache;
 use crate::audit::EgressDecision;
 use crate::capability::CapabilitySet;
+use crate::client::pool::IdlePool;
 use crate::effect::EffectInterceptor;
 use crate::error::{ProxyError, Result};
 use crate::seams::Emitter;
@@ -107,6 +109,43 @@ pub struct MitmConfig {
     /// Who receives a copy of each exchange to a host it taps, the request before any edit and the
     /// response after redaction; `None` copies nothing.
     pub exchange_tap: Option<std::sync::Arc<dyn crate::ExchangeTap>>,
+    /// The headers the box owns on egress routes: on each request, the workload's copies are
+    /// stripped and the box's values set, after the exchange tap's copy, in the credentials' fold
+    /// and before their signature; `None` edits nothing.
+    pub context: Option<std::sync::Arc<dyn crate::ContextCapability>>,
+    /// The destinations whose JSON object bodies name their call in a declared envelope.
+    pub envelopes: Vec<(credentials::DestinationPattern, crate::JsonEnvelope)>,
+    /// The key a named call's body digest is keyed with; `None` digests no body.
+    pub body_digest_key: Option<BodyDigestKey>,
+    /// The route name of each destination pattern. A declared operation is identified only on a
+    /// destination of a route its declaration names; empty identifies none.
+    pub routes: Vec<(credentials::DestinationPattern, String)>,
+}
+
+/// The key of a request body's HMAC-SHA-256 digest. Its `Debug` prints no key byte.
+#[derive(Clone)]
+pub struct BodyDigestKey(ring::hmac::Key);
+
+impl BodyDigestKey {
+    /// The key over `bytes`, such as 32 random bytes one box keeps for all its runs.
+    #[must_use]
+    pub fn new(bytes: &[u8; 32]) -> Self {
+        Self(ring::hmac::Key::new(ring::hmac::HMAC_SHA256, bytes))
+    }
+
+    /// The HMAC-SHA-256 of `body` under this key, as a record's body digest names it.
+    #[must_use]
+    pub fn digest(&self, body: &[u8]) -> [u8; 32] {
+        let mut digest = [0u8; 32];
+        digest.copy_from_slice(ring::hmac::sign(&self.0, body).as_ref());
+        digest
+    }
+}
+
+impl std::fmt::Debug for BodyDigestKey {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("BodyDigestKey(<redacted>)")
+    }
 }
 
 /// Where a re-routed destination dials, and how the upstream leg speaks to it.
@@ -153,6 +192,10 @@ impl Default for MitmConfig {
             backends: Vec::new(),
             upgrade_http: Vec::new(),
             exchange_tap: None,
+            context: None,
+            envelopes: Vec::new(),
+            body_digest_key: None,
+            routes: Vec::new(),
         }
     }
 }
@@ -179,6 +222,10 @@ pub(crate) struct SharedState {
     pub(crate) reply_copies: Arc<body::CopyBudget>,
     /// The TCP address this gateway listens on, which it never dials; `None` for AF_UNIX.
     pub(crate) listening: Option<SocketAddr>,
+    /// Idle upstream connections a later request to the same decided address can reuse.
+    pub(crate) pool: Arc<IdlePool>,
+    /// Recent resolver answers, consulted only after the host decision.
+    dns: DnsCache,
 }
 
 impl SharedState {
@@ -254,6 +301,32 @@ impl SharedState {
             .iter()
             .find(|(configured, _)| connect::same_host(configured, host))
             .map(|(_, name)| name.as_str())
+    }
+
+    /// The JSON envelope the route of `destination` declares, matched as a credential route is.
+    fn envelope_for(
+        &self,
+        destination: &credentials::Destination<'_>,
+    ) -> Option<&crate::JsonEnvelope> {
+        self.config
+            .envelopes
+            .iter()
+            .find(|(pattern, _)| pattern.matches(destination))
+            .map(|(_, envelope)| envelope)
+    }
+
+    /// The route names `destination` belongs to, which scope the declared operations.
+    pub(crate) fn routes_for(&self, destination: &credentials::Destination<'_>) -> Vec<String> {
+        let mut routes: Vec<String> = self
+            .config
+            .routes
+            .iter()
+            .filter(|(pattern, _)| pattern.matches(destination))
+            .map(|(_, route)| route.clone())
+            .collect();
+        routes.sort();
+        routes.dedup();
+        routes
     }
 }
 
@@ -369,6 +442,8 @@ impl MitmInterceptor {
                 Bound::Tcp(_, address) => Some(*address),
                 Bound::Unix(..) => None,
             },
+            pool: Arc::default(),
+            dns: DnsCache::default(),
         });
 
         let connections = Arc::new(listener::Connections::new(config.max_connections));

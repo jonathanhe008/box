@@ -174,7 +174,18 @@ type NetworkRequestInput = {
   path: String,
   body_bytes: Long,
   // Whether the gateway terminated TLS and parsed the exchange.
-  intercepted: Bool
+  intercepted: Bool,
+  // The protocol the request speaks: `aws-json`, `smithy-rpc-cbor`, `aws-query`,
+  // `json-envelope` (on a route that declares an envelope), `rest-json` (through a declared
+  // model's URI template), or `unknown`.
+  protocol: String,
+  // The service and operation the request names, when its protocol names them. A
+  // service is its shape name: `Orders` for `com.example#Orders` or `com.example.Orders`.
+  service?: String,
+  operation?: String,
+  // Whether Box read the body in its protocol's format: `parsed`, `empty`, `too_large`,
+  // `encoded`, `malformed`, or `untyped`.
+  body_state: String
 };
 
 // The reply, on the `output` of an `http:request` response event. `status` is the

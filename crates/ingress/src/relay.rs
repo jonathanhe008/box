@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::http::Watcher;
+use crate::http::{Forward, Watcher};
 use crate::workload::ConnectError;
 use crate::{IngressConfig, IngressError};
 
@@ -24,7 +24,25 @@ impl Ingress {
             workload,
             connection_limit,
             http,
+            withhold,
         } = config;
+        if let Some(withhold) = &withhold {
+            if http.is_none() {
+                return Err(IngressError::Withhold(
+                    "a relay withholds headers only when it reads HTTP".to_string(),
+                ));
+            }
+            if let Some(name) = withhold
+                .names
+                .iter()
+                .find(|name| !crate::config::may_withhold(name))
+            {
+                return Err(IngressError::Withhold(format!(
+                    "`{name}` frames or routes the request, so the agent must read it"
+                )));
+            }
+        }
+        let withhold = withhold.map(Arc::new);
         let mut callers = source.open()?;
         let workload = Arc::new(workload);
         let permits = Arc::new(tokio::sync::Semaphore::new(connection_limit));
@@ -62,6 +80,7 @@ impl Ingress {
                 let workload = Arc::clone(&workload);
                 let refusing = Arc::clone(&refusing);
                 let http = http.clone();
+                let withhold = withhold.clone();
                 tokio::spawn(async move {
                     let _permit = permit;
                     // A caller the workload cannot take sees a closed connection, and retries.
@@ -87,7 +106,8 @@ impl Ingress {
                                 tokio::io::copy_bidirectional(&mut caller, &mut connection).await;
                         }
                         Some(http) => {
-                            let watcher = Watcher::new(workload.port(), http.invocations, http.tap);
+                            let watcher =
+                                Watcher::new(workload.port(), http.invocations, http.tap, withhold);
                             relay_watched(&mut caller, &mut connection, watcher).await;
                         }
                     }
@@ -105,7 +125,8 @@ impl Ingress {
 const WATCHED_READ_BYTES: usize = 16 * 1024;
 
 /// Relay `caller` and `workload` both ways until either fails or both end, as
-/// `copy_bidirectional` does, while `watcher` reads each chunk before it is written.
+/// `copy_bidirectional` does, while `watcher` reads each chunk before it is written and says what
+/// is written for the caller's; a watcher that ends the connection ends both ways.
 async fn relay_watched(
     caller: &mut tokio::net::TcpStream,
     workload: &mut tokio::net::TcpStream,
@@ -117,20 +138,21 @@ async fn relay_watched(
     let requests = pump(
         caller_read,
         workload_write,
-        |chunk| {
-            if let Ok(mut watcher) = watcher.lock() {
-                watcher.requested(chunk);
-            }
+        |chunk, out| match watcher.lock() {
+            Ok(mut watcher) => watcher.forward(chunk, out),
+            // A watcher that cannot be read cannot say what to withhold.
+            Err(_) => Forward::Close,
         },
         || {},
     );
     let responses = pump(
         workload_read,
         caller_write,
-        |chunk| {
+        |chunk, _| {
             if let Ok(mut watcher) = watcher.lock() {
                 watcher.responded(chunk);
             }
+            Forward::Same
         },
         || {
             if let Ok(mut watcher) = watcher.lock() {
@@ -144,24 +166,34 @@ async fn relay_watched(
     }
 }
 
-/// Copy `from` to `to` until `from` ends, then end `to`'s writing; `read` sees each chunk before
-/// it is written, and `ended` runs once `from` ends.
+/// Copy `from` to `to` until `from` ends, then end `to`'s writing. `read` sees each chunk before
+/// it is written and says what is written in its place: the chunk, what it put in its buffer, or
+/// nothing, which ends both ways. `ended` runs once `from` ends.
 async fn pump(
     mut from: impl tokio::io::AsyncRead + Unpin,
     mut to: impl tokio::io::AsyncWrite + Unpin,
-    mut read: impl FnMut(&[u8]),
+    mut read: impl FnMut(&[u8], &mut Vec<u8>) -> Forward,
     ended: impl FnOnce(),
 ) -> std::io::Result<()> {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     let mut buffer = vec![0u8; WATCHED_READ_BYTES];
+    let mut rewritten = Vec::new();
     loop {
         let count = from.read(&mut buffer).await?;
         if count == 0 {
             ended();
             return to.shutdown().await;
         }
-        read(&buffer[..count]);
-        to.write_all(&buffer[..count]).await?;
+        rewritten.clear();
+        match read(&buffer[..count], &mut rewritten) {
+            Forward::Same => to.write_all(&buffer[..count]).await?,
+            Forward::Rewritten => to.write_all(&rewritten).await?,
+            Forward::Close => {
+                return Err(std::io::Error::other(
+                    "the connection withholds headers and can no longer be read",
+                ));
+            }
+        }
     }
 }
 
@@ -831,6 +863,138 @@ mod tests {
                 Some("the connection was upgraded".to_string())
             )]
         );
+    }
+
+    /// **The agent behind a withholding relay never receives the withheld header**: the workload
+    /// receives the request without its line and every other byte exactly, a large body and a
+    /// keep-alive request included, the reply passes exactly, and the receiver gets the value.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_withholding_relay_never_hands_the_agent_the_header_and_relays_the_rest_exactly() {
+        let body: Vec<u8> = (0..200_000).map(|index| (index % 251) as u8).collect();
+        let head = |token: &str| {
+            format!(
+                "POST /invocations HTTP/1.1\r\nHost: agent\r\n{token}Content-Length: {}\r\n\r\n",
+                body.len()
+            )
+            .into_bytes()
+        };
+        let first = [head("Txn-Token: caller-secret-7f3a\r\n"), body.clone()].concat();
+        let second = b"GET /again HTTP/1.1\r\nHost: agent\r\n\r\n".to_vec();
+        let received = [head(""), body.clone(), second.clone()].concat();
+        let answer = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_vec();
+        let script = vec![
+            (received.len() - second.len(), answer.clone()),
+            (received.len(), b"HTTP/1.1 204 No Content\r\n\r\n".to_vec()),
+        ];
+        let expected_reply: Vec<u8> = script.iter().flat_map(|(_, piece)| piece.clone()).collect();
+        let (go, gate) = std::sync::mpsc::channel();
+        for _ in 0..script.len() {
+            go.send(()).expect("open the gate");
+        }
+        let (workload_port, served) = scripted_server(script, gate);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind source");
+        let port = listener.local_addr().expect("address").port();
+        let recorder = Arc::new(crate::http::tests::Recorder::default());
+        let config = IngressConfig::new(Source::tcp(listener), workload_at(workload_port, 0))
+            .http(
+                Arc::new(crate::Invocations::new()),
+                Some(Arc::clone(&recorder) as Arc<dyn crate::Tap>),
+            )
+            .withhold(
+                ["TXN-TOKEN".to_string()],
+                Arc::clone(&recorder) as Arc<dyn crate::Withheld>,
+            );
+        let _ingress = Ingress::start(config).expect("start");
+        let caller = tokio::task::spawn_blocking(move || {
+            let mut caller = std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect");
+            for piece in first.chunks(4099) {
+                caller.write_all(piece).expect("write");
+            }
+            let mut reply = vec![0u8; answer.len()];
+            caller.read_exact(&mut reply).expect("the first response");
+            caller.write_all(&second).expect("write");
+            let mut rest = Vec::new();
+            let _ = caller.read_to_end(&mut rest);
+            reply.extend_from_slice(&rest);
+            reply
+        });
+        let reply = tokio::time::timeout(Duration::from_secs(30), caller)
+            .await
+            .expect("the relay finishes")
+            .expect("the caller");
+        assert_eq!(reply, expected_reply, "the reply passes exactly");
+        let served = served.join().expect("the workload");
+        assert!(
+            served == received,
+            "the workload receives the request less the withheld line, exactly"
+        );
+        let ids = recorder.invocations();
+        assert_eq!(ids.len(), 2);
+        assert_eq!(
+            recorder.withheld(),
+            [(
+                ids[0].clone(),
+                vec![("txn-token".to_string(), "caller-secret-7f3a".to_string())]
+            )]
+        );
+    }
+
+    /// **A withholding relay that can no longer read the caller closes the connection** before the
+    /// agent reads any of its head.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_withholding_relay_closes_a_connection_it_cannot_read() {
+        let (go, gate) = std::sync::mpsc::channel();
+        go.send(()).expect("open the gate");
+        let (workload_port, served) = scripted_server(vec![(usize::MAX, Vec::new())], gate);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind source");
+        let port = listener.local_addr().expect("address").port();
+        let recorder = Arc::new(crate::http::tests::Recorder::default());
+        let config = IngressConfig::new(Source::tcp(listener), workload_at(workload_port, 0))
+            .http(Arc::new(crate::Invocations::new()), None)
+            .withhold(
+                ["txn-token".to_string()],
+                Arc::clone(&recorder) as Arc<dyn crate::Withheld>,
+            );
+        let _ingress = Ingress::start(config).expect("start");
+        let reply = send_in_pieces(
+            port,
+            b"GET / HTTP/1.1\r\nTxn-Token: secret\r\nBad Header\r\n\r\n".to_vec(),
+            7,
+        )
+        .await;
+        assert!(reply.is_empty(), "the caller sees a close");
+        assert!(
+            served.join().expect("the workload").is_empty(),
+            "the agent reads nothing"
+        );
+        assert!(recorder.withheld().is_empty());
+    }
+
+    /// A withhold list needs HTTP mode, and never names a header that frames or routes a request.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_withhold_list_without_http_or_naming_a_framing_header_is_refused() {
+        let recorder: Arc<dyn crate::Withheld> = Arc::new(crate::http::tests::Recorder::default());
+        let start = |http: bool, name: &str| {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind source");
+            let mut config = IngressConfig::new(Source::tcp(listener), workload_at(1, 0));
+            if http {
+                config = config.http(Arc::new(crate::Invocations::new()), None);
+            }
+            Ingress::start(config.withhold([name.to_string()], Arc::clone(&recorder)))
+        };
+        let refusal = start(false, "txn-token").expect_err("needs HTTP");
+        assert!(
+            refusal.to_string().contains("only when it reads HTTP"),
+            "{refusal}"
+        );
+        for name in ["Host", "content-length", "Transfer-Encoding", "connection"] {
+            let refusal = start(true, name).expect_err("a framing header");
+            assert!(
+                refusal.to_string().contains(&name.to_ascii_lowercase()),
+                "{refusal}"
+            );
+        }
+        start(true, "txn-token").expect("accepted");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

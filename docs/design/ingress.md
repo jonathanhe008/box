@@ -14,7 +14,8 @@ can also reach the agent's port without the relay.
 | Accepts | A TCP connection on each `listen` address. |
 | Relays | The caller's bytes to the agent's `workload_port`, and the agent's bytes back, until both sides close. |
 | Reads | With `protocol = "http"` only: each HTTP/1.1 request and response head as it passes, to name each request with an invocation id. See [HTTP mode](#http-mode). |
-| Does not | Authenticate or authorize a caller, end TLS, change the bytes, log a caller's identity, or pass on a caller's address. |
+| Removes | With a `withhold` list only: the named headers from each request head, before the agent reads it. See [withheld headers](#withheld-headers). |
+| Does not | Authenticate or authorize a caller, end TLS, change any other byte, log a caller's identity, or pass on a caller's address. |
 | Changes | Nothing about what the agent can reach. The agent stays in its sandbox, and policy still decides everything it does. |
 
 ## What the host must provide
@@ -82,7 +83,8 @@ not who connects to it, so the relay is the supported way in but not the only on
 An entry with `protocol = "http"` relays the same bytes in the same order, and also reads them. The
 relay copies each direction in its own loop: it reads a chunk, hands it to an HTTP/1.1 reader, and
 then writes it. The reader never holds a byte back and never waits, so the relay's pace is the pace
-of the two sockets. `TCP_NODELAY` stays on both sockets.
+of the two sockets. `TCP_NODELAY` stays on both sockets. An entry that withholds headers is the one
+exception: it holds each request head until it is whole ([withheld headers](#withheld-headers)).
 
 The reader follows each direction in order. On the caller's side it reads a request head, then the
 body by `Content-Length` or chunked coding, then the next head, so keep-alive requests are each
@@ -156,6 +158,35 @@ them as `ingress.lost` once its queue has room, even after that invocation close
 every header the caller sent, `authorization` included, because Box authenticates no caller and an
 extension may need the caller's token to validate it. See
 [enterprise extension](../user/enterprise-extension.md#ingresstap) for the frames.
+
+<a id="withheld-headers"></a>
+
+### Withheld headers
+
+An entry with a `withhold` list is the one case where the relay changes bytes. A caller's token,
+such as a `Txn-Token`, often has to reach a downstream service, but an agent that holds it can leak
+it or replay it. So the relay holds each request head until the reader has it whole, at most
+64 KiB, and writes the head without each line whose name the list holds. Every other byte of the
+head, and every byte of the body, passes as it came. The reader is strict, so each header is one
+line that starts with its name and a colon; the relay then reads the rewritten head again and
+requires the same method, target, and headers less exactly the withheld ones, so no spelling the
+reader missed carries a withheld value past it.
+
+The values go to the [`context` capability](../user/enterprise-extension.md#contextneeded) before the agent or
+the `ingress` tap sees the request. The tap reads only the headers the agent reads.
+
+A withholding entry fails closed. Where another entry would relay bytes alone, it closes the
+connection and prints `B0706`, because the rest could hold a head it did not read: an unreadable
+head or body, a pipelined request, an unreadable response, a byte sent before an upgrade is
+answered, or a request after an upgrade the agent refused. It also closes on a chunked trailer
+field, which could carry a header past the head, and on a `CONNECT` or an upgrade to anything but a
+WebSocket: an `h2c` upgrade would carry later requests, and their headers, as HTTP/2 the reader
+can't read. After a WebSocket upgrade the agent accepted, the bytes are frames, and pass.
+
+A withheld header sent twice closes the connection: a token header has one value, and joining two
+would hand on a value the caller never sent. The relay tells the receiver when each invocation
+ends, so a value set for it is dropped then. The relay's own copies of a head are not wiped; the
+withheld values it hands on are, once dropped.
 
 ## Who can reach the agent
 

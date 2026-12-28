@@ -36,6 +36,7 @@ fn request(body_bytes: usize) -> Request<'static> {
         body_bytes,
         intercepted: true,
         websocket: false,
+        view: policy::HttpView::UNKNOWN,
     }
 }
 
@@ -50,6 +51,7 @@ fn delivered(bytes: usize) -> Outcome<'static> {
         status: Some(200),
         intercepted: true,
         websocket: false,
+        view: policy::HttpView::UNKNOWN,
     }
 }
 
@@ -254,6 +256,7 @@ fn a_delivery_with_no_reply_still_charges_the_budget() {
                     status: None,
                     intercepted: true,
                     websocket: false,
+                    view: policy::HttpView::UNKNOWN,
                 },
             )
             .expect("a reply-less delivery records");

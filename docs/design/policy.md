@@ -117,8 +117,21 @@ scopes the rule](decisions.md#one-principal-one-resource-and-the-action-scopes-t
 |---|---|
 | Strands Shell | `shell:exec` or `shell:spawn` per command line, and `fs:read`, `fs:write`, `fs:delete`, or `fs:move` per file operation |
 | Monty | `fs:read`, `fs:write`, `fs:delete`, or `fs:move` per `os` call |
-| Egress gateway | `net:connect`, `http:request`, `websocket:connect`, and `mcp:call` with its per-tool action for a remote MCP server |
+| Egress gateway | `net:connect`, `http:request`, `websocket:connect`, `mcp:call` with its per-tool action for a remote MCP server, and a per-operation action for an operation of a declared Smithy model |
 | MCP broker | `mcp:call` with its per-tool action for a local MCP server |
+
+A per-operation action reuses the MCP per-tool machinery. Box stages each declared service as a
+tool catalog whose tools are its operations, each taking `{ body: <input> }`, and refines an
+`http:request` the gateway identified through the same per-tool refinement. So it only refuses: an
+operation no rule names rides the `http:request` permit, whatever its body. It refuses as
+`body_unreadable` when a rule's head names a typed action and Box can't read the body as that
+operation's input (coded, too large, not fitting the input, or in a protocol the service isn't
+typed in), so such a body can't slip past a body rule; an envelope body whose operation can't be
+read is refused the same way when a rule names any operation of the route's models. Every
+operation is an action, so a rule may name one Box left untyped. `@sensitive` members leave both
+the schema and the input before the decision. Models are static, so `check` stages them as `run`
+does, and a box with no MCP server left to discover refuses a rule they don't fit rather than
+holding it for a schema that never comes.
 
 The Shell asks once per command line, after it has resolved the program, and then once per file
 operation the command makes, on the resolved path. See [the Shell asks policy at two
@@ -353,10 +366,23 @@ of mixed types, so the rule would stay pending until discovery finishes and then
 other arms would go unenforced. It also
 refuses a temporal predicate on `mcp:call::error` or a per-tool `::error`, because an MCP call records only
 `::response`, and one on `net:connect::error`, because a connect records only `::response`. It also
-refuses a rule that carries an annotation other than `@id` or `@description`, because Box reads no
-other: a denial message written as `@reason` would load and never reach the agent. It also refuses
-a rule that carries `@id` or `@description` twice, because lowering keeps only the last value: the
-rule would be named, or would deny, with a value its author did not choose.
+refuses a rule that carries an annotation other than `@id`, `@description`, or `@enforcement`,
+because Box reads no other: a denial message written as `@reason` would load and never reach the
+agent. It also refuses a rule that carries one of those twice, because lowering keeps only the last
+value: the rule would be named, would deny, or would apply with a value its author did not choose.
+It refuses `@enforcement` with a value other than `enforce` or `log_only`, and on a `permit`,
+because a log-only grant has no meaning that fails closed; it reads both from the lowered Cedar
+policy.
+
+A log-only `forbid` installs as a **witness**: the same rule as a `permit` that keeps
+`@enforcement("log_only")`, rewritten at the effect node of Dogwood's own grammar. The engine
+evaluates it like any rule, and Box, which reads which installed rules are witnesses from the
+lowered set, never lets one grant. A decision whose only satisfied permits are witnesses is a
+default deny that names them; one where another permit is satisfied too is an allow recorded as
+the witness's would-deny. So a log-only `forbid` lets through only what the rest of the policy
+allows, with no change to the local engine. Every load-time check reads the rule as written, a
+`forbid`, and the engine's stored rules read back that way too. The cost is history: a witness's
+text differs from its `forbid`'s, so switching a rule's enforcement restarts its temporal state.
 
 The `run` verb validates the policy before it writes any box state. A box with no local MCP server
 validates against the complete action schema. Passing this check confirms the policy text;

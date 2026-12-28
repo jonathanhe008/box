@@ -406,6 +406,7 @@ fn requests(engine: &PolicyEngine, path: &str) -> bool {
                 body_bytes: 0,
                 intercepted: true,
                 websocket: false,
+                view: policy::HttpView::UNKNOWN,
             },
         )
         .0

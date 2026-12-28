@@ -13,8 +13,9 @@ use std::path::{Path, PathBuf};
 
 use dogwood_language::{LoweredPolicySet, PolicySchema, ServiceSchema};
 use policy::{
-    Delivery, FsOperation, FsResult, GovernedBox, Outcome, PathResolver, Policy, PolicyEngine,
-    Principal, Request, compose_action_schema, event_schema_source, generate_mcp_schema,
+    Delivery, FsOperation, FsResult, GovernedBox, HttpView, Outcome, PathResolver, Policy,
+    PolicyEngine, Principal, Request, compose_action_schema, event_schema_source,
+    generate_mcp_schema,
 };
 
 fn record_operation(
@@ -149,6 +150,14 @@ fn every_public_producer_populates_the_reserved_fields_declared_by_its_schema() 
                     body_bytes: 5,
                     intercepted: true,
                     websocket,
+                    // Every protocol field, so the history event carries each one the schema
+                    // declares.
+                    view: HttpView {
+                        protocol: egress_gateway::HttpProtocol::AwsJson,
+                        service: Some("DynamoDB_20120810"),
+                        operation: Some("GetItem"),
+                        body_state: egress_gateway::BodyState::Parsed,
+                    },
                 },
                 Outcome::Http {
                     host: "api.example.com",
@@ -159,6 +168,14 @@ fn every_public_producer_populates_the_reserved_fields_declared_by_its_schema() 
                     status: None,
                     intercepted: true,
                     websocket,
+                    // Every protocol field, so the history event carries each one the schema
+                    // declares.
+                    view: HttpView {
+                        protocol: egress_gateway::HttpProtocol::AwsJson,
+                        service: Some("DynamoDB_20120810"),
+                        operation: Some("GetItem"),
+                        body_state: egress_gateway::BodyState::Parsed,
+                    },
                 },
                 &mut identifiers,
             );
@@ -266,6 +283,7 @@ fn every_public_producer_populates_the_reserved_fields_declared_by_its_schema() 
             body_bytes: 5,
             intercepted: true,
             websocket: false,
+            view: HttpView::UNKNOWN,
         },
     );
     assert!(

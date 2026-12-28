@@ -8,10 +8,12 @@ use std::sync::{Arc, Mutex};
 use egress_gateway::{
     EffectAttempt as EgressEffectAttempt, EffectInterceptor as EgressEffectInterceptor,
     EffectOutcome as EgressEffectOutcome, EffectPermit as EgressEffectPermit, McpFrame,
-    McpListReply, McpSource, ReplyObserver as EgressReplyObserver,
+    McpListReply, McpSource, OperationDirectory, ProtocolView,
+    ReplyObserver as EgressReplyObserver,
 };
 
 use crate::GovernedBox;
+use crate::HttpView;
 use crate::{
     CatalogRefusal, CatalogStage, DiscoveryFailure, ListPage, McpServerKind, ToolCatalogs,
 };
@@ -272,6 +274,7 @@ impl EgressEffectInterceptor for EgressPolicyInterceptor {
                 mcp,
                 mcp_source,
                 websocket,
+                protocol,
             } => {
                 // HTTP and MCP decisions are separate requests, even in one gateway exchange.
                 authorize(
@@ -286,6 +289,7 @@ impl EgressEffectInterceptor for EgressPolicyInterceptor {
                         body_bytes: *body_bytes,
                         intercepted: *intercepted,
                         websocket: *websocket,
+                        view: http_view(*protocol),
                     },
                 )
                 .map_err(|reason| {
@@ -296,6 +300,7 @@ impl EgressEffectInterceptor for EgressPolicyInterceptor {
                     self.mcp_gates(mcp, *mcp_source)
                         .map(|mcp_grant| (Some(request_id), mcp_grant))
                 })
+                .and_then(|grant| self.operation_gate(*protocol).map(|()| grant))
             }
             // Response release records nothing: the HTTP permit already records the reply.
             EgressEffectAttempt::ResponseRelease { .. } => Ok((None, (None, None))),
@@ -323,9 +328,57 @@ impl EgressEffectInterceptor for EgressPolicyInterceptor {
         self.report_if_remote_finished();
         staged
     }
+
+    fn operations<'a>(&'a self, routes: &'a [String]) -> Option<Box<dyn OperationDirectory + 'a>> {
+        Some(Box::new(self.policy.operations().on(routes)))
+    }
 }
 
 impl EgressPolicyInterceptor {
+    /// The per-operation refinement of an allowed `http:request` whose declared service declares
+    /// its operation. It refuses only on a `forbid`, or on an unreadable body a rule names.
+    fn operation_gate(&self, view: Option<&ProtocolView>) -> Result<(), String> {
+        let Some(view) = view else {
+            return Ok(());
+        };
+        // An envelope body whose call Box can't read could be any operation of the route's
+        // declared services, so it is refused when a rule names one of them.
+        for service in view.unread_services() {
+            if let Some(decision @ Decision::Deny { .. }) = self.policy.refine_unread(service) {
+                return Err(format!(
+                    "per-operation gate ({service}, its operation unread): {decision}"
+                ));
+            }
+        }
+        let (Some(service), Some(operation)) = (view.declared_service(), view.operation()) else {
+            return Ok(());
+        };
+        // The gateway reads the input of a typed operation sent in the protocol its service types
+        // it in, so a call with no input is unreadable: a body Box can't parse, a positional
+        // `params`, one past the typed-input bound, or a request in another protocol, whose
+        // members may travel outside the body.
+        let readable = view.input().is_some();
+        let decision = self.policy.refine_operation(
+            &self.governed,
+            &self.principal,
+            crate::operations::OperationCall {
+                service,
+                operation,
+                input: view.input(),
+                readable,
+            },
+        );
+        match decision {
+            Some(decision @ Decision::Deny { .. }) => {
+                let action = crate::schema::ActionIdentity::mcp_tool(service, operation);
+                Err(format!(
+                    "per-operation gate ({}): {decision}",
+                    diagnostic_context(&action.observer_action())
+                ))
+            }
+            _ => Ok(()),
+        }
+    }
     /// Observe one `tools/list` reply, and stage the catalog once its last page arrives
     /// (docs/design/decisions.md#remote-tool-schemas-are-discovered-at-runtime-in-memory).
     fn observe_list_reply(&self, server: &str, reply: McpListReply<'_>) -> io::Result<()> {
@@ -437,6 +490,52 @@ struct McpCallIdentity {
     uri: Option<String>,
 }
 
+/// The policy's protocol fields of one gateway view; a request with none names no protocol.
+fn http_view(view: Option<&ProtocolView>) -> HttpView<'_> {
+    view.map_or(HttpView::UNKNOWN, |view| HttpView {
+        protocol: view.protocol(),
+        service: view.service(),
+        operation: view.operation(),
+        body_state: view.body_state(),
+    })
+}
+
+/// A view's protocol fields, owned so the response leg carries what the request leg read.
+struct OwnedHttpView {
+    protocol: egress_gateway::HttpProtocol,
+    service: Option<String>,
+    operation: Option<String>,
+    body_state: egress_gateway::BodyState,
+}
+
+impl OwnedHttpView {
+    fn of(view: Option<&ProtocolView>) -> Self {
+        match view {
+            Some(view) => Self {
+                protocol: view.protocol(),
+                service: view.service().map(str::to_string),
+                operation: view.operation().map(str::to_string),
+                body_state: view.body_state(),
+            },
+            None => Self {
+                protocol: HttpView::UNKNOWN.protocol,
+                service: None,
+                operation: None,
+                body_state: HttpView::UNKNOWN.body_state,
+            },
+        }
+    }
+
+    fn borrowed(&self) -> HttpView<'_> {
+        HttpView {
+            protocol: self.protocol,
+            service: self.service.as_deref(),
+            operation: self.operation.as_deref(),
+            body_state: self.body_state,
+        }
+    }
+}
+
 enum AttemptIdentity {
     /// The host decision before DNS. It records only a failed lookup; each address's own connect
     /// records the socket.
@@ -457,6 +556,8 @@ enum AttemptIdentity {
         /// Present when this request carried an `mcp:call`; drives the response-leg recording.
         mcp: Option<McpCallIdentity>,
         websocket: bool,
+        /// The request's protocol fields, which its `::response` carries too.
+        view: Box<OwnedHttpView>,
     },
     /// An attempt kind this adapter does not map, and the release of a reply. Each is admitted
     /// only if the authorization arm above allowed it, and it records nothing.
@@ -488,6 +589,7 @@ impl AttemptIdentity {
                 intercepted,
                 mcp,
                 websocket,
+                protocol,
                 ..
             } => Self::Http {
                 host: (*host).to_string(),
@@ -496,6 +598,7 @@ impl AttemptIdentity {
                 path: (*path).to_string(),
                 intercepted: *intercepted,
                 websocket: *websocket,
+                view: Box::new(OwnedHttpView::of(*protocol)),
                 // Record a response leg only for an actual tool/resource/prompt CALL — never for
                 // `List`/enumeration (tools/list, resources/list, prompts/list). Discovery drives
                 // those `List` frames through the gateway at startup; counting them would inflate a
@@ -850,6 +953,7 @@ impl LocalPolicyEffectPermit {
                     intercepted,
                     mcp,
                     websocket,
+                    view,
                 },
                 Some(delivery),
             ) => {
@@ -866,6 +970,7 @@ impl LocalPolicyEffectPermit {
                         status: reply_status_of(outcome),
                         intercepted: *intercepted,
                         websocket: *websocket,
+                        view: view.borrowed(),
                     },
                 );
                 // Record the `mcp:call::response` leg for a remote (http) MCP call, so temporal caps
@@ -1197,6 +1302,7 @@ mod tests {
                 body_bytes: 0,
                 intercepted: true,
                 websocket: false,
+                protocol: None,
                 mcp: None,
                 mcp_source: None,
             })
@@ -1402,6 +1508,7 @@ mod tests {
                 body_bytes: 0,
                 intercepted: true,
                 websocket: false,
+                protocol: None,
                 mcp: None,
                 mcp_source: None,
             });
@@ -1439,6 +1546,7 @@ mod tests {
             body_bytes: 0,
             intercepted: true,
             websocket: false,
+            protocol: None,
             mcp: None,
             mcp_source: None,
         };
@@ -1531,6 +1639,7 @@ mod tests {
                 session: None,
             }),
             websocket: false,
+            protocol: None,
             mcp: Some(McpFrame::List { server, method }),
         }
     }
@@ -1553,6 +1662,7 @@ mod tests {
                 session: None,
             }),
             websocket: false,
+            protocol: None,
             mcp: Some(McpFrame::ToolCall {
                 server,
                 tool,
@@ -2946,6 +3056,7 @@ mod tests {
                 intercepted: true,
                 mcp_source: None,
                 websocket: false,
+                protocol: None,
                 mcp: None,
             })
             .expect("request is allowed")
@@ -2977,6 +3088,7 @@ mod tests {
             intercepted: true,
             mcp_source: None,
             websocket: false,
+            protocol: None,
             mcp: None,
         };
         let response = EgressEffectAttempt::ResponseRelease {
@@ -3069,6 +3181,7 @@ mod tests {
             intercepted: true,
             mcp_source: None,
             websocket: false,
+            protocol: None,
             mcp: None,
         };
         for _ in 0..3 {
@@ -3139,6 +3252,7 @@ mod tests {
             intercepted: true,
             mcp_source: None,
             websocket: false,
+            protocol: None,
             mcp: None,
         };
         for (source, admitted_after) in [(count_all, false), (count_errors, true)] {
@@ -3267,6 +3381,7 @@ mod tests {
             intercepted: true,
             mcp_source: None,
             websocket: false,
+            protocol: None,
             mcp: None,
         };
 
@@ -3300,6 +3415,7 @@ mod tests {
             intercepted,
             mcp_source: None,
             websocket: false,
+            protocol: None,
             mcp: None,
         };
 
@@ -3341,6 +3457,7 @@ mod tests {
             intercepted,
             mcp_source: None,
             websocket: false,
+            protocol: None,
             mcp: None,
         };
         let exchange = |fixture: &InterceptorFixture, intercepted| {

@@ -1,0 +1,127 @@
+{
+  "smithy": "2.0",
+  "shapes": {
+    "com.example#Orders": {
+      "type": "service",
+      "version": "2024-06-01",
+      "operations": [
+        { "target": "com.example#GetOrder" },
+        { "target": "com.example#CancelOrder" },
+        { "target": "com.example#ListCategoryTree" }
+      ],
+      "traits": {
+        "aws.protocols#awsJson1_0": {},
+        "smithy.api#documentation": "The acme order service."
+      }
+    },
+    "com.example#GetOrder": {
+      "type": "operation",
+      "input": { "target": "com.example#GetOrderInput" },
+      "output": { "target": "com.example#GetOrderOutput" },
+      "traits": {
+        "smithy.api#readonly": {},
+        "smithy.api#http": { "method": "GET", "uri": "/orders/{orderId}", "code": 200 }
+      }
+    },
+    "com.example#GetOrderInput": {
+      "type": "structure",
+      "members": {
+        "orderId": {
+          "target": "smithy.api#String",
+          "traits": { "smithy.api#required": {}, "smithy.api#httpLabel": {} }
+        }
+      },
+      "traits": { "smithy.api#input": {} }
+    },
+    "com.example#GetOrderOutput": {
+      "type": "structure",
+      "members": {
+        "status": { "target": "smithy.api#String" }
+      },
+      "traits": { "smithy.api#output": {} }
+    },
+    "com.example#CancelOrder": {
+      "type": "operation",
+      "input": { "target": "com.example#CancelOrderInput" },
+      "output": { "target": "smithy.api#Unit" },
+      "traits": {
+        "smithy.api#http": { "method": "POST", "uri": "/orders/{orderId}/cancel", "code": 200 }
+      }
+    },
+    "com.example#CancelOrderInput": {
+      "type": "structure",
+      "members": {
+        "orderId": {
+          "target": "smithy.api#String",
+          "traits": { "smithy.api#required": {}, "smithy.api#httpLabel": {} }
+        },
+        "reason": {
+          "target": "smithy.api#String",
+          "traits": { "smithy.api#jsonName": "cancelReason" }
+        },
+        "reasonCode": { "target": "com.example#CancelReason" },
+        "paymentToken": { "target": "com.example#PaymentToken" },
+        "requestedAt": {
+          "target": "smithy.api#Timestamp",
+          "traits": { "smithy.api#timestampFormat": "date-time" }
+        },
+        "items": { "target": "com.example#OrderItems" },
+        "refundAmount": { "target": "smithy.api#Double" }
+      },
+      "traits": { "smithy.api#input": {} }
+    },
+    "com.example#CancelReason": {
+      "type": "enum",
+      "members": {
+        "CUSTOMER_REQUEST": {
+          "target": "smithy.api#Unit",
+          "traits": { "smithy.api#enumValue": "CUSTOMER_REQUEST" }
+        },
+        "FRAUD": {
+          "target": "smithy.api#Unit",
+          "traits": { "smithy.api#enumValue": "FRAUD" }
+        }
+      }
+    },
+    "com.example#PaymentToken": {
+      "type": "string",
+      "traits": { "smithy.api#sensitive": {} }
+    },
+    "com.example#OrderItems": {
+      "type": "list",
+      "member": { "target": "com.example#OrderItem" }
+    },
+    "com.example#OrderItem": {
+      "type": "structure",
+      "members": {
+        "sku": { "target": "smithy.api#String", "traits": { "smithy.api#required": {} } },
+        "quantity": { "target": "smithy.api#Integer" }
+      }
+    },
+    "com.example#ListCategoryTree": {
+      "type": "operation",
+      "input": { "target": "com.example#ListCategoryTreeInput" },
+      "traits": {
+        "smithy.api#readonly": {},
+        "smithy.api#http": { "method": "GET", "uri": "/categories", "code": 200 }
+      }
+    },
+    "com.example#ListCategoryTreeInput": {
+      "type": "structure",
+      "members": {
+        "root": { "target": "com.example#Category" }
+      }
+    },
+    "com.example#Category": {
+      "type": "structure",
+      "members": {
+        "name": { "target": "smithy.api#String" },
+        "children": { "target": "com.example#CategoryList" }
+      }
+    },
+    "com.example#CategoryList": {
+      "type": "list",
+      "member": { "target": "com.example#Category" }
+    }
+  }
+}

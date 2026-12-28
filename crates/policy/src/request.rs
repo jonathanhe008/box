@@ -180,6 +180,29 @@ impl FsOperation {
     }
 }
 
+/// The protocol fields of one HTTP request, as `http:request` reads them under `context.input`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HttpView<'a> {
+    /// `protocol`.
+    pub protocol: egress_gateway::HttpProtocol,
+    /// `service`, when the request names one.
+    pub service: Option<&'a str>,
+    /// `operation`, when the request names one.
+    pub operation: Option<&'a str>,
+    /// `body_state`.
+    pub body_state: egress_gateway::BodyState,
+}
+
+impl HttpView<'static> {
+    /// The view of a request the gateway named no call for and whose body it did not read.
+    pub const UNKNOWN: Self = Self {
+        protocol: egress_gateway::HttpProtocol::Unknown,
+        service: None,
+        operation: None,
+        body_state: egress_gateway::BodyState::Untyped,
+    };
+}
+
 /// The single value a PEP hands the PDP for one authorization question.
 #[derive(Debug)]
 pub enum Request<'a> {
@@ -230,6 +253,8 @@ pub enum Request<'a> {
         intercepted: bool,
         /// Whether this is a WebSocket handshake, which `websocket:connect` decides.
         websocket: bool,
+        /// The protocol fields `http:request` reads; `websocket:connect` reads none.
+        view: HttpView<'a>,
     },
     /// One MCP request, with per-tool actions for `tools/call` and `mcp:call` for other methods.
     McpCall {

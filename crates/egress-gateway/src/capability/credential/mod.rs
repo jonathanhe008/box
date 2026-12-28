@@ -9,7 +9,7 @@ use super::RequestMode;
 use crate::boundary::{InterceptedRequest, InterceptedResponse, Mutation, Target};
 
 /// The `accept-encoding` every credentialed request carries.
-const IDENTITY_ENCODING: &str = "identity";
+pub(super) const IDENTITY_ENCODING: &str = "identity";
 
 /// The request fields that ask for part of a response: `Range` and `If-Range`, Apache httpd's
 /// `Request-Range`, and Azure Blob's `x-ms-range`.

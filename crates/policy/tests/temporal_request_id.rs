@@ -40,6 +40,7 @@ fn request() -> Request<'static> {
         body_bytes: 5,
         intercepted: true,
         websocket: false,
+        view: policy::HttpView::UNKNOWN,
     }
 }
 
@@ -53,6 +54,7 @@ fn response() -> Outcome<'static> {
         status: Some(200),
         intercepted: true,
         websocket: false,
+        view: policy::HttpView::UNKNOWN,
     }
 }
 
@@ -328,6 +330,7 @@ fn failed_http_outcomes_trip_identifier_error_predicates_and_leave_response_pred
                     status: None,
                     intercepted: true,
                     websocket: false,
+                    view: policy::HttpView::UNKNOWN,
                 },
             )
             .expect("the failed operation records");
@@ -356,6 +359,7 @@ fn a_refusal_before_submission_returns_no_token_and_records_no_event() {
             body_bytes: usize::MAX,
             intercepted: true,
             websocket: false,
+            view: policy::HttpView::UNKNOWN,
         },
     );
     assert!(
@@ -558,6 +562,7 @@ fn captured_legacy_events_reopen_without_erasing_facts_or_inventing_identifiers(
         body_bytes: 5,
         intercepted: true,
         websocket: false,
+        view: policy::HttpView::UNKNOWN,
     };
     let (host_decision, _) = engine.decide(
         &GovernedBox::assigned("request-id-test"),
