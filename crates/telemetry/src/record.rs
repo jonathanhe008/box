@@ -1060,6 +1060,8 @@ pub struct ControlRecord {
     enforcement: Option<&'static str>,
     /// The digest of each installed policy source, on a `policy_installed` record.
     digest: Option<String>,
+    /// Each installed rule that states `@enforcement("log_only")`, on a `policy_installed` record.
+    log_only_rules: Vec<String>,
     /// The forbid source a policy change set or removed, and its version.
     source: Option<(String, Option<String>)>,
 }
@@ -1094,6 +1096,20 @@ impl ControlRecord {
     pub fn enforcing(mut self, enforcement: &'static str) -> Self {
         self.enforcement = Some(enforcement);
         self
+    }
+
+    /// Name each installed rule that states `@enforcement("log_only")`, each bounded here.
+    #[must_use]
+    pub fn logging_only(mut self, rules: impl IntoIterator<Item = String>) -> Self {
+        self.log_only_rules = rules.into_iter().map(|rule| bounded(&rule)).collect();
+        self
+    }
+
+    /// Each installed rule the record names as log-only.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn log_only_rules(&self) -> &[String] {
+        &self.log_only_rules
     }
 
     /// State the digest of each policy source the subject names, which is bounded here.
@@ -1145,6 +1161,12 @@ impl ControlRecord {
         if let Some(digest) = &self.digest {
             pairs.push(("strands.box.control.digest", digest.clone()));
         }
+        if !self.log_only_rules.is_empty() {
+            pairs.push((
+                "strands.box.control.log_only.ids",
+                bounded(&self.log_only_rules.join(", ")),
+            ));
+        }
         if let Some((name, version)) = &self.source {
             pairs.push(("strands.box.control.origin", name.clone()));
             if let Some(version) = version {
@@ -1180,6 +1202,7 @@ impl ControlRecord {
             enforcement: None,
             digest: None,
             source: None,
+            log_only_rules: Vec::new(),
             unix_nanos: SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map_or(0, |since| since.as_nanos()),
@@ -1282,6 +1305,27 @@ mod tests {
             record
                 .attributes()
                 .contains(&("strands.box.control.enforcement", "log_only".to_string()))
+        );
+    }
+
+    /// **The `policy_installed` record names each log-only rule**, and one with none names none.
+    #[test]
+    fn a_policy_installed_record_names_its_log_only_rules() {
+        let record = ControlRecord::completed(ControlOperation::PolicyInstalled, "policy.dw")
+            .enforcing("enforce")
+            .logging_only(["watch-api".to_string(), "policy_3".to_string()]);
+        assert_eq!(record.log_only_rules(), ["watch-api", "policy_3"]);
+        assert!(record.attributes().contains(&(
+            "strands.box.control.log_only.ids",
+            "watch-api, policy_3".to_string()
+        )));
+        let none = ControlRecord::completed(ControlOperation::PolicyInstalled, "policy.dw")
+            .enforcing("enforce")
+            .logging_only(Vec::new());
+        assert!(
+            none.attributes()
+                .iter()
+                .all(|(key, _)| *key != "strands.box.control.log_only.ids")
         );
     }
 

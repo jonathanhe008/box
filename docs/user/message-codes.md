@@ -174,6 +174,7 @@ is what you intended.
 | `B0216` | note | The box's workload runs under the process, memory, and CPU caps that `[limits]` sets. | No action. The trusted process is outside the caps. See [process and memory limits](config.md#process-and-memory-limits). |
 | `B0218` | note | A telemetry endpoint receives the workload's own spans, log records, or metrics, which can hold prompts and tool input and output. | No action when the endpoint may hold them. Otherwise leave payloads out of an `otlp` target's `accepts`, leave `trace` out of `include` on a target that takes only spans, or remove the target. `accepts` also leaves out Box's own records of that payload. See [`include`](telemetry.md#include). |
 | `B0217` | note | An extension runs a host program outside every sandbox, or is left out because its program is not installed. | Check the program and what it is granted. See [enterprise extension](enterprise-extension.md). |
+| `B0219` | note | An enforcing box holds rules that state `@enforcement("log_only")`, so each denial they determine is recorded and the action goes ahead when the rest of the policy permits it. | Switch each rule to enforce once its trial is clean. See [a rule's enforcement](policy.md#a-rules-enforcement). |
 
 <a id="b03"></a>
 
