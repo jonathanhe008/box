@@ -276,6 +276,9 @@ A [`mach`](config.md#mach-services) table on any tool or local MCP server requir
 A `[limits]` table that sets `processes`, `memory`, `memory_soft`, or `cpu` requires record version 45.
 A [`credential` table](egress.md#several-credentials-on-one-route), a `secret.env` list, or a
 `required` key on a route or a remote MCP server requires record version 46.
+An [`[egress.<name>.envelope]`](egress.md#name-the-call-of-a-json-envelope) table requires record
+version 47.
+A [`[gateway] smithy_models`](config.md#gateway) list requires record version 48.
 When a configuration selects more than one of these features, it uses the highest required version
 and retains every selection. Older binaries refuse unsupported versions.
 

@@ -26,6 +26,14 @@ mod http_path;
 mod mcp_input;
 mod mcp_schema;
 mod observe;
+#[cfg_attr(
+    not(feature = "egress-adapter"),
+    allow(
+        dead_code,
+        reason = "only the egress adapter refines an identified request"
+    )
+)]
+mod operations;
 mod outcome;
 mod path;
 mod policy;
@@ -33,6 +41,7 @@ mod request;
 #[cfg(test)]
 mod rerun;
 mod schema;
+mod smithy;
 mod spelling;
 
 #[cfg(test)]
@@ -70,6 +79,6 @@ pub use path::{ApprovedPath, PathRefusal, PathResolver, reported_under};
 pub use policy::{
     ENGINE_ID, EffectivePolicy, Policy, PolicyEngine, SELF_DEFENDED_FILES, SchemaStage,
 };
-pub use request::{FsAccess, FsOperation, Principal, Request, RequestId};
+pub use request::{FsAccess, FsOperation, HttpView, Principal, Request, RequestId};
 pub use schema::GovernedBox;
 pub use spelling::{Operator, PolicyWarning};

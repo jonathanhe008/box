@@ -108,6 +108,35 @@ impl RequestSchema {
         self.tool_actions.contains(action)
     }
 
+    /// Whether `request` passes this schema's request gate as `identity`, its tool arguments
+    /// conformed first as a decision conforms them.
+    #[cfg(feature = "egress-adapter")]
+    pub(crate) fn admits(
+        &self,
+        principal: &Principal,
+        request: &Request<'_>,
+        identity: &ActionIdentity,
+    ) -> bool {
+        let conformed = match request {
+            Request::McpCall {
+                arguments: Some(arguments),
+                ..
+            } => match identity
+                .cedar_uid()
+                .and_then(|action| self.tool_inputs.conform(&action, arguments))
+            {
+                Ok(conformed) => conformed,
+                Err(_) => return false,
+            },
+            _ => None,
+        };
+        let conformed_request = conformed
+            .as_ref()
+            .and_then(|arguments| with_arguments(ActionRequest::Request(request), arguments));
+        let request = conformed_request.as_ref().unwrap_or(request);
+        crate::schema::to_cedar_request(principal, request, identity, &self.cedar).is_ok()
+    }
+
     /// Retains the selected output schema and conformed input until the reply arrives.
     pub(crate) fn pending_tool_response(
         &self,
@@ -1356,7 +1385,7 @@ fn rule_head(rendered: &str) -> Option<String> {
 }
 
 /// A rendered rule with each `temporal { … }` expression replaced by `true`.
-fn without_temporal(rendered: &str) -> String {
+pub(crate) fn without_temporal(rendered: &str) -> String {
     const KEYWORD: &str = "temporal";
     let bytes = rendered.as_bytes();
     let mut out = String::with_capacity(rendered.len());
@@ -2730,6 +2759,7 @@ fn request_fields(request: &Request<'_>) -> Vec<(&'static str, Value)> {
             body_bytes,
             intercepted,
             websocket,
+            view,
         } => http_fields(
             host,
             *port,
@@ -2737,6 +2767,7 @@ fn request_fields(request: &Request<'_>) -> Vec<(&'static str, Value)> {
             path,
             (!websocket).then(|| clamp(*body_bytes)),
             *intercepted,
+            (!websocket).then_some(view),
         ),
         Request::McpCall {
             server,
@@ -2866,6 +2897,7 @@ fn outcome_fields(outcome: &Outcome<'_>) -> Vec<(&'static str, Value)> {
             delivery,
             intercepted,
             websocket,
+            view,
             ..
         } => http_fields(
             host,
@@ -2876,6 +2908,7 @@ fn outcome_fields(outcome: &Outcome<'_>) -> Vec<(&'static str, Value)> {
             // sums this, so it must be what left the box, not what was offered.
             (!websocket).then(|| clamp(delivery.accepted_bytes())),
             *intercepted,
+            (!websocket).then_some(view),
         ),
         Outcome::ShellRun {
             command,
@@ -2984,6 +3017,7 @@ fn http_fields(
     path: &str,
     body_bytes: Option<i64>,
     intercepted: bool,
+    view: Option<&crate::HttpView<'_>>,
 ) -> Vec<(&'static str, Value)> {
     let mut fields = vec![
         (attr::HOST, Value::String(host.to_string())),
@@ -2993,6 +3027,24 @@ fn http_fields(
     ];
     fields.extend(body_bytes.map(|bytes| (attr::BODY_BYTES, Value::Int(bytes))));
     fields.push((attr::INTERCEPTED, Value::Bool(intercepted)));
+    // The same names and types `schema::context_for` writes, so a temporal rule can count one
+    // service's operations.
+    if let Some(view) = view {
+        fields.push((
+            attr::PROTOCOL,
+            Value::String(view.protocol.as_str().to_string()),
+        ));
+        if let Some(service) = view.service {
+            fields.push((attr::SERVICE, Value::String(service.to_string())));
+        }
+        if let Some(operation) = view.operation {
+            fields.push((attr::OPERATION, Value::String(operation.to_string())));
+        }
+        fields.push((
+            attr::BODY_STATE,
+            Value::String(view.body_state.as_str().to_string()),
+        ));
+    }
     fields
 }
 
@@ -4312,6 +4364,7 @@ when temporal {
             status: Some(200),
             intercepted: true,
             websocket: false,
+            view: crate::HttpView::UNKNOWN,
         }
     }
 
@@ -4324,6 +4377,7 @@ when temporal {
             body_bytes: 10,
             intercepted: true,
             websocket: false,
+            view: crate::HttpView::UNKNOWN,
         }
     }
 
@@ -4399,6 +4453,7 @@ when temporal {
                         status: Some(200),
                         intercepted: true,
                         websocket: false,
+                        view: crate::HttpView::UNKNOWN,
                     }
                 )
                 .is_err(),
@@ -4501,6 +4556,7 @@ when temporal {
             status: Some(200),
             intercepted: true,
             websocket: false,
+            view: crate::HttpView::UNKNOWN,
         };
         let request_id = permitted_http_request(&engine);
         engine
