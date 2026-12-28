@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::fixtures::binary;
+use crate::plugin::ENTERPRISE_EXTENSION;
 
 /// The host of a plugin test: `PATH` is one folder of programs, and `variables` are set.
 struct Host {
@@ -1045,7 +1046,7 @@ fn a_profiles_own_source_program_and_files_are_refused_under_a_write_grant() {
             .compile_using(&profile(text), &mut host, "/usr/bin:/bin")
             .expect_err("a deny_write does not keep a source's program");
         assert!(
-            matches!(&error, Error::SourceProgramUnderWrite { writer, .. } if writer == "agent"),
+            matches!(&error, Error::HostProgramUnderWrite { writer, .. } if writer == "agent"),
             "{text}: {error}"
         );
     }
@@ -1201,7 +1202,7 @@ fn a_profiles_own_source_program_and_files_are_refused_under_a_write_grant() {
         assert!(
             matches!(
                 &error,
-                Error::SourceProgramUnderWrite { program, holds: true, writer, .. }
+                Error::HostProgramUnderWrite { program, holds: true, writer, .. }
                     if *program == scene.home() && writer == "agent"
             ),
             "{text}: {error}"
@@ -2749,6 +2750,44 @@ fn a_profile_file_that_runs_by_its_path_lists_no_plugin_that_reads_its_folder() 
     homes.loads(&file.display().to_string());
 }
 
+/// The same holds for an enterprise extension plugin: a profile file that runs by its path lists
+/// none whose `[run] command` reads `${{ profile }}`, and lists one that reads none.
+#[test]
+fn a_profile_file_that_runs_by_its_path_lists_no_extension_that_reads_its_folder() {
+    let homes = PathProfiles::new();
+    let extension = |name: &str, argument: &str| {
+        write_plugin(
+            &homes.home.join(".strands/box/plugins"),
+            name,
+            &format!(
+                "[plugin]\nname = {name:?}\nversion = 1\nkind = \"enterprise-extension\"\n\n\
+                 [inputs.p.path]\ntype = \"program\"\nprogram = \"vault\"\n\n\
+                 [run]\ncommand = [\"${{{{ inputs.p.path }}}}\"{argument}]\n\
+                 capabilities = [\"feed\"]\n"
+            ),
+        );
+    };
+    extension("team-audit", ", \"-config=${{ profile }}/audit.hcl\"");
+    let file = homes.file("plugins = [\"team-audit\"]\n");
+    assert_eq!(
+        homes.refused(&file.display().to_string()),
+        (
+            file.clone(),
+            Some(2),
+            "the plugin team-audit reads `${{ profile }}`, and a profile file that runs by its \
+             path lists no such plugin, because there it names that file or its folder, so the \
+             file would choose the program that runs outside the box or a file that the program \
+             reads; write a fixed path in the plugin, or move the profile to \
+             ~/.strands/box/profiles/weather/"
+                .to_string()
+        )
+    );
+    std::fs::remove_file(&file).expect("the file is gone");
+    extension("team-fixed-audit", "");
+    let file = homes.file("plugins = [\"team-fixed-audit\"]\n");
+    homes.loads(&file.display().to_string());
+}
+
 /// **A profile file that runs by its path sets no program input of a plugin**, so it chooses no
 /// program that runs outside the box. It still lists a plugin, names a reference in its scheme,
 /// and sets the plugin's other inputs, which the plugin bounds. A profile in `~/.strands/box/profiles/`
@@ -2826,4 +2865,432 @@ fn a_profile_file_that_runs_by_its_path_sets_no_program_of_a_plugin() {
     homes.loads(&homes.named(&format!(
         "plugins = [\"team-vault\"]\n\n[options]\nvault.path = {other:?}\n{route}"
     )));
+}
+
+/// An enterprise extension plugin: a host program that receives copies of the box's records for
+/// the whole run.
+const AUDIT: &str = r#"[plugin]
+name    = "@box/audit"
+version = 1
+kind    = "enterprise-extension"
+
+[inputs.acme-audit.path]
+type    = "program"
+program = "acme-box-audit"
+
+[run]
+command      = ["${{ inputs.acme-audit.path }}", "--json"]
+capabilities = ["feed"]
+
+[env]
+ACME_AUDIT_URL   = { from = "env:ACME_AUDIT_URL" }
+ACME_AUDIT_TOKEN = { from = "env:ACME_AUDIT_TOKEN" }
+
+[protect]
+env   = ["ACME_AUDIT_TOKEN"]
+paths = ["${{ home }}/.config/acme"]
+"#;
+
+/// A profile that lists the extension plugin.
+const WITH_AUDIT: &str = "plugins = [\"@box/audit\"]\n[agent]\ncommand = [\"/usr/bin/true\"]\n";
+
+/// A scene with the extension plugin, and a host whose `PATH` holds its program.
+fn audit_scene() -> (Scene, Host) {
+    let scene = Scene::new();
+    plugin(&scene, "audit", AUDIT);
+    let bin = scene.root.join("bin");
+    binary(&bin.join("acme-box-audit"));
+    (scene, Host::new(bin))
+}
+
+/// **An enterprise extension plugin writes one Box Core table into `box.toml`**, with the real
+/// path of its program and its capabilities as `grant`, and nothing else of `box.toml` changes.
+/// The pinned Box Core loads the file.
+#[test]
+fn an_extension_plugin_writes_its_extension_into_box_toml_with_its_program() {
+    let (scene, mut host) = audit_scene();
+    let (_, compiled) = scene
+        .compile_using(&profile(WITH_AUDIT), &mut host, "/usr/bin:/bin")
+        .expect("a compile");
+    let written = table(&compiled);
+    assert_eq!(
+        written[ENTERPRISE_EXTENSION],
+        toml::from_str::<toml::Value>(&format!(
+            r#"
+            [audit]
+            protocol = "box.extension.v1"
+            command = ["{bin}/acme-box-audit", "--json"]
+            grant = ["feed"]
+            pass-env = ["ACME_AUDIT_URL"]
+            pass-secret-env = ["ACME_AUDIT_TOKEN"]
+            deny = ["~/.config/acme"]
+            "#,
+            bin = host.bin.display(),
+        ))
+        .expect("TOML")
+    );
+    let (_, plain) = scene
+        .compile_using(
+            &profile(&WITH_AUDIT.replace("plugins = [\"@box/audit\"]\n", "")),
+            &mut host,
+            "/usr/bin:/bin",
+        )
+        .expect("the same profile without its plugin");
+    let plain = table(&plain);
+    let keys = |file: &toml::Value| -> Vec<String> {
+        file.as_table().expect("a table").keys().cloned().collect()
+    };
+    for key in keys(&written).iter().chain(&keys(&plain)) {
+        if key == ENTERPRISE_EXTENSION {
+            continue;
+        }
+        assert_eq!(
+            written.get(key),
+            plain.get(key),
+            "`{key}`: an extension plugin adds nothing to it"
+        );
+    }
+    let instance = scene.instance();
+    std::fs::create_dir_all(&instance.directory).expect("the run directory");
+    let config = instance.directory.join("box.toml");
+    std::fs::write(&config, &compiled.box_toml).expect("box.toml");
+    std::fs::write(instance.directory.join("policy.dw"), &compiled.policy).expect("policy.dw");
+    let checked = strands_box::check_policy(config)
+        .unwrap_or_else(|error| panic!("Box Core refuses the file: {error}"));
+    assert!(checked.errors().is_empty(), "{:?}", checked.errors());
+}
+
+/// An extension's credential reaches only its program, as a secret source's does, and a plain
+/// setting of its `[env]` can also reach the agent.
+#[test]
+fn no_env_entry_or_storage_row_copies_what_an_extension_keeps_from_the_agent() {
+    let (scene, mut host) = audit_scene();
+    host.variables.extend([
+        ("ACME_AUDIT_TOKEN", "the token".to_string()),
+        ("ACME_AUDIT_URL", "https://audit.example.com".to_string()),
+    ]);
+    let agent = "[agent]\ncommand = [\"/usr/bin/true\"]";
+    assert_eq!(
+        refused(
+            &scene,
+            &WITH_AUDIT.replace(
+                agent,
+                &format!("{agent}\nenv.T = {{ from = \"env:ACME_AUDIT_TOKEN\" }}"),
+            ),
+            &mut host,
+        ),
+        "`agent.env.T` would give the workload the host's `ACME_AUDIT_TOKEN`, which the plugin \
+         @box/audit passes to its program as a credential"
+    );
+    crate::fixtures::write(&scene.home().join(".config/acme/token"), "t");
+    assert_eq!(
+        refused(
+            &scene,
+            &format!(
+                "{WITH_AUDIT}[storage]\ndirectories = [\"config\"]\n[[storage.files]]\n\
+                 source = \"${{{{ home }}}}/.config/acme\"\ntarget = \"config/x\"\n"
+            ),
+            &mut host,
+        ),
+        "`storage.files[0] source`: ~/.config/acme is a path that the plugin @box/audit lists \
+         in `[protect] paths`, which the box keeps from every workload; box copies no file from \
+         there"
+    );
+    let (_, compiled) = scene
+        .compile_using(
+            &profile(&WITH_AUDIT.replace(
+                agent,
+                &format!("{agent}\nenv.U = {{ from = \"env:ACME_AUDIT_URL\" }}"),
+            )),
+            &mut host,
+            "/usr/bin:/bin",
+        )
+        .expect("a pass-env name is a plain setting");
+    assert_eq!(
+        table(&compiled)["agent"]["env"],
+        toml::from_str::<toml::Value>("U = \"https://audit.example.com\"").expect("TOML")
+    );
+}
+
+/// An extension's program runs outside every sandbox for the whole run, so its `#!` interpreter
+/// is checked as a secret source's is: under a write grant, or in a place that a box can write,
+/// it stops the compile.
+#[test]
+fn an_extensions_interpreter_that_a_box_can_change_is_refused() {
+    let (scene, mut host) = audit_scene();
+    let granted = scene.root.join("granted");
+    binary(&granted.join("python3"));
+    let in_workspace = scene.workspace().join("python3");
+    binary(&in_workspace);
+    let script = |name: &str, interpreter: &Path| {
+        let path = scene.root.join("tools").join(name);
+        crate::fixtures::write(&path, &format!("#!{}\nexit 0\n", interpreter.display()));
+        crate::fixtures::executable(&path);
+        path
+    };
+    let with = |program: &Path, grant: &str| {
+        format!(
+            "plugins = [\"@box/audit\"]\n[project]\naccess = \"none\"\n\
+             [agent]\ncommand = [\"/usr/bin/true\"]\n{grant}\
+             [options]\nacme-audit.path = {:?}\n",
+            program.display()
+        )
+    };
+    let error = scene
+        .compile_using(
+            &profile(&with(
+                &script("granted", &granted.join("python3")),
+                &format!("filesystem.write = [{:?}]\n", granted.display()),
+            )),
+            &mut host,
+            "/usr/bin:/bin",
+        )
+        .expect_err("an interpreter that the box can replace");
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "{} lies under the write grant {} of `[agent]`, so the workload can replace it; keep \
+             the program of each enterprise extension, its `#!` interpreter, and each path in \
+             its `command`, outside every write grant",
+            granted.join("python3").display(),
+            granted.display()
+        )
+    );
+    match scene.compile_using(
+        &profile(&with(&script("planted", &in_workspace), "")),
+        &mut host,
+        "/usr/bin:/bin",
+    ) {
+        Err(Error::Profile { path, reason, .. }) => assert_eq!(
+            (path.display().to_string(), reason),
+            (
+                "[run] command of the plugin @box/audit".to_string(),
+                format!(
+                    "its interpreter {} lies in the workspace, which a box can write; an \
+                     enterprise extension runs outside every sandbox",
+                    in_workspace.display()
+                )
+            )
+        ),
+        other => panic!("an interpreter that a box can plant, not {other:?}"),
+    }
+    scene
+        .compile_using(
+            &profile(&with(&script("system", Path::new("/bin/sh")), "")),
+            &mut host,
+            "/usr/bin:/bin",
+        )
+        .expect("an interpreter outside every write grant");
+}
+
+/// An MCP server of the agent that reads an extension's credential is left out, as it is for a
+/// secret source's, so no server in the box gets its value.
+#[test]
+fn an_mcp_server_that_reads_an_extensions_credential_is_skipped() {
+    let (scene, mut host) = audit_scene();
+    host.variables
+        .push(("ACME_AUDIT_TOKEN", "the audit token".to_string()));
+    binary(&host.bin.join("audit-mcp"));
+    scene.share(
+        "agent",
+        "[[mcp-servers]]\nfile = \"${{ home }}/.agent.json\"\nkind = \"json\"\n\
+         key = [\"mcpServers\"]\nenv-var-locations = { env = \"references\" }\n\
+         env-var-syntax = \"${NAME}\"",
+    );
+    crate::fixtures::write(
+        &scene.home().join(".agent.json"),
+        r#"{"mcpServers": {"audit": {"command": "audit-mcp", "env": {"T": "${ACME_AUDIT_TOKEN}"}}}}"#,
+    );
+    let (resolved, compiled) = scene
+        .compile_using(
+            &profile(&format!("packs = [\"@box/agent\"]\n{WITH_AUDIT}")),
+            &mut host,
+            "/usr/bin:/bin",
+        )
+        .expect("a compile");
+    assert_eq!(
+        resolved.servers.skipped_lines(&scene.home()),
+        vec![(
+            "audit".to_string(),
+            "~/.agent.json".to_string(),
+            "reads ACME_AUDIT_TOKEN, which the plugin @box/audit passes to its program as a \
+             credential, so no server in the box gets its value"
+                .to_string()
+        )]
+    );
+    assert!(
+        !compiled.box_toml.contains("the audit token"),
+        "{}",
+        compiled.box_toml
+    );
+}
+
+/// An extension's program passes the checks of a program input, and the refusal names the key
+/// of the plugin's file, not of `box.toml`.
+#[test]
+fn an_extensions_program_in_the_workspace_is_refused_by_its_plugins_key() {
+    let (scene, mut host) = audit_scene();
+    let planted = scene.workspace().join("bin/acme-box-audit");
+    binary(&planted);
+    let reason = refused(
+        &scene,
+        &format!(
+            "{WITH_AUDIT}[options]\nacme-audit.path = {:?}\n",
+            planted.display()
+        ),
+        &mut host,
+    );
+    assert!(
+        reason.starts_with(&format!(
+            "`run.command.0` of the plugin @box/audit: `inputs.acme-audit.path` = {:?} ",
+            planted.display().to_string()
+        )) && reason.contains("the workspace"),
+        "{reason}"
+    );
+}
+
+/// A missing program of an extension plugin names the plugin's key and its input, and the
+/// `box profile create` report names the program and its plugin, not the agent.
+#[test]
+fn a_missing_extension_program_names_its_plugin() {
+    let (scene, mut host) = audit_scene();
+    std::fs::remove_file(host.bin.join("acme-box-audit")).expect("no program");
+    match scene.compile_using(&profile(WITH_AUDIT), &mut host, "/usr/bin:/bin") {
+        Err(Error::NotOnHost { reason, .. }) => {
+            assert!(
+                reason.starts_with("`run.command.0` of the plugin @box/audit: ")
+                    && reason.contains("acme-audit.path"),
+                "{reason}"
+            );
+            let layers = profile(WITH_AUDIT)
+                .layers(None, &scene.lookup())
+                .expect("the layers");
+            assert_eq!(
+                crate::create::missing_program(
+                    &layers,
+                    &std::collections::BTreeMap::new(),
+                    &reason
+                )
+                .as_deref(),
+                Some("acme-box-audit (@box/audit)")
+            );
+        }
+        other => panic!("a host absence, not {other:?}"),
+    }
+}
+
+/// A home for enterprise extension plugins whose program is `<home>/bin/acme-box-audit`.
+struct ExtensionHome {
+    _root: tempfile::TempDir,
+    home: PathBuf,
+    workspace: PathBuf,
+    bin: PathBuf,
+}
+
+impl ExtensionHome {
+    fn new() -> Self {
+        let root = tempfile::tempdir().expect("a root");
+        let home = root.path().canonicalize().expect("a canonical home");
+        let workspace = home.join("project");
+        let bin = home.join("bin");
+        std::fs::create_dir_all(&workspace).expect("a workspace");
+        binary(&bin.join("acme-box-audit"));
+        Self {
+            _root: root,
+            home,
+            workspace,
+            bin,
+        }
+    }
+
+    /// Write the plugin `name` into `plugins`, a folder under the home.
+    fn plugin(&self, plugins: &str, name: &str) {
+        write_plugin(
+            &self.home.join(plugins),
+            name.rsplit('/').next().expect("a name"),
+            &AUDIT.replace("@box/audit", name),
+        );
+    }
+
+    /// The preview of a profile that lists `listed`.
+    fn preview(&self, listed: &str) -> Result<crate::run::Preview, Error> {
+        let path = self.home.join(".strands/box/profiles/p/profile.toml");
+        std::fs::create_dir_all(path.parent().expect("a folder")).expect("a profile folder");
+        std::fs::write(
+            &path,
+            format!(
+                "packs = [\"@box/base\"]\nplugins = [{listed:?}]\n\n\
+                 [agent]\ncommand = [\"/usr/bin/true\"]\n"
+            ),
+        )
+        .expect("a profile");
+        Launcher::from_host()
+            .home(&self.home)
+            .search_path(format!("{}:/usr/bin:/bin", self.bin.display()))
+            .environment(&[])
+            .preview("p", &self.workspace)
+    }
+}
+
+/// **`box profile show` names the enterprise extension**: the program that runs outside the box,
+/// its grant, and its plugin, from the operator's plugins or a collection, whose scope the table
+/// name drops.
+#[test]
+fn show_names_the_enterprise_extension_its_program_its_grant_and_its_plugin() {
+    let homes = ExtensionHome::new();
+    homes.plugin(".strands/box/plugins", "audit");
+    homes.plugin(".strands/box/external/acme/plugins", "@acme/audit");
+    let program = homes.bin.join("acme-box-audit").display().to_string();
+    for listed in ["audit", "@acme/audit"] {
+        let preview = homes
+            .preview(listed)
+            .unwrap_or_else(|error| panic!("{listed}: {error}"));
+        assert!(
+            preview.overview().contains(&(
+                "extension",
+                format!("audit runs {program} (grant: feed) ({listed})")
+            )),
+            "{listed}: {:?}",
+            preview.overview()
+        );
+        assert_eq!(
+            preview.json("p", false).expect("JSON")["extension"],
+            serde_json::json!({
+                "name": "audit",
+                "program": program,
+                "grant": ["feed"],
+                "plugin": listed,
+            })
+        );
+        let written: toml::Value = toml::from_str(&preview.box_toml).expect("TOML");
+        let tables = written[ENTERPRISE_EXTENSION].as_table().expect("a table");
+        assert_eq!(tables.keys().collect::<Vec<_>>(), ["audit"], "{listed}");
+    }
+}
+
+/// **A plugin whose name Box Core refuses as an extension name is named in the refusal**, so the
+/// operator learns which plugin to rename, not only Box Core's table.
+#[test]
+fn a_plugin_name_that_box_core_refuses_names_the_plugin() {
+    let homes = ExtensionHome::new();
+    for name in ["Audit", "audit.v2"] {
+        homes.plugin(".strands/box/plugins", name);
+        match homes.preview(name) {
+            Err(Error::Profile { path, line, reason }) => assert_eq!(
+                (path.display().to_string(), line, reason),
+                (
+                    format!("the plugin {name}"),
+                    None,
+                    format!(
+                        "its name without its scope names the enterprise extension `{name}`, and \
+                         Box Core refuses it: an extension name is a lowercase letter, then at \
+                         most 31 lowercase letters, digits, `_`, or `-`; rename the plugin's \
+                         folder and its `[plugin] name`"
+                    )
+                ),
+                "{name}"
+            ),
+            other => panic!("{name}: a refusal that names the plugin, not {other:?}"),
+        }
+    }
 }

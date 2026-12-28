@@ -150,6 +150,20 @@ name = "box-mcp-call-probe"
 path = "tests/support/mcp_call_probe.rs"
 required-features = ["test-support"]
 
+# An `[enterprise-extension.<name>]` host program that speaks the extension protocol and copies each fd 3 frame
+# to a file, for the `box_extensions` suite.
+[[bin]]
+name = "box-extension-probe"
+path = "tests/support/extension_probe.rs"
+required-features = ["test-support"]
+
+# A workload that serves HTTP/1.1 behind an HTTP-mode `[[agent.ingress]]`, for the
+# `box_extensions` suite.
+[[bin]]
+name = "box-http-probe"
+path = "tests/support/http_probe.rs"
+required-features = ["test-support"]
+
 [[test]]
 name = "box_library"
 harness = false
@@ -196,6 +210,11 @@ name = "credential_method_scope"
 path = "tests/credential_method_scope.rs"
 required-features = ["test-support"]
 
+[[test]]
+name = "box_extensions"
+path = "tests/box_extensions.rs"
+required-features = ["test-support"]
+
 # The user's systemd places a box with resource limits in a scope of its own when its launcher is
 # outside one, as over SSH: one `StartTransientUnit` call on the user bus. zbus is the pure-Rust
 # D-Bus client systemd's own Rust users take; it runs on the tokio runtime Box already has, so it
@@ -212,6 +231,7 @@ ingress = { package = "strands-box-ingress", path = "../ingress" }
 [dev-dependencies]
 cedar-policy = "=4.11.0"
 containment = { package = "strands-box-containment", path = "../containment", features = ["test-support"] }
+ingress = { package = "strands-box-ingress", path = "../ingress", features = ["test-support"] }
 tokio = { version = "1", features = ["test-util"] }
 
 [lints.rust]

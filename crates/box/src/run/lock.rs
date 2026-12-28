@@ -18,9 +18,10 @@ use crate::record::layout::BoxRoot;
 /// The `live.json` format this build writes and accepts.
 pub(crate) const LIVE_VERSION: u32 = 4;
 
-/// An exclusive `flock`, held for as long as the value lives.
+/// An exclusive `flock`, held for as long as the value or any [`Lock::also_held`] copy lives.
 pub(crate) struct Lock {
-    file: std::fs::File,
+    /// Shared by every hold, because one `LOCK_UN` on the shared descriptor would free them all.
+    file: std::sync::Arc<std::fs::File>,
 }
 
 impl Lock {
@@ -45,6 +46,13 @@ impl Lock {
                 source,
             })?;
         Self::take(file, display_path)
+    }
+
+    /// A second hold of this lock: the box stays owned until the last hold is dropped.
+    pub(crate) fn also_held(&self) -> Self {
+        Self {
+            file: std::sync::Arc::clone(&self.file),
+        }
     }
 
     /// Take the lock on an already-open file.
@@ -74,7 +82,9 @@ impl Lock {
 
     /// Take the lock on an already-open file, keeping it as a guard.
     fn take(file: std::fs::File, path: &Path) -> Result<Option<Self>, BoxError> {
-        Ok(Self::try_take(&file, path)?.then_some(Self { file }))
+        Ok(Self::try_take(&file, path)?.then(|| Self {
+            file: std::sync::Arc::new(file),
+        }))
     }
 
     /// One non-blocking attempt on a borrowed descriptor. `true` means this call now holds it.
@@ -103,7 +113,10 @@ impl Lock {
 
 impl Drop for Lock {
     fn drop(&mut self) {
-        Self::release(&self.file);
+        // Only the last hold unlocks; closing the descriptor would unlock it anyway.
+        if std::sync::Arc::strong_count(&self.file) == 1 {
+            Self::release(&self.file);
+        }
     }
 }
 
@@ -167,6 +180,28 @@ mod tests {
         assert_eq!(
             (live.owner_pid, live.proxy_port),
             (std::process::id(), 4242)
+        );
+    }
+
+    /// **A second hold keeps the box owned after the first is dropped**, and the box is free once
+    /// the last hold is dropped.
+    #[test]
+    fn a_second_hold_keeps_the_lock_until_the_last_hold_drops() {
+        let directory = tempfile::tempdir().expect("a directory");
+        let path = directory.path().join("lock");
+        let first = Lock::try_acquire(&path)
+            .expect("the lock opens")
+            .expect("the lock is free");
+        let second = first.also_held();
+        drop(first);
+        assert!(
+            Lock::is_held(&path).expect("the lock reads"),
+            "the second hold still owns the box"
+        );
+        drop(second);
+        assert!(
+            !Lock::is_held(&path).expect("the lock reads"),
+            "the box is free"
         );
     }
 }

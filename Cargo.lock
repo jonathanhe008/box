@@ -5225,6 +5225,7 @@ dependencies = [
 name = "strands-box-ingress"
 version = "0.1.0"
 dependencies = [
+ "httparse",
  "libc",
  "strands-box-diagnostics",
  "thiserror 2.0.21",
@@ -5251,6 +5252,7 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
+ "sha2 0.11.0",
  "strands-box-diagnostics",
  "strands-box-egress-gateway",
  "strands-box-shell",

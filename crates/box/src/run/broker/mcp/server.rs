@@ -583,7 +583,7 @@ fn invalid_data(message: impl Into<String>) -> io::Error {
 
 /// The line that `frame` puts on a stdio server's input, or a refusal when `frame` holds a
 /// carriage return or a line feed before its end.
-pub(super) fn single_line(frame: &str) -> io::Result<&str> {
+pub(crate) fn single_line(frame: &str) -> io::Result<&str> {
     let line = frame.trim_end();
     if line.contains(['\r', '\n']) {
         return Err(invalid_data(
@@ -614,10 +614,23 @@ async fn read_server_frame_into(
     stdout: &mut tokio::io::BufReader<tokio::process::ChildStdout>,
     frame: &mut Vec<u8>,
 ) -> io::Result<()> {
+    read_line_frame(stdout, frame, "MCP server").await
+}
+
+/// Read one line of a stdio JSON-RPC peer into `frame`, at most one broker frame long, skipping
+/// blank lines; `peer` names the writer in each refusal.
+pub(crate) async fn read_line_frame(
+    stdout: &mut (impl tokio::io::AsyncBufRead + Unpin),
+    frame: &mut Vec<u8>,
+    peer: &str,
+) -> io::Result<()> {
     loop {
         let available = stdout.fill_buf().await?;
         if available.is_empty() {
-            return Err(stopped_early());
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                format!("{peer} closed stdout before it sent a complete response"),
+            ));
         }
         let length = available
             .iter()
@@ -627,7 +640,7 @@ async fn read_server_frame_into(
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!(
-                    "MCP server response exceeded {} bytes",
+                    "{peer} response exceeded {} bytes",
                     crate::run::broker::protocol::MAX_FRAME_BYTES
                 ),
             ));

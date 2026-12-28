@@ -1042,7 +1042,7 @@ impl NewProfile {
                 resolved.egress
             }
             Err(Error::NotOnHost { reason, .. }) => {
-                match missing_source(&layers, &declared, &reason) {
+                match missing_program(&layers, &declared, &reason) {
                     Some(program) => sources.discovery.missing_source = Some((program, reason)),
                     None => sources.discovery.missing_agent = Some(reason),
                 }
@@ -1100,22 +1100,29 @@ impl NewProfile {
     }
 }
 
-/// The program of the declared secret source whose `command` the absence `reason` names, as the
-/// report names it, such as `op (@box/1password)`, or `None` when `reason` names no source.
-fn missing_source(
+/// The host program whose `command` the absence `reason` names, as the report names it, such as
+/// `op (@box/1password)`.
+pub(crate) fn missing_program(
     layers: &[crate::lang::Layer],
     declared: &BTreeMap<String, Option<String>>,
     reason: &str,
 ) -> Option<String> {
+    let plugins = layers
+        .iter()
+        .filter(|layer| layer.plugin)
+        .map(|layer| (String::new(), Some(layer.name.clone())));
     let (scheme, plugin) = declared
         .iter()
+        .filter(|(_, plugin)| plugin.is_none())
+        .map(|(scheme, _)| (scheme.clone(), None))
+        .chain(plugins)
         .find(|(scheme, plugin)| crate::plugin::names_command(reason, scheme, plugin.as_deref()))?;
     Some(match plugin {
         Some(plugin) => {
             let program = layers
                 .iter()
-                .find(|layer| layer.plugin && layer.name == *plugin)
-                .and_then(|layer| crate::plugin::program(layer, scheme));
+                .find(|layer| layer.plugin && layer.name == plugin)
+                .and_then(crate::plugin::program);
             match program {
                 Some(program) => format!("{program} ({plugin})"),
                 None => format!("The program of {plugin}"),

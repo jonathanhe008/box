@@ -20,6 +20,39 @@ use crate::export::{BOX_ATTRIBUTE, SOURCE_ATTRIBUTE, SOURCE_BOX, TargetExporter}
 use crate::receive::Receiver;
 use crate::record::{ControlRecord, DecisionRecord, McpToolCall, McpUnmatched, Signal};
 
+/// A local consumer of each decision and control-plane record, which must neither block nor wait.
+pub type RecordObserver = Arc<dyn Fn(&ObservedRecord<'_>) + Send + Sync>;
+
+/// One decision or control-plane record as a [`RecordObserver`] sees it, whatever the targets
+/// accept.
+pub struct ObservedRecord<'a> {
+    decision: Option<&'a DecisionRecord>,
+    operation: Option<crate::record::ControlOperation>,
+    emitted: &'a SdkLogRecord,
+}
+
+impl ObservedRecord<'_> {
+    /// The decision this record states, or `None` for a control-plane record.
+    #[must_use]
+    pub fn decision(&self) -> Option<&DecisionRecord> {
+        self.decision
+    }
+
+    /// The operation this record states, or `None` for a decision record.
+    #[must_use]
+    pub fn control_operation(&self) -> Option<crate::record::ControlOperation> {
+        self.operation
+    }
+
+    /// The record as one OTLP/JSON `LogRecord`, as a file target stores it without its resource,
+    /// or `None` when it cannot be rendered.
+    #[must_use]
+    pub fn otlp_json(&self) -> Option<String> {
+        let record = opentelemetry_proto::tonic::logs::v1::LogRecord::from(self.emitted);
+        serde_json::to_string(&record).ok()
+    }
+}
+
 /// The scope every decision record carries.
 pub(crate) const SCOPE: &str = "strands-box.policy";
 
@@ -272,6 +305,11 @@ pub struct Collector {
     control_root: SpanId,
     /// Whether [`Self::control_root`] is spent.
     control_root_spent: std::sync::atomic::AtomicBool,
+    /// The one local consumer that sees each decision and control-plane record, whatever the
+    /// targets accept.
+    observer: std::sync::OnceLock<RecordObserver>,
+    /// The `strands.box.run.id` every record of this run carries in its resource.
+    run_id: String,
 
     /// The receiver, aborted when this value drops.
     receiver: tokio::task::AbortHandle,
@@ -375,7 +413,7 @@ impl Collector {
         // An agent's span arrives already encoded, so it relays rather than going through the SDK.
         let receiving = tokio::spawn(inbound.serve_forever(
             box_name.clone(),
-            run_id,
+            run_id.clone(),
             relays,
             Arc::clone(&refused),
         ));
@@ -396,6 +434,8 @@ impl Collector {
             control_trace: ids.new_trace_id(),
             control_root: ids.new_span_id(),
             control_root_spent: std::sync::atomic::AtomicBool::new(false),
+            observer: std::sync::OnceLock::new(),
+            run_id,
             receiver: receiving.abort_handle(),
             shut: std::sync::atomic::AtomicBool::new(false),
         })
@@ -412,7 +452,9 @@ impl Collector {
     /// Never blocks, never awaits, and never fails.
     pub fn record(&self, record: DecisionRecord) {
         let signal = record.signal();
-        if !self.accepts[signal.slot()] {
+        let observer = self.observer.get();
+        let stored = self.accepts[signal.slot()];
+        if !stored && observer.is_none() {
             return;
         }
         let mut emitted = self.logger.create_log_record();
@@ -453,7 +495,10 @@ impl Collector {
         for (key, value) in record.attributes() {
             emitted.add_attribute(key, value);
         }
-        self.logger.emit(emitted);
+        self.observed(observer, Some(&record), None, &mut emitted);
+        if stored {
+            self.logger.emit(emitted);
+        }
     }
 
     /// Queue one unmatched MCP route without a policy verdict or execution outcome.
@@ -527,12 +572,27 @@ impl Collector {
         self.mcp_logger.emit(emitted);
     }
 
+    /// Give every later decision and control record to `observer`, which must not block, or answer
+    /// `false` when one is set.
+    #[must_use]
+    pub fn observe_records(&self, observer: RecordObserver) -> bool {
+        self.observer.set(observer).is_ok()
+    }
+
+    /// The `strands.box.run.id` of this run, which a record observed without its resource joins by.
+    #[must_use]
+    pub fn run_id(&self) -> &str {
+        &self.run_id
+    }
+
     /// Queue one control-plane operation.
     ///
     /// Never blocks, never awaits, and never fails, on the same terms as [`Self::record`].
     pub fn control(&self, record: ControlRecord) {
         let signal = record.signal();
-        if !self.accepts[signal.slot()] {
+        let observer = self.observer.get();
+        let stored = self.accepts[signal.slot()];
+        if !stored && observer.is_none() {
             return;
         }
         let mut emitted = self.control_logger.create_log_record();
@@ -565,7 +625,29 @@ impl Collector {
         for (key, value) in record.attributes() {
             emitted.add_attribute(key, value);
         }
-        self.control_logger.emit(emitted);
+        self.observed(observer, None, Some(record.operation()), &mut emitted);
+        if stored {
+            self.control_logger.emit(emitted);
+        }
+    }
+
+    /// Show `emitted` to `observer`, with the observed time the logger would otherwise stamp.
+    fn observed(
+        &self,
+        observer: Option<&RecordObserver>,
+        decision: Option<&DecisionRecord>,
+        operation: Option<crate::record::ControlOperation>,
+        emitted: &mut SdkLogRecord,
+    ) {
+        let Some(observer) = observer else {
+            return;
+        };
+        emitted.set_observed_timestamp(std::time::SystemTime::now());
+        observer(&ObservedRecord {
+            decision,
+            operation,
+            emitted,
+        });
     }
 
     /// Flush every lane and shut it down, inside [`DRAIN_DEADLINE`]. Call it before teardown.
@@ -1295,6 +1377,83 @@ mod tests {
             std::fs::read_to_string(moved)
                 .expect("opened target reads")
                 .contains("rule-opened")
+        );
+    }
+
+    /// **The record observer sees each decision and control record as a file target stores it**,
+    /// also one that no target accepts, and a second observer is refused and leaves the first.
+    #[tokio::test]
+    async fn the_record_observer_sees_each_record_as_stored_whatever_the_targets_accept() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let path = directory.path().join("denied.jsonl");
+        let collector = Collector::start(
+            TelemetryConfig::for_box("demo").with_target(
+                Target::new(TargetKind::File, path.to_string_lossy().to_string())
+                    .receiving(vec![Signal::PolicyDenied]),
+            ),
+        )
+        .expect("open");
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let observed = Arc::clone(&seen);
+        assert!(
+            collector.observe_records(Arc::new(move |record: &ObservedRecord<'_>| {
+                let json: serde_json::Value =
+                    serde_json::from_str(&record.otlp_json().expect("a rendered record"))
+                        .expect("one JSON record");
+                observed
+                    .lock()
+                    .unwrap()
+                    .push((record.decision().is_some(), json));
+            }))
+        );
+        assert!(
+            !collector.observe_records(Arc::new(|_: &ObservedRecord<'_>| {
+                panic!("a second observer must never run")
+            })),
+            "the first observer stays"
+        );
+
+        collector.control(ControlRecord::completed(
+            ControlOperation::ExtensionStarted,
+            "audit",
+        ));
+        collector.record(DecisionRecord::deny(
+            "Box::Action::\"net:connect\"",
+            "example.net:443",
+            "<default-deny>",
+            "no permit matched",
+        ));
+        collector.record(DecisionRecord::permit(
+            "Box::Action::\"fs:read\"",
+            "/w/a",
+            "read-ok",
+        ));
+        collector.drained().await;
+
+        let seen = seen.lock().unwrap();
+        assert_eq!(
+            seen.iter()
+                .map(|(decision, _)| *decision)
+                .collect::<Vec<_>>(),
+            [false, true, true],
+            "the observer sees each record in order, a permit no target takes included"
+        );
+        let stored: serde_json::Value = serde_json::from_str(
+            std::fs::read_to_string(&path)
+                .expect("the denial is stored")
+                .lines()
+                .next()
+                .expect("one line"),
+        )
+        .expect("JSON");
+        assert_eq!(
+            stored["resourceLogs"][0]["scopeLogs"][0]["logRecords"][0], seen[1].1,
+            "the observed denial is the record the target stored, byte for byte"
+        );
+        let text = std::fs::read_to_string(&path).unwrap_or_default();
+        assert!(
+            !text.contains("extension_started") && !text.contains("fs:read"),
+            "the target still accepts only refusals: {text}"
         );
     }
 

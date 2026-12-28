@@ -13,6 +13,27 @@ pub(crate) struct Ingress {
     pub(crate) listen: String,
     /// The port the agent listens on in its own network.
     pub(crate) workload_port: u16,
+    /// How the relay reads what it carries: `tcp` relays bytes alone, and `http` also reads each
+    /// HTTP/1.1 request, which opens an invocation.
+    #[serde(default, skip_serializing_if = "Protocol::is_tcp")]
+    pub(crate) protocol: Protocol,
+}
+
+/// How one `[[agent.ingress]]` relay reads its connections.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Protocol {
+    /// Bytes alone.
+    #[default]
+    Tcp,
+    /// HTTP/1.1, read as it is relayed: each request gets a box-authored invocation id.
+    Http,
+}
+
+impl Protocol {
+    fn is_tcp(&self) -> bool {
+        *self == Self::Tcp
+    }
 }
 
 /// The most entries one `[[agent.ingress]]` list may hold.
@@ -119,7 +140,41 @@ mod tests {
         Ingress {
             listen: listen.into(),
             workload_port,
+            protocol: super::Protocol::Tcp,
         }
+    }
+
+    #[test]
+    fn the_protocol_is_tcp_unless_it_says_http_and_a_tcp_entry_stores_no_key() {
+        let parse = |protocol: &str| {
+            toml::from_str::<Ingress>(&format!(
+                "listen = \"0.0.0.0:8080\"\nworkload_port = 8081\n{protocol}"
+            ))
+        };
+        let tcp = parse("").expect("no key");
+        assert_eq!(tcp.protocol, super::Protocol::Tcp);
+        assert_eq!(
+            parse("protocol = \"tcp\"\n").expect("tcp").protocol,
+            super::Protocol::Tcp
+        );
+        let http = parse("protocol = \"http\"\n").expect("http");
+        assert_eq!(http.protocol, super::Protocol::Http);
+        for refused in [
+            "protocol = \"HTTP\"\n",
+            "protocol = \"h2\"\n",
+            "protocol = 1\n",
+        ] {
+            assert!(parse(refused).is_err(), "{refused:?}");
+        }
+        assert!(
+            !toml::to_string(&tcp).expect("stored").contains("protocol"),
+            "a record with a tcp entry reads as before"
+        );
+        assert!(
+            toml::to_string(&http)
+                .expect("stored")
+                .contains("protocol = \"http\"")
+        );
     }
 
     fn refusal(ingress: &Ingress) -> String {

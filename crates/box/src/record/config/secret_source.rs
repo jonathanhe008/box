@@ -90,7 +90,7 @@ impl SecretSourceEntry {
 /// What to write in place of `entry`, when it does not name one host path that each sandbox can
 /// spell: an absolute path, the operator's home, or a path under it, with no `..`, no control
 /// character, and no pattern.
-fn unprotectable(entry: &str) -> Option<&'static str> {
+pub(crate) fn unprotectable(entry: &str) -> Option<&'static str> {
     let under_home = entry.strip_prefix("~/");
     if entry != "~" && under_home.is_none() && !Path::new(entry).is_absolute() {
         return Some("write an absolute path, or one that begins with `~/`");
@@ -117,10 +117,16 @@ fn unprotectable(entry: &str) -> Option<&'static str> {
     None
 }
 
-/// One `reads` or `deny` entry of a `[secret-source.<scheme>]` table, which no grant may reach.
+/// What a protected path's owner is called in a refusal: a secret source, or an extension.
+pub(crate) const SECRET_SOURCE: &str = "secret source";
+
+/// One `reads` or `deny` entry of a `[secret-source.<scheme>]` or `[enterprise-extension.<name>]` table, which
+/// no grant may reach.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ProtectedPath {
-    /// The scheme of the table that holds the entry.
+    /// What holds the entry: [`SECRET_SOURCE`] or `extension`.
+    pub(crate) owner: &'static str,
+    /// The scheme or extension name of the table that holds the entry.
     pub(crate) scheme: String,
     /// The key that holds the entry: `reads` or `deny`.
     pub(crate) list: &'static str,
@@ -155,9 +161,19 @@ impl ProtectedPath {
         operator_home: &Path,
         present_only: bool,
     ) -> Result<Spelled, ConfigError> {
-        let refuse = |reason: String| ConfigError::SecretSource {
-            scheme: self.scheme.clone(),
-            reason: format!("`{}` entry {:?} {reason}", self.list, self.entry),
+        let reason = |reason: String| format!("`{}` entry {:?} {reason}", self.list, self.entry);
+        let refuse = |text: String| {
+            if self.owner == SECRET_SOURCE {
+                ConfigError::SecretSource {
+                    scheme: self.scheme.clone(),
+                    reason: reason(text),
+                }
+            } else {
+                ConfigError::Extension {
+                    name: self.scheme.clone(),
+                    reason: reason(text),
+                }
+            }
         };
         let written = super::filesystem::under_home(&self.entry, operator_home)
             .ok_or_else(|| refuse("is not an absolute path or one under `~`".to_string()))?;
@@ -205,24 +221,48 @@ impl ProtectedPath {
 pub(crate) fn protected_paths(entries: &BTreeMap<String, SecretSourceEntry>) -> Vec<ProtectedPath> {
     entries
         .iter()
-        .flat_map(|(scheme, entry)| {
-            [("reads", &entry.reads), ("deny", &entry.deny)]
-                .into_iter()
-                .flat_map(move |(list, paths)| {
-                    paths.iter().map(move |path| ProtectedPath {
-                        scheme: scheme.clone(),
-                        list,
-                        entry: path.clone(),
-                    })
-                })
-        })
+        .flat_map(|(scheme, entry)| listed(SECRET_SOURCE, scheme, [&entry.reads, &entry.deny]))
         .collect()
+}
+
+/// Each `reads` and `deny` entry of a secret source's and an extension's tables, in that order.
+pub(crate) fn every_protected_path(
+    sources: &BTreeMap<String, SecretSourceEntry>,
+    extensions: &BTreeMap<String, super::extension::ExtensionEntry>,
+) -> Vec<ProtectedPath> {
+    let mut paths = protected_paths(sources);
+    paths.extend(
+        extensions
+            .iter()
+            .flat_map(|(name, entry)| listed("extension", name, [&entry.reads, &entry.deny])),
+    );
+    paths
+}
+
+/// The protected paths of one table: its `reads` list, then its `deny` list.
+fn listed<'a>(
+    owner: &'static str,
+    name: &'a str,
+    [reads, deny]: [&'a Vec<String>; 2],
+) -> impl Iterator<Item = ProtectedPath> + 'a {
+    [("reads", reads), ("deny", deny)]
+        .into_iter()
+        .flat_map(move |(list, paths)| {
+            paths.iter().map(move |path| ProtectedPath {
+                owner,
+                scheme: name.to_string(),
+                list,
+                entry: path.clone(),
+            })
+        })
 }
 
 /// The checked declarations of one configuration, keyed by scheme.
 #[derive(Debug, Default)]
 pub(crate) struct DeclaredSources {
     declarations: BTreeMap<String, SecretSourceCommand>,
+    /// Each extension's table, whose `pass-secret-env` no reference may read either.
+    extensions: BTreeMap<String, super::extension::ExtensionEntry>,
 }
 
 impl DeclaredSources {
@@ -239,7 +279,19 @@ impl DeclaredSources {
         for (scheme, entry) in entries {
             declarations.insert(scheme.clone(), entry.declaration(scheme)?);
         }
-        Ok(Self { declarations })
+        Ok(Self {
+            declarations,
+            extensions: BTreeMap::new(),
+        })
+    }
+
+    /// These declarations, with `extensions` whose credentials no reference may read either.
+    pub(crate) fn with_extensions(
+        mut self,
+        extensions: &BTreeMap<String, super::extension::ExtensionEntry>,
+    ) -> Self {
+        self.extensions = extensions.clone();
+        self
     }
 
     /// Whether a `[secret-source.<scheme>]` table declares `scheme`.
@@ -260,12 +312,25 @@ impl DeclaredSources {
         self.declarations.into_iter()
     }
 
-    /// The scheme of a source whose `pass-secret-env` names the variable `name`.
-    pub(crate) fn credential_owner(&self, name: &str) -> Option<&str> {
-        self.declarations
+    /// The refusal of a reference to the variable `name`, when a source's or an extension's
+    /// `pass-secret-env` names it.
+    pub(crate) fn credential_refusal(&self, name: &str) -> Option<String> {
+        if let Some((scheme, _)) = self
+            .declarations
             .iter()
             .find(|(_, declaration)| declaration.passes_as_secret(name))
-            .map(|(scheme, _)| scheme.as_str())
+        {
+            return Some(vault_credential_refusal(name, scheme));
+        }
+        self.extensions
+            .iter()
+            .find(|(_, entry)| entry.passes_as_secret(name))
+            .map(|(extension, _)| {
+                format!(
+                    "the variable {name} is a credential of the extension `{extension}` (its \
+                     `pass-secret-env` names it), so no env:// or secret:// reference can read it"
+                )
+            })
     }
 
     /// The checked declarations of `entries`, which a test knows to be valid.
@@ -563,6 +628,7 @@ pub(crate) mod tests {
     #[test]
     fn each_reads_and_deny_entry_is_a_protected_path_of_its_scheme() {
         let protected = |scheme: &str, list: &'static str, entry: &str| ProtectedPath {
+            owner: SECRET_SOURCE,
             scheme: scheme.to_string(),
             list,
             entry: entry.to_string(),
@@ -592,6 +658,7 @@ pub(crate) mod tests {
         std::os::unix::fs::symlink(home.join("app/socket"), home.join("dangling"))
             .expect("a link whose target is not there");
         let protected = |entry: &str| ProtectedPath {
+            owner: SECRET_SOURCE,
             scheme: "op".to_string(),
             list: "deny",
             entry: entry.to_string(),
@@ -658,6 +725,7 @@ pub(crate) mod tests {
         let directory = tempfile::tempdir().expect("a home");
         let home = directory.path().canonicalize().expect("the home resolves");
         let path = ProtectedPath {
+            owner: SECRET_SOURCE,
             scheme: "op".to_string(),
             list: "reads",
             entry: "~/.config/op".to_string(),
@@ -706,21 +774,40 @@ pub(crate) mod tests {
                 "AWS_SECRET_ACCESS_KEY",
                 "GH_TOKEN",
             ]
-            .map(|name| sources.credential_owner(name)),
+            .map(|name| sources.credential_refusal(name).map(|refusal| {
+                ["`op`", "`aws-secretsmanager`"]
+                    .into_iter()
+                    .find(|owner| refusal.contains(owner))
+                    .unwrap_or("another owner")
+            })),
             [
-                Some("op"),
-                Some("op"),
-                Some("op"),
+                Some("`op`"),
+                Some("`op`"),
+                Some("`op`"),
                 None,
                 None,
-                Some("aws-secretsmanager"),
+                Some("`aws-secretsmanager`"),
                 None,
             ]
         );
         assert_eq!(
-            vault_credential_refusal("OP_SESSION_abc", "op"),
-            "the variable OP_SESSION_abc is a credential of the secret source `op` (its \
-             `pass-secret-env` names it), so no env:// or secret:// reference can read it"
+            sources.credential_refusal("OP_SESSION_abc").as_deref(),
+            Some(
+                "the variable OP_SESSION_abc is a credential of the secret source `op` (its \
+                 `pass-secret-env` names it), so no env:// or secret:// reference can read it"
+            )
+        );
+        let with_extension =
+            declared().with_extensions(&super::super::extension::tests::entries(&format!(
+                "[enterprise-extension.audit]\n{}pass-secret-env = [\"AUDIT_TOKEN\"]\n",
+                super::super::extension::tests::LAUNCH
+            )));
+        assert_eq!(
+            with_extension.credential_refusal("AUDIT_TOKEN").as_deref(),
+            Some(
+                "the variable AUDIT_TOKEN is a credential of the extension `audit` (its \
+                 `pass-secret-env` names it), so no env:// or secret:// reference can read it"
+            )
         );
     }
 

@@ -477,6 +477,8 @@ impl McpToolCall {
 pub struct DeterminingPolicy {
     id: String,
     description: Option<String>,
+    /// The forbid source the policy came from: its name, version, and digest.
+    source: Option<[String; 3]>,
 }
 
 impl DeterminingPolicy {
@@ -486,6 +488,7 @@ impl DeterminingPolicy {
         Self {
             id: bounded(id),
             description: None,
+            source: None,
         }
     }
 
@@ -493,6 +496,14 @@ impl DeterminingPolicy {
     #[must_use]
     pub fn described(mut self, description: Option<&str>) -> Self {
         self.description = description.map(bounded);
+        self
+    }
+
+    /// Name the forbid source the policy came from, by its `name`, `version`, and `digest`, which
+    /// reach `strands.box.policy.origin`, `.origin_version`, and `.origin_digest`.
+    #[must_use]
+    pub fn from_source(mut self, name: &str, version: &str, digest: &str) -> Self {
+        self.source = Some([bounded(name), bounded(version), bounded(digest)]);
         self
     }
 }
@@ -515,6 +526,8 @@ pub struct DecisionRecord {
     first_flip: bool,
     /// Each rule that would have denied the action in log-only mode, across all its legs and gates.
     would_deny: Vec<String>,
+    /// The one inbound request open when the decision was made, when exactly one was.
+    invocation: Option<String>,
     unix_nanos: u128,
 }
 
@@ -622,6 +635,19 @@ impl DecisionRecord {
         &self.would_deny
     }
 
+    /// State the one inbound request open when the decision was made, by the id Box authored.
+    #[must_use]
+    pub fn in_invocation(mut self, invocation: &str) -> Self {
+        self.invocation = Some(invocation.to_string());
+        self
+    }
+
+    /// The invocation this decision was made in, as `strands.box.invocation.id` states it.
+    #[must_use]
+    pub fn invocation(&self) -> Option<&str> {
+        self.invocation.as_deref()
+    }
+
     /// Name every policy that determined this decision. The first one governs, so it supplies
     /// `strands.box.policy.rule` and `strands.box.policy.description`.
     #[must_use]
@@ -724,6 +750,9 @@ impl DecisionRecord {
         if !self.would_deny.is_empty() {
             pairs.push((WOULD_DENY_IDS, text_list(self.would_deny.iter().cloned())));
         }
+        if let Some(invocation) = &self.invocation {
+            pairs.push((INVOCATION_ID, invocation.clone().into()));
+        }
 
         // The governing rule, under this product's own namespace.
         let governing = self.governing();
@@ -734,6 +763,11 @@ impl DecisionRecord {
             .filter(|text| !text.is_empty())
         {
             pairs.push((DESCRIPTION, description.to_string().into()));
+        }
+        if let Some([name, version, digest]) = governing.and_then(|policy| policy.source.as_ref()) {
+            pairs.push((SOURCE, name.clone().into()));
+            pairs.push((SOURCE_VERSION, version.clone().into()));
+            pairs.push((SOURCE_DIGEST, digest.clone().into()));
         }
 
         // What the decision was about. An `fs:*` resource **is** the approved path, so it is copied
@@ -810,6 +844,7 @@ impl DecisionRecord {
             enforced: true,
             first_flip: false,
             would_deny: Vec::new(),
+            invocation: None,
             unix_nanos: SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map_or(0, |since| since.as_nanos()),
@@ -821,6 +856,8 @@ impl DecisionRecord {
 const DETERMINING_IDS: &str = "strands.box.policy.determining.ids";
 /// Each rule that would have denied an action log-only mode let through.
 const WOULD_DENY_IDS: &str = "strands.box.policy.would_deny.ids";
+/// The box-authored id of the one inbound request open when the decision was made.
+const INVOCATION_ID: &str = "strands.box.invocation.id";
 
 /// The rule that decided, by the identifier the operator authored.
 const RULE: &str = "strands.box.policy.rule";
@@ -830,6 +867,13 @@ const CATEGORY: &str = "strands.box.policy.category";
 
 /// The authored note on why that rule exists.
 const DESCRIPTION: &str = "strands.box.policy.description";
+
+/// The forbid source of the governing rule, when an extension set it.
+const SOURCE: &str = "strands.box.policy.origin";
+/// The version that source's distributor gave it.
+const SOURCE_VERSION: &str = "strands.box.policy.origin_version";
+/// The SHA-256 of that source's text.
+const SOURCE_DIGEST: &str = "strands.box.policy.origin_digest";
 
 /// One OTLP array attribute, so a consumer reads a list rather than parsing one string.
 fn text_list(values: impl IntoIterator<Item = String>) -> AnyValue {
@@ -899,6 +943,15 @@ pub enum ControlOperation {
     BoxStopped,
     /// The box read one secret of a configuration entry through a declared secret source.
     SecretFetched,
+    /// An `[enterprise-extension.<name>]` host program finished its start handshake.
+    ExtensionStarted,
+    /// An extension stopped, or did not finish its start.
+    ExtensionStopped,
+    /// An HTTP-mode ingress connection became bytes alone, so no decision carries an invocation id
+    /// until it closes.
+    IngressUnread,
+    /// An ingress connection that was bytes alone closed.
+    IngressUnreadClosed,
 }
 
 impl ControlOperation {
@@ -914,6 +967,10 @@ impl ControlOperation {
             Self::WorkloadStarted => "workload_started",
             Self::BoxStopped => "box_stopped",
             Self::SecretFetched => "secret_fetched",
+            Self::ExtensionStarted => "extension_started",
+            Self::ExtensionStopped => "extension_stopped",
+            Self::IngressUnread => "ingress_unread",
+            Self::IngressUnreadClosed => "ingress_unread_closed",
         }
     }
 }
@@ -1003,6 +1060,8 @@ pub struct ControlRecord {
     enforcement: Option<&'static str>,
     /// The digest of each installed policy source, on a `policy_installed` record.
     digest: Option<String>,
+    /// The forbid source a policy change set or removed, and its version.
+    source: Option<(String, Option<String>)>,
 }
 
 impl ControlRecord {
@@ -1044,10 +1103,22 @@ impl ControlRecord {
         self
     }
 
+    /// Name the forbid source a policy change set, with its `version`, or removed, with none,
+    /// which reach `strands.box.control.origin` and `strands.box.control.origin_version`.
+    #[must_use]
+    pub fn sourced(mut self, name: &str, version: Option<&str>) -> Self {
+        self.source = Some((bounded(name), version.map(bounded)));
+        self
+    }
+
     /// The signal this record arrives on. Every control-plane record shares one.
     #[must_use]
     pub(crate) fn signal(&self) -> Signal {
         Signal::ControlPlane
+    }
+
+    pub(crate) fn operation(&self) -> ControlOperation {
+        self.operation
     }
 
     /// The attributes a consumer reads, in the order the box states them.
@@ -1073,6 +1144,12 @@ impl ControlRecord {
         }
         if let Some(digest) = &self.digest {
             pairs.push(("strands.box.control.digest", digest.clone()));
+        }
+        if let Some((name, version)) = &self.source {
+            pairs.push(("strands.box.control.origin", name.clone()));
+            if let Some(version) = version {
+                pairs.push(("strands.box.control.origin_version", version.clone()));
+            }
         }
         pairs
     }
@@ -1102,6 +1179,7 @@ impl ControlRecord {
             detail,
             enforcement: None,
             digest: None,
+            source: None,
             unix_nanos: SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map_or(0, |since| since.as_nanos()),
@@ -1146,6 +1224,27 @@ mod tests {
             ]
         );
         assert_eq!(keys(&applied.not_enforced()).len(), 1);
+    }
+
+    /// A decision made in one invocation names it, and one made in none carries no such key.
+    #[test]
+    fn a_decision_in_an_invocation_names_it() {
+        let invocation = |record: &DecisionRecord| -> Vec<String> {
+            record
+                .attributes()
+                .into_iter()
+                .filter(|(key, _)| *key == "strands.box.invocation.id")
+                .map(|(_, value)| format!("{value:?}"))
+                .collect()
+        };
+        let outside = DecisionRecord::permit("Box::Action::\"http:request\"", "h", "r");
+        assert!(invocation(&outside).is_empty());
+        assert_eq!(outside.invocation(), None);
+        let inside = outside.in_invocation("inv-0123");
+        assert_eq!(inside.invocation(), Some("inv-0123"));
+        let named = invocation(&inside);
+        assert_eq!(named.len(), 1);
+        assert!(named[0].contains("inv-0123"), "{named:?}");
     }
 
     /// Every rule that would have denied the action is listed, in order, and a record that names
@@ -1216,6 +1315,73 @@ mod tests {
                 .attributes()
                 .iter()
                 .all(|(key, _)| *key != "strands.box.control.digest")
+        );
+    }
+
+    /// **A policy change names the forbid source it set, and its version; a removal names no
+    /// version.**
+    #[test]
+    fn a_sourced_control_record_names_the_source_and_its_version() {
+        let set = ControlRecord::completed(ControlOperation::PolicyInstalled, "policy.dw")
+            .sourced("acme/fleet", Some("7"))
+            .attributes();
+        assert!(set.contains(&("strands.box.control.origin", "acme/fleet".to_string())));
+        assert!(set.contains(&("strands.box.control.origin_version", "7".to_string())));
+        let removed = ControlRecord::completed(ControlOperation::PolicyInstalled, "policy.dw")
+            .sourced("acme/fleet", None)
+            .attributes();
+        assert!(removed.contains(&("strands.box.control.origin", "acme/fleet".to_string())));
+        assert!(
+            removed
+                .iter()
+                .all(|(key, _)| *key != "strands.box.control.origin_version")
+        );
+    }
+
+    /// **A decision names the source of its governing rule only**: another determining rule's
+    /// source is not stated, and a decision no authored rule reached names none.
+    #[test]
+    fn a_decision_names_the_source_of_its_governing_rule_only() {
+        let fleet =
+            DeterminingPolicy::new("fleet.no-paste").from_source("acme/fleet", "7", "sha256:abc");
+        let governed = DecisionRecord::deny(
+            r#"Box::Action::"net:connect""#,
+            "paste.example",
+            "r1",
+            "forbidden",
+        )
+        .caused_by(DecisionCause::Forbidden)
+        .determined_by([fleet.clone(), DeterminingPolicy::new("operator")])
+        .attributes();
+        assert_eq!(text_of(&governed, SOURCE).as_deref(), Some("acme/fleet"));
+        assert_eq!(text_of(&governed, SOURCE_VERSION).as_deref(), Some("7"));
+        assert_eq!(
+            text_of(&governed, SOURCE_DIGEST).as_deref(),
+            Some("sha256:abc")
+        );
+        let second = DecisionRecord::deny(
+            r#"Box::Action::"net:connect""#,
+            "paste.example",
+            "r1",
+            "forbidden",
+        )
+        .caused_by(DecisionCause::Forbidden)
+        .determined_by([DeterminingPolicy::new("operator"), fleet.clone()])
+        .attributes();
+        assert_eq!(text_of(&second, SOURCE), None, "only the governing rule's");
+        let unmatched = DecisionRecord::deny(
+            r#"Box::Action::"net:connect""#,
+            "paste.example",
+            "r1",
+            "forbidden",
+        )
+        .caused_by(DecisionCause::NoMatch)
+        .determined_by([fleet])
+        .attributes();
+        assert_eq!(
+            text_of(&unmatched, SOURCE),
+            None,
+            "no authored rule decided"
         );
     }
 
@@ -1384,6 +1550,10 @@ mod tests {
                 ControlOperation::WorkloadStarted,
                 ControlOperation::BoxStopped,
                 ControlOperation::SecretFetched,
+                ControlOperation::ExtensionStarted,
+                ControlOperation::ExtensionStopped,
+                ControlOperation::IngressUnread,
+                ControlOperation::IngressUnreadClosed,
             ]
             .map(ControlOperation::as_str),
             [
@@ -1395,6 +1565,10 @@ mod tests {
                 "workload_started",
                 "box_stopped",
                 "secret_fetched",
+                "extension_started",
+                "extension_stopped",
+                "ingress_unread",
+                "ingress_unread_closed",
             ]
         );
     }

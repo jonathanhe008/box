@@ -26,7 +26,7 @@
 //! guards, in the file whose own header calls that spelling load-bearing. It now calls
 //! `parser_source::fields_of`, which takes the last token before the colon.
 //!
-//! # The configuration holds fourteen keys, and the four inputs still stand
+//! # The configuration holds fifteen keys, and the four inputs still stand
 //!
 //! `policy` and credentials are authority, `name` and `box_dir` select state, and `[agent] command`
 //! plus the trailing argv select the workload. `[mcp]`, `[telemetry]`, `[tool]`, and `[agent.ingress]`
@@ -36,6 +36,12 @@
 //! reads the secret of a reference in that scheme, and a reference is still attached only where an
 //! `[egress.<name>]` entry, an `[mcp.<name>]` entry, or a `[telemetry.<label>]` target names it.
 //! So the key decides where a secret comes from, and it permits no request.
+//!
+//! `[enterprise-extension.<name>]` names the one host program that speaks the extension protocol.
+//! A record it receives through `feed` is a copy that never blocks or changes a decision, so there
+//! it is a destination, like `[telemetry]`. Through `policy` it sets forbid-only sources beside the
+//! operator's policy. The operator names the program and grants `policy`, and a source can only
+//! deny, so that is a deny-only delegation inside the policy input, not a fifth input.
 //!
 //! `[agent] env` names variables the box adds to the composed environment. It cannot name a
 //! reserved variable, so it cannot reach proxy routing, CA trust, or the fixed identity, and it
@@ -195,6 +201,7 @@ fn the_config_record_carries_only_the_four_inputs() {
             "box_dir",
             "egress",
             "experimental_features",
+            "extension",
             "file_attributes",
             "gateway",
             "limits",
@@ -206,11 +213,12 @@ fn the_config_record_carries_only_the_four_inputs() {
             "telemetry",
             "tool"
         ],
-        "the fourteen config keys include execution limits, explicit experimental enforcement selection, \
+        "the fifteen config keys include execution limits, explicit experimental enforcement selection, \
          `file-attributes`, which widens only the workload's own write grants, `[gateway]`, \
          whose upgraded requests policy still decides, `monty`, which selects what a bare \
-         `python3` runs and grants nothing, and `[secret-source]`, which names where a \
-         credential comes from and permits no request. \
+         `python3` runs and grants nothing, `[secret-source]`, which names where a \
+         credential comes from and permits no request, and `[enterprise-extension]`, which \
+         receives copies of records and can add only the denies the operator delegates to it. \
          Unknown keys must remain errors; any further input requires a deliberate contract change."
     );
 }

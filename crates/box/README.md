@@ -76,9 +76,10 @@ the home reads `permit fs:write … when path like "~/*"`. That reaches `~/.aws/
 every harness's stored credentials, through an interpreter that runs outside containment. The
 refusal tells the operator to make a directory for the workspace and to work there.
 
-The config file's complete key set is **fourteen**: `name`, `box_dir`, `policy`, `[agent]`,
-`[tool.<label>]`, `[egress.<name>]`, `[secret-source.<scheme>]`, `[mcp.<name>]`,
-`[telemetry.<kind>]`, `[experimental-features]`, `file-attributes`, `[limits]`, `[gateway]`, and `monty`.
+The config file's complete key set is **fifteen**: `name`, `box_dir`, `policy`, `[agent]`,
+`[tool.<label>]`, `[egress.<name>]`, `[secret-source.<scheme>]`, `[enterprise-extension.<name>]`,
+`[mcp.<name>]`, `[telemetry.<kind>]`, `[experimental-features]`, `file-attributes`, `[limits]`,
+`[gateway]`, and `monty`.
 `name` and `box_dir` are required. The file rejects an unknown key rather than ignoring it, so a typo is a load error, and
 every removed spelling is refused by its own name with its replacement.
 `four_inputs.rs::the_config_record_carries_only_the_four_inputs` pins the set, and
@@ -123,7 +124,7 @@ Both tables hold the same four fields, and a `[tool.<label>]` also holds `gramma
 | `env` | Variables the box adds to this process's composed environment |
 | `filesystem` | The direct reach of this process's own filesystem calls |
 | `grammar` | `[tool.<label>]` only, and experimental: the tool grammar for the program the tool runs. It loads only when `[experimental-features] tool-grammars = true` |
-| `ingress` | `[agent]` only, as `[[agent.ingress]]`: up to five listeners, each an address the box listens on for callers and the agent's port it relays them to; needs `ingress = true` in `[experimental-features]` |
+| `ingress` | `[agent]` only, as `[[agent.ingress]]`: up to five listeners, each an address the box listens on for callers, the agent's port it relays them to, and a `protocol` of `tcp` (bytes alone, the default) or `http` (each request also gets an invocation id); needs `ingress = true` in `[experimental-features]` |
 
 `tool_grammars.rs` pins the `tool-grammars` switch, the startup refusals, and the grammar action
 that decides a spawn of a bound program.

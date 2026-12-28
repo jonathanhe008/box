@@ -1093,6 +1093,94 @@ mod tests {
         assert_no_forgery_survived(&relayed);
     }
 
+    /// **An agent cannot claim an invocation id**: an agent log or span that carries
+    /// `strands.box.invocation.id` at any level arrives without it. The strip of every
+    /// `strands.box.` key does the work; this pins it for this key.
+    #[tokio::test]
+    async fn an_agent_cannot_claim_an_invocation_id() {
+        use opentelemetry_proto::tonic::logs::v1::{LogRecord, ResourceLogs, ScopeLogs};
+
+        const CLAIM: &str = "strands.box.invocation.id";
+        let forged = || text_attribute(CLAIM, "inv-forged");
+        let (port, _directory, path) = live().await;
+        let logs = ExportLogsServiceRequest {
+            resource_logs: vec![ResourceLogs {
+                resource: Some(Resource {
+                    attributes: vec![forged(), agents_own("service.name")],
+                    ..Default::default()
+                }),
+                scope_logs: vec![ScopeLogs {
+                    scope: Some(InstrumentationScope {
+                        name: "agent".to_string(),
+                        attributes: vec![forged()],
+                        ..Default::default()
+                    }),
+                    log_records: vec![LogRecord {
+                        attributes: vec![forged(), agents_own("gen_ai.operation.name")],
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+        }
+        .encode_to_vec();
+        assert_eq!(
+            post_to(port, LOGS, "application/x-protobuf", logs).await,
+            200
+        );
+        let spans = ExportTraceServiceRequest {
+            resource_spans: vec![ResourceSpans {
+                resource: Some(Resource {
+                    attributes: vec![forged()],
+                    ..Default::default()
+                }),
+                scope_spans: vec![ScopeSpans {
+                    spans: vec![Span {
+                        name: "the agent's own span".to_string(),
+                        attributes: vec![forged()],
+                        events: vec![Event {
+                            attributes: vec![forged()],
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+        }
+        .encode_to_vec();
+        assert_eq!(
+            post_to(port, TRACES, "application/x-protobuf", spans).await,
+            200
+        );
+        let mut metrics = gauge_of(vec![forged(), agents_own("service.name")]);
+        metrics.resource = Some(Resource {
+            attributes: vec![forged()],
+            ..Default::default()
+        });
+        let metrics = ExportMetricsServiceRequest {
+            resource_metrics: vec![metrics],
+        }
+        .encode_to_vec();
+        assert_eq!(
+            post_to(port, METRICS, "application/x-protobuf", metrics).await,
+            200
+        );
+        let relayed = std::fs::read_to_string(&path).expect("the relayed payloads");
+        assert!(
+            relayed.contains("gen_ai.operation.name")
+                && relayed.contains("the agent's own span")
+                && relayed.contains("the agent's own counter"),
+            "all three payloads were relayed: {relayed}"
+        );
+        assert!(
+            !relayed.contains(CLAIM) && !relayed.contains("inv-forged"),
+            "an agent-claimed invocation id survived: {relayed}"
+        );
+    }
+
     /// What every one of the three routes must leave behind: no claimed attribute, one honest
     /// stamp, and the agent's own unreserved attributes untouched.
     fn assert_no_forgery_survived(relayed: &str) {
