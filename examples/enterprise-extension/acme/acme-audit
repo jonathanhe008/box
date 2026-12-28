@@ -4,7 +4,9 @@
 It speaks the extension protocol directly (docs/user/enterprise-extension.md), with nothing but the
 Python standard library: JSON-RPC 2.0 on stdin and stdout, and record frames on fd 3. When the
 operator also grants `ingress`, it taps each inbound request of an HTTP-mode ingress and writes
-the invocation id Box gave it, which the decisions made in that request carry too.
+the invocation id Box gave it, which the decisions made in that request carry too. When the
+operator grants `context`, it sets each header an ingress withholds from the agent on the order
+API, for the request that carried it, so the agent never holds the caller's token.
 
 Box starts it from an [enterprise-extension.acme] table. It reads one setting, ACME_AUDIT_LOG, which the
 table's `pass-env` names; without it, the lines go to stderr, which Box repeats as B0902 lines.
@@ -16,6 +18,10 @@ import sys
 import threading
 
 PROTOCOL_VERSION = 1
+
+# The header a caller's token rides in, and the routes the box owns it on.
+CONTEXT_HEADER = "txn-token"
+CONTEXT_ROUTES = ["orders.acme.example"]
 
 
 def send(message):
@@ -94,7 +100,7 @@ def main():
     answer = request(
         1,
         "initialize",
-        {"protocolVersion": PROTOCOL_VERSION, "capabilities": ["feed", "ingress"]},
+        {"protocolVersion": PROTOCOL_VERSION, "capabilities": ["feed", "ingress", "context"]},
     )
     if "feed" not in answer["granted"]:
         sys.exit(f"acme-audit: the operator did not grant feed: {answer['refused']}")
@@ -102,12 +108,38 @@ def main():
     # The ingress tap is optional: without the grant, the audit has no request lines.
     if "ingress" in answer["granted"]:
         request(3, "ingress/tap", {})
+    # Declared before `initialized`, so from the box's start the agent can't send the header on
+    # those routes itself, and a call without the caller's token is refused.
+    if "context" in answer["granted"]:
+        declaration = {
+            "id": "orders",
+            "header": CONTEXT_HEADER,
+            "scope": {"routes": CONTEXT_ROUTES},
+            "required": True,
+        }
+        request(4, "context/set", {"item": declaration})
     copier = threading.Thread(target=copy_frames, args=(log,))
     copier.start()
     send({"method": "initialized"})
-    # Box sends `box/stopping`, then closes stdin; fd 3 ends once Box wrote what it holds.
-    while receive() is not None:
-        pass
+    # Box sends `box/stopping`, then closes stdin; fd 3 ends once Box wrote what it holds. With
+    # `context`, each withheld header is set on the order API for the request that carried it.
+    next_id = 100
+    for message in iter(receive, None):
+        if message.get("method") != "context/needed":
+            continue
+        params = message["params"]
+        value = params["inbound"].get(CONTEXT_HEADER)
+        if value is None:
+            continue
+        next_id += 1
+        item = {
+            "id": f"caller-{params['invocation']}",
+            "header": CONTEXT_HEADER,
+            "value": value,
+            "scope": {"routes": CONTEXT_ROUTES, "invocation": params["invocation"]},
+            "provenance": {"kind": "derived", "from": f"inbound:{CONTEXT_HEADER}"},
+        }
+        send({"id": next_id, "method": "context/set", "params": {"item": item}})
     copier.join()
 
 

@@ -12,6 +12,8 @@
 //! | `BOX_EXTENSION_PROBE_QUEUE` | the `queue` of the subscription, when set |
 //! | `BOX_EXTENSION_PROBE_INGRESS` | when set, `ingress/tap {}` after the subscription |
 //! | `BOX_EXTENSION_PROBE_EGRESS_HOSTS` | when set, the JSON list `egress/tap` names after the subscription |
+//! | `BOX_EXTENSION_PROBE_CONTEXT_SET` | a JSON list of `context/set` parameters it sends before `initialized`, ids from 6, when set |
+//! | `BOX_EXTENSION_PROBE_FORWARD` | a JSON object `{"header", "routes"}`: each `context/needed` that carries that inbound header is answered with a `context/set` of its value on `routes`, for its invocation, with a `derived` provenance |
 //! | `BOX_EXTENSION_PROBE_ENV` | the file the probe writes the names of its environment to, when set |
 //! | `BOX_EXTENSION_PROBE_PID` | the file the probe writes its process id to once it runs, when set |
 
@@ -112,6 +114,20 @@ fn main() {
             return;
         }
     }
+    if let Ok(sets) = std::env::var("BOX_EXTENSION_PROBE_CONTEXT_SET") {
+        let sets: Vec<serde_json::Value> =
+            serde_json::from_str(&sets).expect("a JSON list of context/set parameters");
+        for (id, params) in (6..).zip(sets) {
+            send(
+                &serde_json::json!({"jsonrpc": "2.0", "id": id, "method": "context/set",
+                                    "params": params})
+                .to_string(),
+            );
+            if receive(&mut stdin, &mut log).is_none() {
+                return;
+            }
+        }
+    }
     if mode == "no-initialized" {
         while receive(&mut stdin, &mut log).is_some() {}
         return;
@@ -150,6 +166,36 @@ fn main() {
         return;
     }
     let copying = std::thread::spawn(move || copy_frames(frames));
-    while receive(&mut stdin, &mut log).is_some() {}
+    let forward: Option<serde_json::Value> = std::env::var("BOX_EXTENSION_PROBE_FORWARD")
+        .ok()
+        .map(|forward| serde_json::from_str(&forward).expect("a forward object"));
+    let mut sets = 100;
+    while let Some(line) = receive(&mut stdin, &mut log) {
+        let Some(forward) = &forward else { continue };
+        let Ok(message) = serde_json::from_str::<serde_json::Value>(&line) else {
+            continue;
+        };
+        if message["method"] != "context/needed" {
+            continue;
+        }
+        let header = forward["header"].as_str().expect("a header to forward");
+        let params = &message["params"];
+        let Some(value) = params["inbound"][header].as_str() else {
+            continue;
+        };
+        let invocation = params["invocation"].as_str().expect("an invocation");
+        sets += 1;
+        let request = serde_json::json!({
+            "jsonrpc": "2.0", "id": sets, "method": "context/set",
+            "params": {"item": {
+                "id": format!("fwd-{invocation}"),
+                "header": header,
+                "value": value,
+                "scope": {"routes": forward["routes"], "invocation": invocation},
+                "provenance": {"kind": "derived", "from": format!("inbound:{header}")},
+            }},
+        });
+        send(&request.to_string());
+    }
     copying.join().expect("the frame copier");
 }

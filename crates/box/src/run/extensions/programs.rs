@@ -87,8 +87,9 @@ impl ExtensionPrograms {
                 into disclosure,
                 B0217,
                 "[enterprise-extension.{name}]: runs {} outside every sandbox, with {environment}; may use \
-                 {granted}",
-                escaped(entry.program())
+                 {granted}{}",
+                escaped(entry.program()),
+                context_disclosure(record, entry)
             ))?;
         }
         for line in skipped {
@@ -182,6 +183,34 @@ fn file_sha256(file: &std::fs::File) -> std::io::Result<String> {
         offset += read as u64;
     }
     Ok(crate::run::telemetry::sha256_label(&hasher.finalize()))
+}
+
+/// The headers a table whose `grant` names `context` receives, for its disclosure line: each one
+/// an ingress withholds; empty otherwise.
+fn context_disclosure(record: &Record, entry: &ExtensionEntry) -> String {
+    let granted = entry
+        .grant
+        .as_ref()
+        .is_some_and(|grant| grant.iter().any(|name| name == super::context::CONTEXT));
+    if !granted {
+        return String::new();
+    }
+    let mut withheld: Vec<String> = record
+        .agent
+        .iter()
+        .flat_map(|agent| &agent.ingress)
+        .flat_map(crate::record::config::ingress::Ingress::withheld)
+        .collect();
+    withheld.sort();
+    withheld.dedup();
+    if withheld.is_empty() {
+        "; no ingress withholds a header".to_string()
+    } else {
+        format!(
+            "; the headers withheld from the agent: {}",
+            withheld.join(", ")
+        )
+    }
 }
 
 /// `text` with each control character escaped, as each startup line spells a path.

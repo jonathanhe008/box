@@ -38,3 +38,11 @@ The sequence numbers depend on the control records before the first decision.
   and writes `acme-audit ingress invocation=inv-... method=POST path=/invocations` for each
   inbound request. A decision made while that request is the only one open carries the same
   `invocation=` in its line.
+- **Context.** `acme-audit` also asks for `context`, which Box grants only when `grant` names it.
+  With `grant = ["feed", "context"]` and an entry that sets
+  [`withhold = ["Txn-Token"]`](../../../docs/user/config.md#withhold), the agent never reads a
+  caller's `Txn-Token`. Before `initialized`, the extension declares `txn-token` as required on
+  `orders.acme.example`, so from the box's start the agent can't send it there itself. Box hands
+  each value to the extension in `context/needed`, and the extension sets it with `context/set` for
+  that request. The agent's calls to the order API carry the caller's token while that request is
+  the only one open.
