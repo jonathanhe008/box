@@ -205,9 +205,10 @@ pub(super) fn admit_tool_call(
                 // first denial log-only mode let through decides the record.
                 Decision::Allow { .. } if decision.would_deny().is_some() => {
                     return Ok(McpRequestAdmission::Allowed(
-                        coarse.with_would_deny(crate::run::telemetry::would_deny_ids([
-                            &decision, &refined,
-                        ])),
+                        coarse.with_would_deny(
+                            crate::run::telemetry::would_deny_ids([&decision, &refined]),
+                            crate::run::telemetry::would_approve([&decision, &refined]),
+                        ),
                         request_id,
                         tool_response,
                         tool_call,

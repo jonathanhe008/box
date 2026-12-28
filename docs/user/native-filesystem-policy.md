@@ -284,6 +284,7 @@ An `[[agent.ingress]]` entry with a [`withhold`](config.md#withhold) list requir
 An [`[egress.<name>.envelope]`](egress.md#name-the-call-of-a-json-envelope) table requires record
 version 50.
 A [`[gateway] smithy_models`](config.md#gateway) list requires record version 51.
+An `[enterprise-extension.<name>]` `grant` that names `approval` requires record version 52.
 When a configuration selects more than one of these features, it uses the highest required version
 and retains every selection. Older binaries refuse unsupported versions.
 

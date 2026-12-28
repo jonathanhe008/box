@@ -146,8 +146,8 @@ permit(principal == Box::Agent::"self", action == Box::Action::"shell:exec", res
     let expected = format!(
         "strands-box: error[B0103]: policy file {} will not load: policy uses an unknown \
          annotation: rule @id(\"model_connect\") (rule 1) carries the unknown annotation \
-         `@reason` (did you mean `@description`?); Box reads only `@id` and `@description`; keep \
-         any other note as a `//` comment",
+         `@reason` (did you mean `@description`?); Box reads only `@id`, `@description`, \
+         `@approve`, and `@approve_ttl`; keep any other note as a `//` comment",
         box_.config().with_file_name("policy.dw").display()
     );
     assert!(
